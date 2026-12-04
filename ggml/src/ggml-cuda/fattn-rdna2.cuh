@@ -3,6 +3,10 @@
 #include "common.cuh"
 #include "fattn-common.cuh"
 
+#ifndef GGML_RDNA2_FA_DOT8
+#define GGML_RDNA2_FA_DOT8 1
+#endif
+
 template <ggml_type type>
 static constexpr __device__ __host__ int ggml_cuda_fattn_rdna2_row_bytes(const int D) {
     if constexpr (type == GGML_TYPE_Q8_0) {
@@ -192,6 +196,27 @@ static __device__ __forceinline__ float ggml_cuda_fattn_rdna2_block_qkt(
             }
         }
 
+#if GGML_HIP_DOT8_AVAILABLE && GGML_RDNA2_FA_DOT8
+        uint32_t sw = 0;
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            sw = ggml_cuda_udot8(q_packed[q], 0x11111111u, sw);
+        }
+        const int sw128 = int(sw << 7);
+
+#pragma unroll
+        for (int jc0 = 0; jc0 < cpw; ++jc0) {
+            uint32_t uhi = 0;
+            uint32_t ulo = 0;
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                uhi = ggml_cuda_udot8(q_packed[q], uint32_t(Q_i32[jc0][q + 0]), uhi);
+                ulo = ggml_cuda_udot8(q_packed[q], uint32_t(Q_i32[jc0][q + 4]), ulo);
+            }
+            const int sumi = int((uhi << 4) + ulo) - sw128;
+            out_terms[jc0] = kd * (Q_ds[jc0].x * float(sumi) - 8.0f * Q_ds[jc0].y);
+        }
+#else
 #pragma unroll
         for (int jc0 = 0; jc0 < cpw; ++jc0) {
             int sumi = 0;
@@ -204,6 +229,7 @@ static __device__ __forceinline__ float ggml_cuda_fattn_rdna2_block_qkt(
             }
             out_terms[jc0] = kd * (Q_ds[jc0].x * float(sumi) - 8.0f * Q_ds[jc0].y);
         }
+#endif
     } else if constexpr (type_K == GGML_TYPE_Q4_1) {
         const int byte_start = sub_lane * int(sizeof(block_q4_1));
         const int aligned8   = byte_start & ~7;
@@ -222,6 +248,28 @@ static __device__ __forceinline__ float ggml_cuda_fattn_rdna2_block_qkt(
         const half2 dm_h2 = *((const half2 *) &dm_u32);
         const float2 kdm = __half22float2(dm_h2);
 
+#if GGML_HIP_DOT8_AVAILABLE && GGML_RDNA2_FA_DOT8
+        uint32_t sw = 0;
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            sw = ggml_cuda_udot8(w[w_idx + 1 + q], 0x11111111u, sw);
+        }
+        const int sw128 = int(sw << 7);
+
+#pragma unroll
+        for (int jc0 = 0; jc0 < cpw; ++jc0) {
+            uint32_t uhi = 0;
+            uint32_t ulo = 0;
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const uint32_t pq = w[w_idx + 1 + q];
+                uhi = ggml_cuda_udot8(pq, uint32_t(Q_i32[jc0][q + 0]), uhi);
+                ulo = ggml_cuda_udot8(pq, uint32_t(Q_i32[jc0][q + 4]), ulo);
+            }
+            const int sumi = int((uhi << 4) + ulo) - sw128;
+            out_terms[jc0] = kdm.x * (Q_ds[jc0].x * float(sumi)) + kdm.y * Q_ds[jc0].y;
+        }
+#else
 #pragma unroll
         for (int jc0 = 0; jc0 < cpw; ++jc0) {
             int sumi = 0;
@@ -235,6 +283,7 @@ static __device__ __forceinline__ float ggml_cuda_fattn_rdna2_block_qkt(
             }
             out_terms[jc0] = kdm.x * (Q_ds[jc0].x * float(sumi)) + kdm.y * Q_ds[jc0].y;
         }
+#endif
     }
     GGML_UNUSED(W);
     return 0.0f;
@@ -375,9 +424,24 @@ static __global__ void flash_attn_ext_rdna2(
                 }
                 ggml_cuda_syncwarp();
                 Q_ds[jc0] = tmp_q_ds[sub_lane];
+#if GGML_HIP_DOT8_AVAILABLE && GGML_RDNA2_FA_DOT8
+                if constexpr (type_K == GGML_TYPE_Q4_0 || type_K == GGML_TYPE_Q4_1) {
 #pragma unroll
-                for (int q = 0; q < 8; ++q) {
-                    Q_i32[jc0][q] = tmp_q_i32[sub_lane * 8 + q];
+                    for (int q = 0; q < 4; ++q) {
+                        const uint32_t u0 = uint32_t(tmp_q_i32[sub_lane * 8 + q + 0]);
+                        const uint32_t u1 = uint32_t(tmp_q_i32[sub_lane * 8 + q + 4]);
+                        uint32_t yh, yl;
+                        ggml_hip_pack_u8_pair_to_u4(u0, u1, yh, yl);
+                        Q_i32[jc0][q + 0] = int(yh);
+                        Q_i32[jc0][q + 4] = int(yl);
+                    }
+                } else
+#endif
+                {
+#pragma unroll
+                    for (int q = 0; q < 8; ++q) {
+                        Q_i32[jc0][q] = tmp_q_i32[sub_lane * 8 + q];
+                    }
                 }
                 ggml_cuda_syncwarp();
             }
