@@ -206,3 +206,307 @@ void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, g
                           out->nb[2], nc, nr, n_t, n_s, stream);
     }
 }
+
+template <int mode, size_t d_conv>
+__launch_bounds__(128)
+static __global__ void ssm_conv_silu_qkl2_f32(
+        const float * __restrict__ src0,
+        const int                  src0_s1,
+        const int                  src0_s2,
+        const float * __restrict__ qkv,
+        const int                  qkv_s1,
+        const int                  qkv_s2,
+        const float * __restrict__ w_ptr,
+        const int                  w_s1,
+        float * __restrict__       cell_dst,
+        const int                  cell_s1,
+        float * __restrict__       silu_dst,
+        const int                  silu_s1,
+        const int                  silu_s2,
+        float * __restrict__       q_dst,
+        float * __restrict__       k_dst,
+        const float                eps_q,
+        const float                scale_q,
+        const float                eps_k,
+        const float                scale_k,
+        const int64_t              n_t,
+        const int64_t              n_qk_heads) {
+    constexpr size_t split_d_inner = 128;
+    constexpr int    k1            = int(d_conv) - 1;
+
+    const int     tid  = threadIdx.x;
+    const int64_t seq  = blockIdx.x;
+    const int64_t bidy = blockIdx.y;
+    const int64_t ch   = bidy * split_d_inner + tid;
+
+    __shared__ __align__(16) float s_y[128];
+    __shared__ float               s_norm;
+
+    float hist[k1];
+    float w[d_conv];
+
+    const float * w_row = w_ptr + ch * w_s1;
+#pragma unroll
+    for (size_t j = 0; j < d_conv; ++j) {
+        w[j] = w_row[j];
+    }
+
+    if constexpr (mode == 0) {
+        const float * x_row = src0 + seq * src0_s2 + ch * src0_s1;
+#pragma unroll
+        for (int j = 0; j < k1; ++j) {
+            hist[j] = x_row[j];
+        }
+    } else if constexpr (mode == 1) {
+        const float * p_row = src0 + seq * src0_s2 + ch * src0_s1;
+#pragma unroll
+        for (int j = 0; j < k1; ++j) {
+            hist[j] = p_row[j];
+        }
+    } else {
+        const float * c_base = src0 + seq * src0_s2 + ch;
+#pragma unroll
+        for (int j = 0; j < k1; ++j) {
+            hist[j] = c_base[j * src0_s1];
+        }
+    }
+
+    float *       y_base   = silu_dst + seq * silu_s2 + ch;
+    const float * x0_row   = (mode == 0) ? (src0 + seq * src0_s2 + ch * src0_s1 + k1) : nullptr;
+    const float * qkv_base = (mode == 1) ? (qkv  + seq * qkv_s2  + ch) : nullptr;
+    const float * col_base = (mode == 2) ? (src0 + seq * src0_s2 + ch + k1 * src0_s1) : nullptr;
+
+    const bool is_q = bidy < n_qk_heads;
+    const bool is_k = !is_q && bidy < 2 * n_qk_heads;
+
+    for (int64_t t = 0; t < n_t; ++t) {
+        float x_new;
+        if constexpr (mode == 0) {
+            x_new = x0_row[t];
+        } else if constexpr (mode == 1) {
+            x_new = qkv_base[t * qkv_s1];
+        } else {
+            x_new = col_base[t * src0_s1];
+        }
+
+        float sumf = 0.0f;
+#pragma unroll
+        for (int j = 0; j < k1; ++j) {
+            sumf += hist[j] * w[j];
+        }
+        sumf += x_new * w[k1];
+#pragma unroll
+        for (int j = 0; j + 1 < k1; ++j) {
+            hist[j] = hist[j + 1];
+        }
+        hist[k1 - 1] = x_new;
+
+        const float y = ggml_cuda_op_silu_single(sumf);
+        y_base[t * silu_s1] = y;
+
+        if (is_q || is_k) {
+            if (t > 0) {
+                __syncthreads();
+            }
+            s_y[tid] = y;
+            __syncthreads();
+            if (tid < 32) {
+                const float4 ys  = ((const float4 *) s_y)[tid];
+                float        sum = ys.x * ys.x + ys.y * ys.y + ys.z * ys.z + ys.w * ys.w;
+                sum = warp_reduce_sum<32>(sum);
+                if (tid == 0) {
+                    s_norm = rsqrtf(sum * (1.0f / 128.0f) + (is_q ? eps_q : eps_k));
+                }
+            }
+            __syncthreads();
+            const float norm = s_norm;
+            if (is_q) {
+                q_dst[((seq * n_t + t) * n_qk_heads + bidy) * 128 + tid] = (norm * y) * scale_q;
+            } else {
+                k_dst[((seq * n_t + t) * n_qk_heads + (bidy - n_qk_heads)) * 128 + tid] = (norm * y) * scale_k;
+            }
+        }
+    }
+
+    if constexpr (mode == 1) {
+        if (cell_dst != nullptr) {
+            float * c_out = cell_dst + seq * cell_s1 + ch * k1;
+#pragma unroll
+            for (int j = 0; j < k1; ++j) {
+                c_out[j] = hist[j];
+            }
+        }
+    }
+}
+
+template <size_t split_d_inner, size_t d_conv, int64_t split_n_t>
+__launch_bounds__(split_d_inner)
+static __global__ void ssm_conv_long_token_silu_qkl2_f32(
+        const float * __restrict__ src0,
+        const float * __restrict__ src1,
+        const int                  src0_nb0,
+        const int                  src0_nb1,
+        const int                  src0_nb2,
+        const int                  src1_nb1,
+        float * __restrict__       silu_dst,
+        const int                  dst_nb0,
+        const int                  dst_nb1,
+        const int                  dst_nb2,
+        float * __restrict__       q_dst,
+        float * __restrict__       k_dst,
+        const float                eps_q,
+        const float                scale_q,
+        const float                eps_k,
+        const float                scale_k,
+        const int64_t              n_t,
+        const int64_t              n_qk_heads) {
+    const int     tid  = threadIdx.x;
+    const int64_t seq  = blockIdx.x;
+    const int64_t bidy = blockIdx.y;
+    const int64_t bidz = blockIdx.z;
+
+    const float * x_block = (const float *) ((const char *) src0 + seq * src0_nb2 + bidy * split_d_inner * src0_nb1 +
+                                             bidz * split_n_t * src0_nb0);
+    const float * w_block = (const float *) ((const char *) src1 + bidy * split_d_inner * src1_nb1);
+    float *       y_block =
+        (float *) ((char *) silu_dst + seq * dst_nb2 + bidz * split_n_t * dst_nb1 + bidy * split_d_inner * dst_nb0);
+
+    const int stride_x = src0_nb1 / int(sizeof(float));
+    const int stride_w = src1_nb1 / int(sizeof(float));
+    const int stride_y = dst_nb1  / int(sizeof(float));
+
+    const int64_t local_n_t = min(split_n_t, n_t - bidz * split_n_t);
+    const int     n_cols    = int(d_conv) - 1 + int(split_n_t);
+
+    extern __shared__ float smem[];
+    float *                 s_y    = smem + int(split_d_inner) * n_cols;
+    float *                 s_norm = s_y + 128;
+
+    constexpr int load_cols   = int(d_conv) - 1 + int(split_n_t);
+    constexpr int total_elems = int(split_d_inner) * load_cols;
+    int           row         = tid / load_cols;
+    int           col         = tid % load_cols;
+#pragma unroll
+    for (int idx = 0; idx < total_elems; idx += int(split_d_inner)) {
+        if (row < int(split_d_inner)) {
+            smem[row * n_cols + col] = x_block[row * stride_x + col];
+        }
+
+        col += int(split_d_inner);
+        row += col / load_cols;
+        col  = col % load_cols;
+        if (idx >= total_elems - tid - int(split_d_inner)) {
+            break;
+        }
+    }
+    __syncthreads();
+
+    float w[d_conv] = { 0.0f };
+#pragma unroll
+    for (size_t j = 0; j < d_conv; ++j) {
+        w[j] = w_block[tid * stride_w + j];
+    }
+
+    const bool is_q = bidy < n_qk_heads;
+    const bool is_k = !is_q && bidy < 2 * n_qk_heads;
+
+    for (int64_t i = 0; i < local_n_t; ++i) {
+        float sumf = 0.0f;
+#pragma unroll
+        for (size_t j = 0; j < d_conv; ++j) {
+            sumf += smem[tid * n_cols + i + j] * w[j];
+        }
+        const float y = ggml_cuda_op_silu_single(sumf);
+        y_block[i * stride_y + tid] = y;
+
+        if (is_q || is_k) {
+            if (i > 0) {
+                __syncthreads();
+            }
+            s_y[tid] = y;
+            __syncthreads();
+            if (tid < 32) {
+                const float4 ys  = ((const float4 *) s_y)[tid];
+                float        sum = ys.x * ys.x + ys.y * ys.y + ys.z * ys.z + ys.w * ys.w;
+                sum = warp_reduce_sum<32>(sum);
+                if (tid == 0) {
+                    *s_norm = rsqrtf(sum * (1.0f / 128.0f) + (is_q ? eps_q : eps_k));
+                }
+            }
+            __syncthreads();
+            const float   norm     = *s_norm;
+            const int64_t t_global = bidz * split_n_t + i;
+            if (is_q) {
+                q_dst[((seq * n_t + t_global) * n_qk_heads + bidy) * 128 + tid] = (norm * y) * scale_q;
+            } else {
+                k_dst[((seq * n_t + t_global) * n_qk_heads + (bidy - n_qk_heads)) * 128 + tid] = (norm * y) * scale_k;
+            }
+        }
+    }
+}
+
+void ggml_cuda_op_ssm_conv_fused_qkl2(ggml_backend_cuda_context & ctx, const ggml_cuda_ssm_conv_fused_args & args) {
+    const int threads = 128;
+    GGML_ASSERT(args.nr % threads == 0);
+    GGML_ASSERT(args.n_qk_heads > 0 && 2 * args.n_qk_heads * threads <= args.nr);
+    GGML_ASSERT(args.silu_nb0 == sizeof(float));
+
+    cudaStream_t stream = ctx.stream();
+    const int    src0_s1 = int(args.src0_nb1 / sizeof(float));
+    const int    src0_s2 = int(args.src0_nb2 / sizeof(float));
+    const int    qkv_s1  = int(args.qkv_s1);
+    const int    qkv_s2  = int(args.qkv_s2);
+    const int    w_s1    = int(args.w_nb1    / sizeof(float));
+    const int    cell_s1 = int(args.cell_s1);
+    const int    silu_s1 = int(args.silu_nb1 / sizeof(float));
+    const int    silu_s2 = int(args.silu_nb2 / sizeof(float));
+
+    auto launch_nc = [&](auto nc_c) {
+        constexpr size_t kNC = size_t(decltype(nc_c)::value);
+        if (args.n_t <= 32) {
+            const dim3 blocks(args.n_s, args.nr / threads, 1);
+            const ggml_cuda_kernel_launch_params lp(blocks, threads, 0, stream);
+            if (args.mode == 0) {
+                ggml_cuda_kernel_launch(ssm_conv_silu_qkl2_f32<0, kNC>, lp,
+                    args.src0, src0_s1, src0_s2, args.qkv, qkv_s1, qkv_s2,
+                    args.w, w_s1, args.cell_dst, cell_s1, args.silu_dst, silu_s1, silu_s2,
+                    args.q_dst, args.k_dst, args.eps_q, args.scale_q, args.eps_k, args.scale_k,
+                    args.n_t, args.n_qk_heads);
+            } else if (args.mode == 1) {
+                ggml_cuda_kernel_launch(ssm_conv_silu_qkl2_f32<1, kNC>, lp,
+                    args.src0, src0_s1, src0_s2, args.qkv, qkv_s1, qkv_s2,
+                    args.w, w_s1, args.cell_dst, cell_s1, args.silu_dst, silu_s1, silu_s2,
+                    args.q_dst, args.k_dst, args.eps_q, args.scale_q, args.eps_k, args.scale_k,
+                    args.n_t, args.n_qk_heads);
+            } else {
+                ggml_cuda_kernel_launch(ssm_conv_silu_qkl2_f32<2, kNC>, lp,
+                    args.src0, src0_s1, src0_s2, args.qkv, qkv_s1, qkv_s2,
+                    args.w, w_s1, args.cell_dst, cell_s1, args.silu_dst, silu_s1, silu_s2,
+                    args.q_dst, args.k_dst, args.eps_q, args.scale_q, args.eps_k, args.scale_k,
+                    args.n_t, args.n_qk_heads);
+            }
+        } else {
+            GGML_ASSERT(args.mode == 0);
+            constexpr int64_t split_n_t = 32;
+            const dim3        blocks(args.n_s, args.nr / threads, (args.n_t + split_n_t - 1) / split_n_t);
+            const size_t      smem_size = (threads * (kNC - 1 + split_n_t) + 132) * sizeof(float);
+            const ggml_cuda_kernel_launch_params lp(blocks, threads, smem_size, stream);
+            ggml_cuda_kernel_launch(ssm_conv_long_token_silu_qkl2_f32<threads, kNC, split_n_t>, lp,
+                args.src0, args.w, int(sizeof(float)), int(args.src0_nb1), int(args.src0_nb2), int(args.w_nb1),
+                args.silu_dst, int(args.silu_nb0), int(args.silu_nb1), int(args.silu_nb2),
+                args.q_dst, args.k_dst, args.eps_q, args.scale_q, args.eps_k, args.scale_k,
+                args.n_t, args.n_qk_heads);
+        }
+    };
+
+    switch (args.nc) {
+        case 2:  launch_nc(std::integral_constant<int, 2 >{}); break;
+        case 3:  launch_nc(std::integral_constant<int, 3 >{}); break;
+        case 4:  launch_nc(std::integral_constant<int, 4 >{}); break;
+        case 5:  launch_nc(std::integral_constant<int, 5 >{}); break;
+        case 7:  launch_nc(std::integral_constant<int, 7 >{}); break;
+        case 9:  launch_nc(std::integral_constant<int, 9 >{}); break;
+        case 15: launch_nc(std::integral_constant<int, 15>{}); break;
+        default: GGML_ABORT("Only support kernel sizes 2, 3, 4, 5, 7, 9, 15 right now.");
+    }
+}
