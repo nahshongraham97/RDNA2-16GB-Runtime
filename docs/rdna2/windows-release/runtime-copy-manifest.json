@@ -12,10 +12,11 @@
     },
     {
       "path": "bin/llama-server-impl.dll",
-      "bytes": 5481472,
-      "sha256": "3d56e1e665c23ebab75d836dd6204ef06df3113d96a8ae9c6f533283ccb34ae2",
+      "bytes": 5473280,
+      "sha256": "369c7cfe6efecde323d27d346ba070e4bff9cc866dab788a567496f6e7fa13d4",
       "component": "beellama",
-      "copied_from_qualified_runtime": true
+      "copied_from_qualified_runtime": false,
+      "origin": "v0.1.2 drive-independent server implementation rebuild"
     },
     {
       "path": "bin/llama-cli.exe",
@@ -1315,5 +1316,6 @@
   "web_ui_note": "Qualified server was linked with zero embedded assets; use separately licensed external static assets with --path.",
   "vc_runtime_prerequisite": "Microsoft Visual C++ v14 x64 runtime, at least as recent as the build tools; https://aka.ms/vc14/vc_redist.x64.exe",
   "source_repository": "https://github.com/nahshongraham97/RDNA2-16GB-Runtime",
-  "upstream_base_commit": "6e10ebe3a87e712911b7c9e0f9f36d7abd2a3552"
+  "upstream_base_commit": "6e10ebe3a87e712911b7c9e0f9f36d7abd2a3552",
+  "scope": "Qualified prebuilt dependencies plus server implementation rebuilt for automatic cache paths without a drive restriction."
 }

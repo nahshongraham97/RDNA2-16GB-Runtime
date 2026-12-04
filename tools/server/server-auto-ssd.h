@@ -34,7 +34,6 @@ constexpr const char * prefix_mode = "incremental_pre_prompt_v1";
 constexpr const char * formatter_prefix_mode = "full_pre_prompt_v1";
 inline std::string lower(std::string v) { for (auto & c:v) c=char(std::tolower(static_cast<unsigned char>(c))); return v; }
 inline std::string canonical(const std::string & p) { return lower(fs::canonical(fs::u8path(p)).generic_u8string()); }
-inline bool on_d(const std::string & p) { return p.size()>3 && lower(p.substr(0,3))=="d:/"; }
 inline bool hex64(const std::string & s) { return s.size()==64 && s.find_first_not_of("0123456789abcdef")==std::string::npos; }
 inline std::string digest(const std::string & s) { return hash_sha256_hex(s.data(),s.size()); }
 inline uint64_t available_ram() {
@@ -62,7 +61,7 @@ inline std::string sha_file(const fs::path & p,uint64_t limit=UINT64_MAX) {
  if(f.bad())throw std::runtime_error("fingerprint read failed");unsigned char out[32];sha256_final(&h,out);static const char x[]="0123456789abcdef";std::string r;for(auto c:out){r+=x[c>>4];r+=x[c&15];}return r;
 }
 inline json facts(const std::string & path) {
- const auto name=canonical(path);if(!on_d(name))throw std::runtime_error("identity file is outside D");
+ const auto name=canonical(path);
 #if defined(_WIN32)
  WIN32_FILE_ATTRIBUTE_DATA d{};if(!GetFileAttributesExW(fs::u8path(name).c_str(),GetFileExInfoStandard,&d) || (d.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY))throw std::runtime_error("identity file is unavailable");
  const uint64_t size=(uint64_t(d.nFileSizeHigh)<<32)|d.nFileSizeLow;const uint64_t t=(uint64_t(d.ftLastWriteTime.dwHighDateTime)<<32)|d.ftLastWriteTime.dwLowDateTime;
@@ -144,10 +143,10 @@ struct policy {
  }
  bool configure(const std::string & path,const std::string & model,const std::string & mmproj,const json & config,const json & templates,std::string & reason,const std::function<std::string(const std::string&)> & resolve_module=module_path) {
   disable();const char *disabled=std::getenv("MSTY_AUTO_SSD_CACHE_DISABLED");if(disabled && std::string(disabled)=="1"){reason="disabled by launcher";return false;}try {
-   const auto policy_path=canonical(path);if(!on_d(policy_path))throw std::runtime_error("policy outside D");const auto root=read_json(fs::u8path(policy_path));
+   const auto policy_path=canonical(path);const auto root=read_json(fs::u8path(policy_path));
    if(root.at("schema")!=3 || root.at("prefix_mode")!=prefix_mode || root.at("max_file_bytes")!=max_file_limit || root.at("reserve_ram_bytes")!=ram_reserve || (!root.at("entries").is_array() || (root.at("entries").size()!=6 && root.at("entries").size()!=7)))throw std::runtime_error("policy schema/limits/count");
    max_total=root.at("max_total_bytes").get<uint64_t>();if(max_total==0 || max_total>32ull*1024*1024*1024)throw std::runtime_error("total cache limit");
-   dir=fs::u8path(canonical(root.at("cache_dir").get<std::string>()));if(!on_d(dir.generic_u8string()) || !fs::is_directory(dir) || dir.generic_u8string().size()>90)throw std::runtime_error("cache dir outside D/unavailable");
+   dir=fs::u8path(canonical(root.at("cache_dir").get<std::string>()));if(!fs::is_directory(dir))throw std::runtime_error("cache directory unavailable");
    std::set<std::string> ids;const json *entry=nullptr;
    for(const auto &e:root.at("entries")){const auto id=e.at("model_id").get<std::string>();if(!allowed_model(id) || !ids.insert(id).second)throw std::runtime_error("unapproved/duplicate model");if(e.at("identity").at("model").at("path")==canonical(model)){entry=&e;model_id=id;}}
    if(ids.size()==6 && ids.count("glm-4-9b-chat-1m-Q4_K_M.gguf"))throw std::runtime_error("six-model policy must omit only GLM Q4_K_M");

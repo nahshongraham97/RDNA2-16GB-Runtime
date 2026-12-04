@@ -2,19 +2,24 @@ RDNA2 Windows 16 GB preview
 
 AUTOMATIC SSD SAVE AND RESTORE IS ENABLED FOR ALL SIX PRESETS.
 The launcher generates a valid local identity policy automatically when you
-select a model. Extract to D:; cache files default to the short SSD path
-D:\Codex\cache\rdna2\<installation-id>. No manual cache commands are needed.
+select a model. Extract to a folder on any Windows drive. Cache and settings
+use writable user data beside the installation, with an automatic per-user
+LocalAppData fallback when needed. No manual cache commands are needed.
 The native server handles ordinary OpenAI Chat Completions requests from
 compatible apps. No app-specific client annotations or Msty files are needed.
 This standalone package does not include Msty, its MCP execution, persona
 or Skills Studio. Your client supplies its own active instructions and tools.
-Existing six-model cache results use the identical native binaries; the new
-portable policy/launcher wiring was not rerun at the user's request.
+The twelve accepted six-model cache cases are reused evidence. Version 0.1.2
+rebuilds the server DLL to remove the fixed-drive restriction; HIP, common and
+core modules are unchanged. The full binary set is therefore not identical
+to the measured set. No new model runs, tests or checks were performed for
+this server change or portable wiring, at the user's request.
 No model weights or projectors are bundled.
 
 1. Install Microsoft's official Visual C++2015-2022 x64 Redistributable and
    a compatible AMD driver. Extract the COMPLETE archive to a writable folder
-   on D:. This native cache version requires D: paths. Do not run inside ZIP.
+   on any Windows drive. Models and projectors may use any Windows drive too.
+   Do not run inside the ZIP.
 2. Double-click Start-RDNA2.cmd. Choose one of the six presets.
 3. Choose that exact model GGUF file. Vision presets also require the matching
    Q8 projector. GLM requires a compatible GLM OpenAI-tools Jinja template;
@@ -34,8 +39,10 @@ usage. Unrelated browser/application memory is not in the owned-process sum,
 but is reflected in the global-free-system-RAM limit. Sampled monitoring
 cannot guarantee that every very brief peak is captured.
 
-Paths and limits are saved only in user-data/settings.json beside this file.
-Delete/rename that file to choose paths again. Limits can be tightened there:
+Paths and limits are saved in the selected user-data/settings.json: beside the
+installation when writable, or in the automatic per-user LocalAppData fallback.
+The launcher reports its active user-data location. Delete/rename that settings
+file to choose paths again. Limits can be tightened there:
 MaxSystemRamMiB must be <=6144 MiB, MinFreeRamMiB must be >=2048 MiB. GpuIndex selects
 the AMD HIP device (default 0), renumbered as ROCm0 inside the process.
 No Windows settings, existing app installations or model files are changed.

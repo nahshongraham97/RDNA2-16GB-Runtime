@@ -1,5 +1,11 @@
 # Windows HIP build provenance
 
+## v0.1.2 portable cache paths
+
+The Windows release now includes a server implementation rebuilt to remove fixed-drive admission checks in `server-auto-ssd.h` and `server-auto-ssd-readiness.h`, plus the arbitrary 90-character cache-directory guard. `server-context.cpp` and `server-models.cpp` were recompiled through the recorded toolchain in an isolated source overlay, then linked with the existing qualified libraries/objects. HIP, common and core DLLs were retained. The build used one job, eight logical processors, BelowNormal priority and an available-RAM reserve. No model runs or runtime checks were performed, following the user's instruction. [Build receipt](rdna2/windows-release/portable-paths-build.json).
+
+The sections below describe the earlier measured base and are retained as historical provenance. Its server DLL hash is not the current v0.1.2 server hash. Cache algorithms, state formats and resource/integrity limits are unchanged; the new path admission and portable launcher wiring are not a new six-model qualification.
+
 The measured runtime was BeeLlama0.5.1, pinned to base commit prefix `6e10ebe3a`, with the native patches in this repository. The GPU is an RX6800XT, architecture **gfx1030**. The installed TheRock toolchain identified itself as AMD clang24.0.0git, LLVM source commit `bdc35841c97ff51400273b91d7bc05c96e19c2d9`, targeting `x86_64-pc-windows-msvc`.
 
 This document records the configurations actually used. The measured package combined a separately built HIP backend, common/core changes and a separately built CPU server DLL. A new clean unified build from this public checkout has not been run. Binary hashes in `build-provenance.json` identify the measured binaries; they are not a promise of bit-identical rebuilds.

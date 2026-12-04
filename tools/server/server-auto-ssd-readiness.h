@@ -32,8 +32,8 @@ inline bool enabled_for(const std::string & name) {
     const char * policy=std::getenv("MSTY_AUTO_SSD_CACHE_POLICY");
     if((disabled && std::string(disabled)=="1") || !policy || !*policy)return false;
     try {
-        if(!server_auto_ssd::on_d(server_auto_ssd::canonical(policy)))return false;
-        return policy_admits(server_auto_ssd::read_json(std::filesystem::u8path(policy)),name);
+        const auto policy_path=server_auto_ssd::canonical(policy);
+        return policy_admits(server_auto_ssd::read_json(std::filesystem::u8path(policy_path)),name);
     }catch(...){return false;}
 }
 struct token {int port=0;int64_t deadline=0;uint64_t generation=0;};

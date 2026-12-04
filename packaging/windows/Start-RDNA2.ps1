@@ -5,7 +5,7 @@ $ErrorActionPreference='Stop'
 $self=[Diagnostics.Process]::GetCurrentProcess();$self.ProcessorAffinity=[IntPtr]255;$self.PriorityClass='BelowNormal';$self.Dispose()
 $presets=@(Get-Rdna2Presets $PSScriptRoot)
 if($ListPresets){for($i=0;$i -lt $presets.Count;$i++){Write-Output "[$($i+1)] $(Get-Rdna2DisplayName $presets[$i].model_id) | $($presets[$i].model_id)"};exit 0}
-if(!$ConfigFile){$ConfigFile=Join-Path $PSScriptRoot 'user-data\settings.json'}
+if(!$ConfigFile){$ConfigFile=Join-Path (Get-Rdna2DataDirectory $PSScriptRoot) 'settings.json'}
 $mutexName='Local\RDNA2Portable-'+([BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($PSScriptRoot.ToLowerInvariant()))).Replace('-','').Substring(0,24))
 $mutex=New-Object Threading.Mutex($false,$mutexName);$held=$false
 try{
@@ -21,7 +21,7 @@ try{
    if($ValidateOnly -or $DryRun){if(!$settings.models.ContainsKey($selected.model_id)){throw 'This preset has no saved paths yet. Run the launcher normally to choose its files.'};$paths=$settings.models[$selected.model_id];Test-Rdna2ModelPaths $selected $paths|Out-Null;Test-Rdna2Limits $settings.limits|Out-Null}
    else{$paths=Set-Rdna2ModelPaths $selected $settings -ConsoleOnly:$ConsolePicker;$settings.lastPreset=$selected.model_id;Write-Rdna2Settings $ConfigFile $settings}
    if($ValidateOnly){Write-Output "Configuration valid: $($selected.model_id); 750000 context; 8 threads; 32768 maximum output; automatic SSD enabled at launch";break}
-   if($DryRun){$argumentsList=New-Rdna2Arguments $selected $paths ([int]$settings.Port) (Join-Path $PSScriptRoot 'webui') (Join-Path $PSScriptRoot 'user-data\ui-config.json');[pscustomobject]@{Executable=(Join-Path $PSScriptRoot 'bin\llama-server.exe');WorkingDirectory=(Join-Path $PSScriptRoot 'bin');Arguments=$argumentsList;AutomaticSSD=$true;CachePolicyGeneratedAtLaunch=$true}|ConvertTo-Json -Depth 5;break}
+   if($DryRun){$data=Get-Rdna2DataDirectory $PSScriptRoot;$argumentsList=New-Rdna2Arguments $selected $paths ([int]$settings.Port) (Join-Path $data 'webui') (Join-Path $data 'ui-config.json');[pscustomobject]@{Executable=(Join-Path $PSScriptRoot 'bin\llama-server.exe');WorkingDirectory=(Join-Path $PSScriptRoot 'bin');Arguments=$argumentsList;AutomaticSSD=$true;CachePolicyGeneratedAtLaunch=$true}|ConvertTo-Json -Depth 5;break}
    Start-Rdna2Runtime $PSScriptRoot $selected $paths $settings -NoBrowser:$NoBrowser
   }catch{if($Preset){throw};Write-Host "`n$($_.Exception.Message)" -ForegroundColor Yellow;Write-Host 'Files were not downloaded and context/quantization was not silently changed.'}
   if($Preset){break}

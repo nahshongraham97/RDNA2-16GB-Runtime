@@ -67,5 +67,6 @@
     "rocm_package_version": "10.2.0rc2",
     "rocm_version": "10.2.0"
   },
-  "Msty_application_material_included": false
+  "Msty_application_material_included": false,
+  "scope": "Historical prebuilt-base evidence for v0.1.0/v0.1.1. v0.1.2 rebuilds the server implementation for portable cache paths; see portable-paths-build.json and current runtime-copy manifest."
 }

@@ -54,10 +54,34 @@ function Get-Rdna2CacheTextHash([string]$Text) {
  $sha=[Security.Cryptography.SHA256]::Create()
  try{return ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($Text)))).Replace('-','').ToLowerInvariant()}finally{$sha.Dispose()}
 }
-function Initialize-Rdna2CacheNative {
+function Get-Rdna2CacheWritableDirectory([string]$Directory) {
+ if([string]::IsNullOrWhiteSpace($Directory) -or $Directory.IndexOfAny([char[]]"`0`r`n") -ge 0){throw 'Invalid cache storage directory'}
+ $full=[IO.Path]::GetFullPath($Directory);[IO.Directory]::CreateDirectory($full)|Out-Null
+ $probe=Join-Path $full ('.rdna2-write-'+[Guid]::NewGuid().ToString('N')+'.tmp');$stream=$null
+ try{$stream=[IO.File]::Open($probe,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None);$stream.WriteByte(0);$stream.Flush($true)}
+ finally{if($null -ne $stream){$stream.Dispose()};if([IO.File]::Exists($probe)){[IO.File]::Delete($probe)}}
+ return $full
+}
+function Get-Rdna2CacheDataDirectory([string]$Root,[string]$DataDirectory='') {
+ if($DataDirectory){try{return Get-Rdna2CacheWritableDirectory $DataDirectory}catch{}}
+ if(Get-Command Get-Rdna2DataDirectory -ErrorAction SilentlyContinue){try{return Get-Rdna2CacheWritableDirectory (Get-Rdna2DataDirectory $Root)}catch{}}
+ $install=[IO.Path]::GetFullPath($Root)
+ try{return Get-Rdna2CacheWritableDirectory (Join-Path $install 'user-data')}catch{}
+ $local=[Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
+ if([string]::IsNullOrWhiteSpace($local)){throw 'No writable installation or per-user cache directory is available'}
+ $key=(Get-Rdna2CacheTextHash ($install.TrimEnd([char[]]'\/').ToLowerInvariant())).Substring(0,12)
+ return Get-Rdna2CacheWritableDirectory (Join-Path (Join-Path $local 'RDNA2Runtime') $key)
+}
+function Get-Rdna2CacheScratchDirectory([string]$Root,[string]$DataDirectory='') {
+ if($DataDirectory){try{return Get-Rdna2CacheWritableDirectory (Join-Path $DataDirectory 'tmp')}catch{}}
+ if($env:TEMP -and [IO.Directory]::Exists($env:TEMP)){try{return Get-Rdna2CacheWritableDirectory $env:TEMP}catch{}}
+ $data=Get-Rdna2CacheDataDirectory $Root
+ return Get-Rdna2CacheWritableDirectory (Join-Path $data 'tmp')
+}
+function Initialize-Rdna2CacheNative([string]$DataDirectory='',[string]$Root=$PSScriptRoot) {
  if('RDNA2CacheNativeV1' -as [type]){return}
- # Windows PowerShell's compiler scratch files must stay on D: too.
- $scratch='D:\Codex\cache\rdna2\helper-temp';[IO.Directory]::CreateDirectory($scratch)|Out-Null
+ # Use the launcher's chosen writable data/temp directory, without a fixed drive.
+ $scratch=Get-Rdna2CacheScratchDirectory $Root $DataDirectory
  $oldTemp=$env:TEMP;$oldTmp=$env:TMP
  try {
   $env:TEMP=$scratch;$env:TMP=$scratch
@@ -77,7 +101,9 @@ public static class RDNA2CacheNativeV1 {
    if(h.IsInvalid)throw new IOException("Cache identity path is unavailable");
    var b=new StringBuilder(32768);uint n=GetFinalPathNameByHandle(h,b,(uint)b.Capacity,0);
    if(n==0 || n>=b.Capacity)throw new IOException("Cache identity path cannot be resolved");
-   string p=b.ToString();if(p.StartsWith(@"\\?\"))p=p.Substring(4);
+   string p=b.ToString();
+   if(p.StartsWith(@"\\?\UNC\",StringComparison.OrdinalIgnoreCase))p=@"\\"+p.Substring(8);
+   else if(p.StartsWith(@"\\?\",StringComparison.OrdinalIgnoreCase))p=p.Substring(4);
    var chars=p.Replace('\\','/').ToCharArray();for(int i=0;i<chars.Length;i++)if(chars[i]>='A'&&chars[i]<='Z')chars[i]=(char)(chars[i]+32);
    return new string(chars);
   }
@@ -126,7 +152,6 @@ public static class RDNA2CacheNativeV1 {
 function Get-Rdna2CachePath([string]$Path) {
  if([string]::IsNullOrWhiteSpace($Path) -or $Path.IndexOfAny([char[]]"`0`r`n") -ge 0){throw 'Invalid cache identity path'}
  Initialize-Rdna2CacheNative;$canonical=[RDNA2CacheNativeV1]::Canonical($Path)
- if(!$canonical.StartsWith('d:/',[StringComparison]::Ordinal)){throw 'Automatic SSD caching requires package, model and projector files on D:'}
  return $canonical
 }
 function Get-Rdna2CacheStat([string]$Path) {
@@ -174,19 +199,18 @@ function Write-Rdna2CacheAtomic([string]$Path,[string]$Json) {
 }
 function New-Rdna2CachePolicy {
  [CmdletBinding()]
- param([Parameter(Mandatory=$true)][string]$Root,[Parameter(Mandatory=$true)]$Preset,[Parameter(Mandatory=$true)]$Paths,$Settings=$null,[Collections.IDictionary]$Environment=@{},[string]$CacheDirectory='',[string]$PolicyPath='')
+ param([Parameter(Mandatory=$true)][string]$Root,[Parameter(Mandatory=$true)]$Preset,[Parameter(Mandatory=$true)]$Paths,$Settings=$null,[Collections.IDictionary]$Environment=@{},[string]$CacheDirectory='',[string]$PolicyPath='',[string]$DataDirectory='')
  $disabled=@{MSTY_AUTO_SSD_CACHE_DISABLED='1';MSTY_AUTO_SSD_CACHE_POLICY=''};$locker=$null
  try {
   $ids=@('glm-4-9b-chat-1m.i1-Q4_K_S.gguf','Huihui-Qwythos-9B-Claude-Mythos-5-1M-abliterated-Q4_K.gguf','PINQWEN-3.5-9B-1M-BF16.i1-Q4_K_S.gguf','Qwen2.5-7B-Instruct-1M-Q4_K_S.gguf','Qwythos-9B-Claude-Mythos-5-1M-heretic-abliterated.i1-Q4_K_S.gguf','Qwythos-9B-Claude-Mythos-5-1M-Q4_K_M.gguf')
   $id=[string](Get-Rdna2CacheValue $Preset 'model_id');if($ids -cnotcontains $id){throw 'Model is not one of the six reviewed presets'}
-  $rootCanonical=Get-Rdna2CachePath $Root
-  if(!$CacheDirectory){$CacheDirectory=Join-Path 'D:\Codex\cache\rdna2' (Get-Rdna2CacheTextHash $rootCanonical).Substring(0,12)}
-  if([IO.Path]::GetPathRoot([IO.Path]::GetFullPath($CacheDirectory)) -ine 'D:\'){throw 'Cache output must be on D:'}
-  [IO.Directory]::CreateDirectory($CacheDirectory)|Out-Null;$cache=Get-Rdna2CachePath $CacheDirectory
-  if($cache.Length -gt 90){throw 'Native cache directory must be at most90 characters'}
-  if(!$PolicyPath){$PolicyPath=Join-Path $Root 'user-data\auto-ssd-policy.json'}
-  if([IO.Path]::GetPathRoot([IO.Path]::GetFullPath($PolicyPath)) -ine 'D:\'){throw 'Cache policy output must be on D:'}
-  [IO.Directory]::CreateDirectory((Split-Path -Parent $PolicyPath))|Out-Null
+  $DataDirectory=Get-Rdna2CacheDataDirectory $Root $DataDirectory
+  Initialize-Rdna2CacheNative -DataDirectory $DataDirectory -Root $Root
+  if(!$CacheDirectory){$CacheDirectory=Join-Path $DataDirectory 'ssd-cache'}
+  try{$CacheDirectory=Get-Rdna2CacheWritableDirectory $CacheDirectory}catch{$CacheDirectory=Get-Rdna2CacheWritableDirectory (Join-Path $DataDirectory 'ssd-cache')}
+  $cache=Get-Rdna2CachePath $CacheDirectory
+  if(!$PolicyPath){$PolicyPath=Join-Path $DataDirectory 'auto-ssd-policy.json'}
+  try{$null=Get-Rdna2CacheWritableDirectory (Split-Path -Parent $PolicyPath)}catch{$PolicyPath=Join-Path $DataDirectory 'auto-ssd-policy.json';$null=Get-Rdna2CacheWritableDirectory $DataDirectory}
   $policyParent=Get-Rdna2CachePath (Split-Path -Parent $PolicyPath);$PolicyPath=Join-Path $policyParent ([IO.Path]::GetFileName($PolicyPath))
   $locker=[IO.File]::Open(($PolicyPath+'.lock'),[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
   $model=Get-Rdna2CacheFileFacts ([string](Get-Rdna2CacheValue $Paths 'model')) -Gguf

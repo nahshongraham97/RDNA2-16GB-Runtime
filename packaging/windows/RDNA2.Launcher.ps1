@@ -1,6 +1,23 @@
 # SPDX-License-Identifier: MIT
 Set-StrictMode -Version 2
 
+function Get-Rdna2DataDirectory([string]$Root) {
+ $full=[IO.Path]::GetFullPath($Root);$sha=[Security.Cryptography.SHA256]::Create()
+ try{$id=([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($full.ToLowerInvariant())))).Replace('-','').Substring(0,12).ToLowerInvariant()}finally{$sha.Dispose()}
+ $candidates=New-Object Collections.Generic.List[string];$candidates.Add((Join-Path $full 'user-data'))
+ $local=[Environment]::GetFolderPath('LocalApplicationData');if($local){$candidates.Add((Join-Path (Join-Path $local 'RDNA2Runtime') $id))}
+ $candidates.Add((Join-Path (Join-Path ([IO.Path]::GetTempPath()) 'RDNA2Runtime') $id))
+ foreach($candidate in $candidates){
+  try{
+   [IO.Directory]::CreateDirectory($candidate)|Out-Null
+   $probe=Join-Path $candidate ('.writable-'+[Guid]::NewGuid().ToString('N'))
+   $stream=New-Object IO.FileStream($probe,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None,1,[IO.FileOptions]::DeleteOnClose)
+   $stream.Dispose();return [IO.Path]::GetFullPath($candidate)
+  }catch{}
+ }
+ throw 'No writable per-installation or per-user data folder is available.'
+}
+
 function ConvertTo-Rdna2Hashtable($Value) {
  if($null -eq $Value){return $null}
  if($Value -is [Collections.IDictionary]){$out=@{};foreach($key in $Value.Keys){$out[$key]=ConvertTo-Rdna2Hashtable $Value[$key]};return $out}
@@ -101,7 +118,8 @@ function Get-Rdna2GpuSystemMiB([int[]]$ProcessIds,$Category) {
 }
 function Start-Rdna2Runtime([string]$Root,$Preset,$Paths,$Settings,[switch]$NoBrowser) {
  $exe=Join-Path $Root 'bin\llama-server.exe';if(!(Test-Path -LiteralPath $exe)){throw 'Packaged bin\llama-server.exe is missing. Extract the complete Windows release archive.'}
- $data=Join-Path $Root 'user-data';$logs=Join-Path $data 'logs';$tmp=Join-Path $data 'tmp';foreach($dir in @($data,$logs,$tmp)){New-Item -ItemType Directory -Force -Path $dir|Out-Null}
+ $data=Get-Rdna2DataDirectory $Root;$logs=Join-Path $data 'logs';$tmp=Join-Path $data 'tmp';$webRoot=Join-Path $data 'webui';foreach($dir in @($data,$logs,$tmp,$webRoot)){New-Item -ItemType Directory -Force -Path $dir|Out-Null}
+ foreach($asset in @('index.html','app.js','style.css')){Copy-Item -LiteralPath (Join-Path (Join-Path $Root 'webui') $asset) -Destination (Join-Path $webRoot $asset) -Force}
  $env:TEMP=$tmp;$env:TMP=$tmp
  if(!('RDNA2Portable.OwnedJob' -as [type])){Add-Type -Path (Join-Path $Root 'RDNA2.Job.cs')}
  $freeCounter=New-Object Diagnostics.PerformanceCounter('Memory','Available MBytes','',$true)
@@ -109,7 +127,7 @@ function Start-Rdna2Runtime([string]$Root,$Preset,$Paths,$Settings,[switch]$NoBr
  $available=[double]$freeCounter.NextValue();$reason=Test-Rdna2Budget $available 0 $Settings.limits;if($reason){$freeCounter.Dispose();throw "$reason. Close memory-heavy applications before loading a model."}
  $port=Get-Rdna2FreePort ([int]$Settings.Port);$uri="http://127.0.0.1:$port/";$ui=New-Rdna2UiConfig $Preset;$uiFile=Join-Path $data 'ui-config.json';$ui|ConvertTo-Json|Set-Content -LiteralPath $uiFile -Encoding UTF8
  $public=@{model=$Preset.model_id;label=(Get-Rdna2DisplayName $Preset.model_id);vision=[bool]$Preset.vision;context=750000;max_tokens=32768;temperature=[double]$Preset.request.temperature;automaticSSD=$true;systemRamCapGB=[math]::Round([double]$Settings.limits.MaxSystemRamMiB*1MB/1e9,2);freeRamFloorGB=[math]::Round([double]$Settings.limits.MinFreeRamMiB*1MB/1e9,2)}
- $argumentsList=New-Rdna2Arguments $Preset $Paths $port (Join-Path $Root 'webui') $uiFile
+ $argumentsList=New-Rdna2Arguments $Preset $Paths $port $webRoot $uiFile
  @{executable=$exe;workingDirectory=(Join-Path $Root 'bin');arguments=$argumentsList;apiBase=($uri+'v1');modelAlias=$Preset.model_id;automaticSSD=$true;systemRamCapGB=[math]::Round([double]$Settings.limits.MaxSystemRamMiB*1MB/1e9,2);freeRamFloorGB=[math]::Round([double]$Settings.limits.MinFreeRamMiB*1MB/1e9,2)}|ConvertTo-Json -Depth 8|Set-Content -LiteralPath (Join-Path $data 'last-launch-arguments.json') -Encoding UTF8
  $stamp=[DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ');$resourceFile=Join-Path $logs "$stamp-resources.csv";'Time,CPUPercentWholeMachine,NativeResidentMiB,GpuSystemRamMiB,SystemRamAggregateMiB,AvailableMiB,Action'|Set-Content -LiteralPath $resourceFile
  $saved=@{};$environment=Get-Content -LiteralPath (Join-Path $Root 'config\runtime-env.json') -Raw|ConvertFrom-Json
@@ -119,9 +137,9 @@ function Start-Rdna2Runtime([string]$Root,$Preset,$Paths,$Settings,[switch]$NoBr
  $changes.HIP_VISIBLE_DEVICES=[string]$Settings.GpuIndex;$changes.HSA_OVERRIDE_GFX_VERSION=$null;$changes.PATH=(Join-Path $Root 'bin')+';'+$env:PATH
  . (Join-Path $Root 'RDNA2.Cache.ps1')
  $cacheEnvironment=@{};foreach($property in $environment.environment.PSObject.Properties){$cacheEnvironment[$property.Name]=$changes[$property.Name]};$cacheEnvironment.HIP_VISIBLE_DEVICES=[string]$Settings.GpuIndex;$cacheEnvironment.HSA_OVERRIDE_GFX_VERSION=''
- $cache=New-Rdna2CachePolicy -Root $Root -Preset $Preset -Paths $Paths -Settings $Settings -Environment $cacheEnvironment
+ $cache=New-Rdna2CachePolicy -Root $Root -Preset $Preset -Paths $Paths -Settings $Settings -Environment $cacheEnvironment -DataDirectory $data
  if(!$cache.Enabled){$freeCounter.Dispose();throw ('Automatic SSD policy setup failed: '+$cache.Reason)}
- $public|ConvertTo-Json|Set-Content -LiteralPath (Join-Path $Root 'webui\launcher-config.json') -Encoding UTF8
+ $public|ConvertTo-Json|Set-Content -LiteralPath (Join-Path $webRoot 'launcher-config.json') -Encoding UTF8
  $changes.MSTY_AUTO_SSD_CACHE_POLICY=$cache.PolicyPath;$changes.MSTY_AUTO_SSD_CACHE_DISABLED=$null
  $publicEnvironment=@{};foreach($property in $environment.environment.PSObject.Properties){$publicEnvironment[$property.Name]=$changes[$property.Name]};$publicEnvironment.HIP_VISIBLE_DEVICES=[string]$Settings.GpuIndex;$publicEnvironment.MSTY_AUTO_SSD_CACHE_POLICY=$cache.PolicyPath;$publicEnvironment.MSTY_AUTO_SSD_CACHE_DISABLED='UNSET';$publicEnvironment.HSA_OVERRIDE_GFX_VERSION='UNSET';$publicEnvironment|ConvertTo-Json|Set-Content -LiteralPath (Join-Path $data 'last-launch-environment.json') -Encoding UTF8
  $job=$null;$process=$null

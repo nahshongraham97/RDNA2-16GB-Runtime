@@ -571,5 +571,6 @@
   "no_Msty_application_files_copied": true,
   "no_model_or_server_started_by_dependency_audit": true,
   "licenses_verbatim_notice_files": 29,
-  "license_index": "dependency-license-manifest.json"
+  "license_index": "dependency-license-manifest.json",
+  "scope": "Historical static import/dependency audit of the qualified base. v0.1.2 relinks its existing dependencies with two server translation units rebuilt for path admission; no new runtime checks."
 }
