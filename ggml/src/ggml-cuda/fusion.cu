@@ -150,25 +150,37 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor, cons
     return use_mul_mat_vec_f;
 }
 
-bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
+#ifndef GGML_RDNA2_MMVQ_FUSE_MAX_NCOLS
+#define GGML_RDNA2_MMVQ_FUSE_MAX_NCOLS 1
+#endif
+
+bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor, const ggml_tensor * gate) {
     ggml_tensor *       src0 = tensor->src[0];
     ggml_tensor *       src1 = tensor->src[1];
     const ggml_tensor * dst  = tensor;
 
-    const bool bad_padding_clear = ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
-                                   ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) &&
-                                   src0->view_src;
+    const auto bad_padding_clear = [](const ggml_tensor * w) {
+        return ggml_backend_buffer_get_usage(w->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
+               ggml_nbytes(w) != ggml_backend_buffer_get_alloc_size(w->buffer, w) &&
+               w->view_src;
+    };
 
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
-    bool use_mul_mat_vec_q = ggml_cuda_should_use_mmvq(src0->type, cc, src1->ne[1]) && !bad_padding_clear &&
+    bool use_mul_mat_vec_q = ggml_cuda_should_use_mmvq(src0->type, cc, src1->ne[1]) && !bad_padding_clear(src0) &&
                              (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16) && dst->type == GGML_TYPE_F32;
+
+    if (gate) {
+        const ggml_tensor * gsrc0 = gate->src[0];
+        use_mul_mat_vec_q = use_mul_mat_vec_q && !bad_padding_clear(gsrc0) &&
+                            ggml_cuda_should_use_mmvq(gsrc0->type, cc, gate->src[1]->ne[1]);
+    }
 
     // fusion is not universally faster on Pascal
     if (cc < GGML_CUDA_CC_VOLTA) {
         return false;
     }
-    //we only support fusion for ncols_dst = 1
-    if (tensor->op == GGML_OP_MUL_MAT && dst->ne[1] != 1) {
+    const int64_t max_mmvq_fuse_cols = GGML_CUDA_CC_IS_RDNA2(cc) ? GGML_RDNA2_MMVQ_FUSE_MAX_NCOLS : 1;
+    if (tensor->op == GGML_OP_MUL_MAT && dst->ne[1] > max_mmvq_fuse_cols) {
         return false;
     }
 
@@ -2343,7 +2355,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 break;
             }
 
-            if (ggml_cuda_should_fuse_mul_mat_vec_q(up_n)) {
+            if (ggml_cuda_should_fuse_mul_mat_vec_q(up_n, gate_n)) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate       = gate_n->src[0];
                 fusion_data.x_bias     = up_bias_tensor;
@@ -2405,7 +2417,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                     fused_node_count  = 3;
                     break;
                 }
+            }
 
+            if (ggml_cuda_should_fuse_mul_mat_vec_q(up, gate)) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate       = gate->src[0];
                 fusion_data.x_scale    = ggml_get_src_scale(up, 0);

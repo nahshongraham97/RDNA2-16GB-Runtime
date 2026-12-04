@@ -1014,6 +1014,10 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
             if (cublas_workspaces[i][j] != nullptr) {
                 CUDA_CHECK(cudaFree(cublas_workspaces[i][j]));
             }
+            if (q8_1_cache_data[i][j] != nullptr) {
+                CUDA_CHECK(cudaFree(q8_1_cache_data[i][j]));
+                q8_1_cache_data[i][j] = nullptr;
+            }
         }
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
         if (cublaslt_handles[i] != nullptr) {
@@ -3367,6 +3371,56 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
     ggml_cuda_concurrent_event * concurrent_event           = nullptr;
     bool                         should_launch_concurrent_events = false;
 
+    struct q8_1_capture_guard {
+        ggml_backend_cuda_context * ctx;
+        explicit q8_1_capture_guard(ggml_backend_cuda_context * c, bool cap) : ctx(c) {
+            ctx->q8_1_cache_capturing = cap;
+            ctx->invalidate_all_q8_1_caches();
+        }
+        ~q8_1_capture_guard() {
+            ctx->q8_1_cache_capturing = false;
+            ctx->invalidate_all_q8_1_caches();
+        }
+    } capture_guard(cuda_ctx, use_cuda_graph && cuda_graph_update_required);
+
+    const auto maybe_invalidate_q8_1_after_nodes = [&](const int first_idx, const int last_idx) {
+        if (is_concurrent_event_active || cuda_ctx->curr_stream_no != 0) {
+            cuda_ctx->invalidate_all_q8_1_caches();
+            return;
+        }
+        const int dev = cuda_ctx->device;
+        const char * c_begin = cuda_ctx->q8_1_cache_src1_begin[dev][0];
+        if (!c_begin) {
+            return;
+        }
+        const char * c_end = cuda_ctx->q8_1_cache_src1_end[dev][0];
+        auto overlaps_cached = [&](const ggml_tensor * t) -> bool {
+            if (!t || !t->data) {
+                return false;
+            }
+            const char * d_begin = (const char *) t->data;
+            const char * d_end   = d_begin + ggml_nbytes(t);
+            if (d_begin < c_end && c_begin < d_end) {
+                return true;
+            }
+            if (t->view_src && t->view_src->data) {
+                const char * v_begin = (const char *) t->view_src->data;
+                const char * v_end   = v_begin + ggml_nbytes(t->view_src);
+                if (v_begin < c_end && c_begin < v_end) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        for (int m = first_idx; m <= last_idx; ++m) {
+            const ggml_tensor * t = cgraph->nodes[m];
+            if (overlaps_cached(t) || (t->op == GGML_OP_CPY && overlaps_cached(t->src[1]))) {
+                cuda_ctx->invalidate_q8_1_cache(dev, 0);
+                return;
+            }
+        }
+    };
+
 #ifdef USE_CUDA_GRAPH
     ggml_cuda_graph * graph      = use_cuda_graph ? cuda_ctx->cuda_graph(graph_key) : nullptr;
     const int         chunk_size = ggml_cuda_graph_chunk_size();
@@ -3521,6 +3575,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                             nodes_to_skip + 1, ggml_op_name(node->op), node->name,
                             ggml_op_name(cgraph->nodes[last_fused]->op), cgraph->nodes[last_fused]->name);
 #endif
+                    maybe_invalidate_q8_1_after_nodes(i, i + nodes_to_skip);
                     i += nodes_to_skip;
                     continue;
                 }
@@ -3549,6 +3604,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
                 }
                 GGML_ASSERT(ok);
+
+                maybe_invalidate_q8_1_after_nodes(i, i);
 
                 if (!is_concurrent_event_active) {
                     try_launch_concurrent_event(node);

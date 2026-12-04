@@ -1709,6 +1709,30 @@ struct ggml_backend_cuda_context {
     ggml_cuda_pool & pool() {
         return pool(device);
     }
+
+    // Persistent Q8_1 activation cache for consecutive MMVQ ops reading the same src1 tensor.
+    void *      q8_1_cache_data[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
+    size_t      q8_1_cache_capacity[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
+    const char * q8_1_cache_src1_begin[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
+    const char * q8_1_cache_src1_end[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
+    ggml_type   q8_1_cache_src1_type[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
+    int64_t     q8_1_cache_ne[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS][4] = {};
+    int64_t     q8_1_cache_strides[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS][3] = {};
+    int64_t     q8_1_cache_ne10_padded[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
+    bool        q8_1_cache_capturing = false;
+
+    void invalidate_q8_1_cache(const int dev, const int s) {
+        q8_1_cache_src1_begin[dev][s] = nullptr;
+        q8_1_cache_src1_end[dev][s]   = nullptr;
+    }
+
+    void invalidate_all_q8_1_caches() {
+        for (int d = 0; d < GGML_CUDA_MAX_DEVICES; ++d) {
+            for (int s = 0; s < GGML_CUDA_MAX_STREAMS; ++s) {
+                invalidate_q8_1_cache(d, s);
+            }
+        }
+    }
 };
 
 struct ggml_cuda_mm_fusion_args_host {
