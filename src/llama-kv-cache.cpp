@@ -3015,6 +3015,15 @@ void llama_kv_cache::finish_tail_batch(bool success, bool payload_may_be_modifie
 }
 
 bool llama_kv_cache::get_can_shift() const {
+    // A fixed post-RoPE center must not itself be RoPE-shifted. Even if a
+    // caller enables context shift despite the required CLI/environment flag,
+    // report this experimental Qwen2 cache as unshiftable instead of rotating
+    // centered old keys into a different basis from newly inserted keys.
+    const char * key_center = getenv("LLAMA_QWEN2_K_CENTER_PREFIX");
+    if (model.arch == LLM_ARCH_QWEN2 && ggml_is_quantized(type_k()) &&
+            key_center && key_center[0] && strcmp(key_center, "0") != 0) {
+        return false;
+    }
     // Step35 uses per-layer RoPE dims; K-shift assumes a single global n_rot.
     if (model.arch == LLM_ARCH_STEP35) {
         return false;

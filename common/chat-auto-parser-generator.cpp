@@ -250,7 +250,8 @@ common_peg_parser analyze_tools::build_tool_parser_json_native(parser_build_cont
             format.per_call_start, format.per_call_end, inputs.tools, inputs.parallel_tool_calls,
             inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED, name_field, args_field, format.tools_array_wrapped,
             format.fun_name_is_key, format.id_field, format.gen_id_field, format.parameter_order, format.openai_wrapper_trigger, inputs.tool_choice);
-        tools_parser = p.trigger_rule("tool-calls", p.one_or_more(single_tool_parser + p.space()));
+        auto wrapped_calls = single_tool_parser + p.space();
+        tools_parser = p.trigger_rule("tool-calls", inputs.parallel_tool_calls ? p.one_or_more(wrapped_calls) : wrapped_calls);
     } else {
         tools_parser = p.standard_json_tools(
             format.section_start, format.section_end, inputs.tools, inputs.parallel_tool_calls,
@@ -327,11 +328,30 @@ common_peg_parser analyze_tools::build_tool_parser_tag_json(parser_build_context
     const auto & inputs      = ctx.inputs;
 
     common_peg_parser tool_choice = p.choice();
+    std::vector<std::string> unwrapped_tool_starts;
 
     common_chat_foreach_tool(inputs.tools, inputs.tool_choice, [&](size_t tool_index, const json & tool) {
         const auto & func   = tool.at("function");
         std::string  name   = func.at("name");
         const auto   schema = common_chat_tool_parameters(func);
+
+        // Native GLM-style calls have no section/per-call wrapper. Recognize
+        // their function header so ordinary final text can be consumed while
+        // partial headers remain withheld by the streaming until matcher.
+        std::string tool_start = function.name_prefix + name + function.name_suffix;
+        if (function.name_suffix.empty()) {
+            tool_start += function.args_separator;
+        }
+        if (function.name_suffix.empty() && function.args_separator.empty()) {
+            // A bare name is not a boundary: "retrieve" also prefixes ordinary
+            // prose such as "retrieved". GLM metadata is separated from its
+            // JSON body by a newline; also retain compact JSON call forms.
+            for (const char * boundary : { "\n", "\r\n", "{", "[", " {", " [", "\t{", "\t[" }) {
+                unwrapped_tool_starts.push_back(tool_start + boundary);
+            }
+        } else {
+            unwrapped_tool_starts.push_back(std::move(tool_start));
+        }
 
         // Build call_id parser based on position (if supported)
         bool have_call_id = false;
@@ -389,7 +409,17 @@ common_peg_parser analyze_tools::build_tool_parser_tag_json(parser_build_context
     }
 
     std::string trigger_marker       = !format.section_start.empty() ? format.section_start : format.per_call_start;
-    auto        content_before_tools = trigger_marker.empty() ? p.eps() : p.until(trigger_marker);
+    auto        content_before_tools = trigger_marker.empty()
+        ? (unwrapped_tool_starts.empty() ? p.rest() : p.until_one_of(unwrapped_tool_starts))
+        : p.until(trigger_marker);
+    if (trigger_marker.empty()) {
+        // Native GLM may place assistant text after its JSON call. Preserve
+        // that content, but stop at another known call header so a second
+        // call cannot be silently consumed as text when parallel is disabled.
+        auto trailing_content = p.optional(p.content(content_before_tools));
+        auto leading_content = require_calls ? p.eps() : p.optional(p.content(content_before_tools));
+        return ctx.reasoning_parser + leading_content + tool_calls + trailing_content + p.end();
+    }
     return ctx.reasoning_parser + p.optional(p.content(content_before_tools)) + tool_calls + p.end();
 }
 

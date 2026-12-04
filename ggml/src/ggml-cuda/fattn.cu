@@ -5,6 +5,7 @@
 #include "fattn-mma-f16.cuh"
 #include "fattn-tile.cuh"
 #include "fattn-vec.cuh"
+#include "fattn-standard-window.cuh"
 #include "fattn.cuh"
 
 #if !defined(GGML_USE_MUSA)
@@ -998,6 +999,10 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
 
     const ggml_tensor * Q = dst->src[0];
 
+#if defined(GGML_USE_HIP)
+    if (ggml_cuda_fattn_standard_window_requested(device,dst)) return ggml_nbytes(dst);
+#endif
+
     if (ggml_cuda_flash_attn_ext_kvarn_uses_views(dst)) {
         // Descriptor-native KVarN does not need materialized F16 K/V buffers,
         // but the upstream MMA kernels still use the fixup workspace placed
@@ -1165,6 +1170,9 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         return;
     }
 
+#if defined(GGML_USE_HIP)
+    if (ggml_cuda_fattn_standard_try_window(ctx,dst)) return;
+#endif
     ggml_cuda_flash_attn_ext_dispatch(ctx, dst);
 }
 

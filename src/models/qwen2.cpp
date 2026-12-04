@@ -1,4 +1,97 @@
 #include "models.h"
+#include <cstring>
+// Experimental opt-in centering of standard quantized Qwen2 key caches.
+// This is after native RoPE and before build_attn()'s cache Hadamard transform,
+// so body, current keys and exact tails all receive the same constant shift.
+// Values and all original model tensors remain unchanged.
+#include "../llama-kv-cache.h"
+#include "ggml-backend.h"
+#include <cerrno>
+#include <cstdlib>
+#include <stdexcept>
+
+namespace {
+static uint32_t codex_qwen2_center_prefix() {
+    const char * value = std::getenv("LLAMA_QWEN2_K_CENTER_PREFIX");
+    if (value == nullptr || value[0] == '\0' || std::strcmp(value, "0") == 0) {
+        return 0;
+    }
+    char * end = nullptr;
+    errno = 0;
+    const unsigned long result = std::strtoul(value, &end, 10);
+    if (errno != 0 || end == value || *end != '\0' || result == 0 || result > 1048576) {
+        throw std::runtime_error("LLAMA_QWEN2_K_CENTER_PREFIX must be0(disabled) or an integer1..1048576");
+    }
+    return uint32_t(result);
+}
+
+static bool codex_qwen2_standard_quant_key(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_Q2_0S: case GGML_TYPE_Q2_1:
+        case GGML_TYPE_Q3_0: case GGML_TYPE_Q3_1:
+        case GGML_TYPE_Q4_0: case GGML_TYPE_Q4_1:
+        case GGML_TYPE_Q5_0: case GGML_TYPE_Q5_1:
+        case GGML_TYPE_Q6_0: case GGML_TYPE_Q6_1:
+        case GGML_TYPE_Q8_0:
+            return true;
+        default:
+            return false;
+    }
+}
+
+class codex_qwen2_key_center_input final : public llm_graph_input_i {
+public:
+    ggml_tensor * tensor;
+    std::vector<float> center;
+
+    codex_qwen2_key_center_input(ggml_context * ctx, ggml_tensor * bias,
+            int64_t head_dim, int64_t kv_heads, const llama_rope_params & rope,
+            uint32_t prefix, bool metadata_only) {
+        if (head_dim != 128 || kv_heads != 4 || bias == nullptr ||
+                bias->type != GGML_TYPE_F32 || ggml_nelements(bias) != head_dim * kv_heads ||
+                rope.type != LLAMA_ROPE_TYPE_NEOX || rope.n_rot != head_dim ||
+                rope.n_offs != 0 || rope.factors != nullptr || rope.ext_factor != 0.0f ||
+                !std::isfinite(rope.freq_base) || rope.freq_base <= 1.0f ||
+                !std::isfinite(rope.freq_scale) || rope.freq_scale <= 0.0f ||
+                rope.attn_factor != 1.0f) {
+            throw std::runtime_error("Qwen2 analytic key centering requires standardD128/GQA4 F32 K bias and unextended NEOX RoPE");
+        }
+        std::vector<float> source(size_t(head_dim * kv_heads), 0.0f);
+        if (!metadata_only) {
+            ggml_backend_tensor_get(bias, source.data(), 0, source.size() * sizeof(float));
+        }
+        center.resize(source.size());
+        const int64_t half = head_dim / 2;
+        for (int64_t head = 0; head < kv_heads; ++head) {
+            const int64_t offset = head * head_dim;
+            for (int64_t d = 0; d < half; ++d) {
+                const double theta = std::pow(double(rope.freq_base), -2.0 * d / head_dim) * rope.freq_scale;
+                const double amplitude = prefix == 1 ? 1.0 :
+                    std::sin(double(prefix) * theta / 2.0) / (double(prefix) * std::sin(theta / 2.0));
+                const double phase = double(prefix - 1) * theta / 2.0;
+                const double c = amplitude * std::cos(phase);
+                const double s = amplitude * std::sin(phase);
+                const double a = source[size_t(offset + d)];
+                const double b = source[size_t(offset + d + half)];
+                center[size_t(offset + d)] = float(a * c - b * s);
+                center[size_t(offset + d + half)] = float(a * s + b * c);
+            }
+        }
+        tensor = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, head_dim, kv_heads, 1);
+        ggml_set_input(tensor);
+    }
+
+    void set_input(const llama_ubatch *) override {
+        ggml_backend_tensor_set(tensor, center.data(), 0, center.size() * sizeof(float));
+    }
+
+    bool can_reuse(const llm_graph_params &) override {
+        // Fixed model, RoPE settings and environment for this context's life.
+        return true;
+    }
+};
+} // namespace
+
 
 void llama_model_qwen2::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
@@ -65,6 +158,17 @@ llama_model_qwen2::graph::graph(const llm_graph_params & params) : llm_graph_con
     ggml_tensor * inp_pos = build_inp_pos();
 
     auto * inp_attn = build_attn_inp_kv();
+    const uint32_t key_center_prefix = codex_qwen2_center_prefix();
+    const bool key_center_enabled = key_center_prefix > 0 &&
+        codex_qwen2_standard_quant_key(inp_attn->mctx->type_k());
+    if (key_center_enabled) {
+        const char * context_shift = std::getenv("LLAMA_ARG_CONTEXT_SHIFT");
+        if (context_shift == nullptr || std::strcmp(context_shift, "0") != 0) {
+            throw std::runtime_error("Qwen2 key centering requires LLAMA_ARG_CONTEXT_SHIFT=0 (--no-context-shift)");
+        }
+        LLAMA_LOG_INFO("Qwen2 K centering enabled: analytic-prefix=%u layers=%lld; original weights unchanged; requires --no-context-shift\n",
+            key_center_prefix, (long long) n_layer);
+    }
 
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
@@ -85,6 +189,17 @@ llama_model_qwen2::graph::graph(const llm_graph_params & params) : llm_graph_con
 
             Qcur = build_rope(Qcur, inp_pos, il);
             Kcur = build_rope(Kcur, inp_pos, il);
+
+            if (key_center_enabled) {
+                auto input = std::make_unique<codex_qwen2_key_center_input>(
+                    ctx0, model.layers[il].wk_b, n_embd_head, n_head_kv,
+                    model.get_rope_params(cparams, il), key_center_prefix, model.no_alloc());
+                ggml_tensor * center = input->tensor;
+                ggml_format_name(center, "qwen2_key_center-%d", il);
+                res->add_input(std::move(input));
+                Kcur = ggml_sub(ctx0, Kcur, center);
+                cb(Kcur, "Kcur_centered", il);
+            }
 
             cb(Qcur, "Qcur", il);
             cb(Kcur, "Kcur", il);

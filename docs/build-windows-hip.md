@@ -1,0 +1,111 @@
+# Windows HIP build provenance
+
+The measured runtime was BeeLlama0.5.1, pinned to base commit prefix `6e10ebe3a`, with the native patches in this repository. The GPU is an RX6800XT, architecture **gfx1030**. The installed TheRock toolchain identified itself as AMD clang24.0.0git, LLVM source commit `bdc35841c97ff51400273b91d7bc05c96e19c2d9`, targeting `x86_64-pc-windows-msvc`.
+
+This document records the configurations actually used. The measured package combined a separately built HIP backend, common/core changes and a separately built CPU server DLL. A new clean unified build from this public checkout has not been run. Binary hashes in `build-provenance.json` identify the measured binaries; they are not a promise of bit-identical rebuilds.
+
+## Prerequisites and directories
+
+Use Visual Studio2022BuildTools with the x64 developer environment and WindowsSDK, CMake, Ninja, and a compatible Windows TheRock SDK. The observed SDK provided `lib/llvm/bin/clang.exe`, `lib/llvm/bin/clang++.exe`, `bin/hipcc.exe`, HIP/hipBLAS CMake packages, and `lib/llvm/amdgcn/bitcode`. Do not substitute CUDA or assume every stock AMD package has this layout.
+
+Set these environment variables to your own directories. None is an inherited machine path:
+
+```powershell
+$source = (Get-Location).Path
+$work = $env:RUNTIME_BUILD_ROOT
+$rock = $env:THEROCK_ROOT
+$vs = $env:VS_BUILD_TOOLS_ROOT
+if (!$work -or !$rock -or !$vs) { throw 'Set RUNTIME_BUILD_ROOT, THEROCK_ROOT and VS_BUILD_TOOLS_ROOT first.' }
+New-Item -ItemType Directory -Force -Path "$work/tmp" | Out-Null
+$env:TEMP = "$work/tmp"
+$env:TMP = $env:TEMP
+$env:CCACHE_DIR = "$work/ccache"
+$env:ROCM_PATH = $rock
+$env:HIP_PATH = $rock
+$env:HIP_PLATFORM = 'amd'
+$env:HIP_CLANG_PATH = "$rock/lib/llvm/bin"
+$env:CMAKE_BUILD_PARALLEL_LEVEL = '1'
+$env:CL = '/MP1'
+$self = [Diagnostics.Process]::GetCurrentProcess()
+$self.ProcessorAffinity = [IntPtr]255
+$self.PriorityClass = 'BelowNormal'
+Import-Module "$vs/Common7/Tools/Microsoft.VisualStudio.DevShell.dll"
+Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+$cmake = "$vs/Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin/cmake.exe"
+$env:PATH = "$rock/bin;$rock/lib/llvm/bin;$env:PATH"
+```
+
+Affinity255 uses eight logical processors on the measured16-logical-processor host; choose an appropriate mask for another machine. Native model threads and build job count are separate controls. The recorded full backend build used two jobs; later targeted compiles and server links used one. Use a resource monitor and leave adequate free system RAM; these commands do not implement the original application's process-tree guard.
+
+## HIP backend: recorded configure flags
+
+The following argument values are transcribed from the successful configure script and effective CMake cache. Only source, SDK and output directories have been parameterized:
+
+```powershell
+& $cmake -S $source -B "$work/hip" -G Ninja `
+  -DCMAKE_BUILD_TYPE=Release `
+  "-DCMAKE_C_COMPILER=$rock/lib/llvm/bin/clang.exe" `
+  "-DCMAKE_CXX_COMPILER=$rock/lib/llvm/bin/clang++.exe" `
+  "-DCMAKE_PREFIX_PATH=$rock" `
+  "-DCMAKE_CXX_FLAGS=--rocm-path=$rock --rocm-device-lib-path=$rock/lib/llvm/amdgcn/bitcode" `
+  -DGPU_TARGETS=gfx1030 -DAMDGPU_TARGETS=gfx1030 `
+  -DBUILD_SHARED_LIBS=ON -DGGML_BACKEND_DL=ON `
+  -DGGML_CPU=OFF -DGGML_HIP=ON -DGGML_CUDA=OFF -DGGML_VULKAN=OFF -DGGML_OPENMP=OFF `
+  '-DGGML_CUDA_FA_QUANTS=f16-f16,q4_0-q3_0,q4_0-q3_1,q4_0-q2_0s,q3_1-q2_1,q3_1-q2_0s' `
+  -DGGML_CUDA_KVARN=ON `
+  -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_EXAMPLES=OFF `
+  -DLLAMA_BUILD_SERVER=OFF -DLLAMA_CURL=OFF
+& $cmake --build "$work/hip" --target ggml-hip --parallel 1
+```
+
+The effective cache also recorded `GGML_HIP_NO_VMM=ON`, `GGML_CUDA_FA=ON` and `HIP_PLATFORM=amd`. Those came from the configured source/defaults and environment; they are not evidence that unrelated release versions use identical defaults. The HIP backend intentionally shares CUDA-named quantization and attention switches in this source tree.
+
+The final standard-cache change recompiled only `ggml-cuda/fattn.cu`, then linked the existing199-object backend. The older KVarN window implementation had previously required the full HIP backend build. The final opt-in standard route covers q4_0 K with q3_0 or q3_1 V, D256/GQA4 and3–16 query rows on the reviewed RDNA2 path. Query rows1–2 retain the original direct quantized decode path. Its scratch chunk is1024, not the earlier unqualified4096 experiment.
+
+## Common and server: recorded separate build
+
+The successful common/server configure used a small CMake wrapper which called `add_subdirectory(<runtime-source> bee)` and registered CPU parser test programs. The flags were:
+
+```text
+CMAKE_BUILD_TYPE=Release
+CMAKE_C_COMPILER=<THEROCK_ROOT>/lib/llvm/bin/clang.exe
+CMAKE_CXX_COMPILER=<THEROCK_ROOT>/lib/llvm/bin/clang++.exe
+BUILD_SHARED_LIBS=ON
+GGML_BACKEND_DL=ON
+GGML_CPU=OFF
+GGML_HIP=OFF
+GGML_CUDA=OFF
+GGML_VULKAN=OFF
+GGML_OPENMP=OFF
+GGML_NATIVE=OFF
+LLAMA_BUILD_COMMON=ON
+LLAMA_BUILD_TESTS=OFF
+LLAMA_BUILD_TOOLS=ON
+LLAMA_BUILD_SERVER=ON
+LLAMA_BUILD_APP=OFF
+LLAMA_BUILD_EXAMPLES=OFF
+LLAMA_BUILD_UI=OFF
+LLAMA_USE_PREBUILT_UI=OFF
+LLAMA_CURL=OFF
+LLAMA_CONNECT=OFF
+```
+
+The final server changes compiled `server-models.cpp` from its recorded compile command and `server-context.cpp` through the `server-context.lib` target. The final DLL was linked against these existing objects/libraries:
+
+```text
+server.cpp.obj, server-connect.cpp.obj, server-http.cpp.obj,
+server-models.cpp.obj, server-models-sched.cpp.obj,
+server-context.lib, llama-ui.lib, cpp-httplib.lib,
+llama-common.lib, llama-common-base.lib, mtmd.lib,
+llama.lib, ggml.lib, ggml-base.lib, vendor-hash.lib
+```
+
+The clang link used `-shared -fuse-ld=lld-link`, the generated `exports.def`, Release optimization, the dynamic MSVC runtime, and the configured Windows system libraries. No HIP translation units were rebuilt for the final six-model admission change. The native common/core/HIP DLLs were retained and static import/export compatibility was checked before packaging.
+
+This is provenance for the measured mixed package, not an unverified one-command public server build. The historical wrapper also referenced private test inputs; it is deliberately not copied wholesale. The public native tests are under `tests/rdna2/`. Register/build them against the corresponding fork libraries and supply external model templates where required. The KVarN fixture needs the separately exported timing patch to `tests/test-kvarn.cpp`. Synthetic bias/policy fixtures are not model-inference qualifications. See the native test manifest for what was adapted and what has not been rerun publicly.
+
+## Runtime closure and qualification
+
+Keep compatible TheRock HIP, hipBLAS/rocBLAS and runtime dependencies beside the built package or on its process-local search path. Do not mix unrelated core/common/backend DLLs solely because filenames match. A fresh build must generate new automatic-SSD runtime identities from its actual module files; measured local hashes cannot be copied into a new policy.
+
+The recorded backend qualification included360 bounded GPU comparison cases and460 CPU assertions. The final count-only server change passed178 admission,289 readiness,113 synthetic-seven-policy and109 real-six-policy CPU assertions. These are historical test results for the measured implementation; exporting source is not a new GPU or clean-build pass.

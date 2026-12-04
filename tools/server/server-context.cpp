@@ -5,6 +5,7 @@
 #include "server-chat.h"
 #include "server-adaptive-dm.h"
 #include "server-common.h"
+#include "server-auto-ssd.h"
 #include "server-decision.h"
 #include "server-http.h"
 #include "server-loop-guard.h"
@@ -1308,6 +1309,16 @@ private:
     // use server_context methods instead
 
     common_params params_base;
+    server_auto_ssd::policy auto_ssd;
+    bool auto_ssd_initialized = false;
+    int auto_ssd_restore_task = -1;
+    bool auto_ssd_restore_committed = false;
+    bool auto_ssd_restore_retry = false;
+    struct auto_ssd_boundary { std::string kind,hash;size_t tokens=0;bool pending=true; };
+    std::map<std::string,server_auto_ssd::policy> auto_ssd_caches;
+    std::vector<auto_ssd_boundary> auto_ssd_targets;
+    std::string auto_ssd_tool_hash;
+
 
     // note: keep these alive - they determine the lifetime of the model, context, etc.
     common_init_result_ptr llama_init;
@@ -1440,6 +1451,9 @@ private:
     // load the model and initialize llama_context
     // this may also be called to resume from sleeping state
     bool load_model(common_params & params) {
+        auto_ssd = {};auto_ssd_initialized = false;auto_ssd_targets.clear();auto_ssd_tool_hash.clear();
+        auto_ssd_restore_task = -1;auto_ssd_restore_committed = false;auto_ssd_restore_retry = false;
+
         load_progress_data load_progress_text  (this, "text_model");
         load_progress_data load_progress_mmproj(this, "mmproj_model");
         load_progress_data load_progress_spec  (this, "spec_model");
@@ -3429,6 +3443,165 @@ private:
     }
 
     // returns false to decline the task, it is offered again after the decode is done
+    json auto_ssd_config() const {
+        auto type_name = [](ggml_type type, int bits) { return bits > 0 ? "kvarn"+std::to_string(bits) : std::string(ggml_type_name(type)); };
+        json overrides=json::array();
+        for(const auto & v:params_base.kv_overrides) {
+            if(!v.key[0])continue;
+            json item={{"key",v.key}};
+            switch(v.tag) {
+                case LLAMA_KV_OVERRIDE_TYPE_INT:item["type"]="int";item["value"]=v.val_i64;break;
+                case LLAMA_KV_OVERRIDE_TYPE_FLOAT:item["type"]="float";item["value"]=v.val_f64;break;
+                case LLAMA_KV_OVERRIDE_TYPE_BOOL:item["type"]="bool";item["value"]=v.val_bool;break;
+                case LLAMA_KV_OVERRIDE_TYPE_STR:item["type"]="str";item["value"]=v.val_str;break;
+            }
+            overrides.push_back(item);
+        }
+        const char * fa=params_base.flash_attn_type==LLAMA_FLASH_ATTN_TYPE_ENABLED?"on":(params_base.flash_attn_type==LLAMA_FLASH_ATTN_TYPE_DISABLED?"off":"auto");
+        size_t used=0;const auto tail=std::stoull(params_base.kv_tail_tokens,&used);if(used!=params_base.kv_tail_tokens.size())throw std::runtime_error("auto SSD requires simple exact-tail count");
+        return {{"n_ctx",params_base.n_ctx},{"n_ctx_allocated",llama_n_ctx(ctx_tgt)},{"n_parallel",params_base.n_parallel},
+            {"cache_type_k",type_name(params_base.cache_type_k,params_base.cache_kvarn_bits_k)},
+            {"cache_type_v",type_name(params_base.cache_type_v,params_base.cache_kvarn_bits_v)},
+            {"kv_tail_tokens",tail},{"kv_tail_type",params_base.kv_tail_type==GGML_TYPE_COUNT?"auto":ggml_type_name(params_base.kv_tail_type)},
+            {"kvarn_window_chunk",params_base.kvarn.window_chunk},{"n_batch",params_base.n_batch},{"n_ubatch",params_base.n_ubatch},
+            {"n_threads",params_base.cpuparams.n_threads},{"n_threads_batch",params_base.cpuparams_batch.n_threads},
+            {"n_gpu_layers",params_base.n_gpu_layers},{"flash_attn",fa},{"load_mode",llama_load_mode_name(params_base.load_mode)},
+            {"use_jinja",params_base.use_jinja},{"kv_unified",params_base.kv_unified},{"image_max_tokens",params_base.image_max_tokens},
+            {"rope_freq_base",params_base.rope_freq_base},{"rope_freq_scale",params_base.rope_freq_scale},{"kv_overrides",overrides}};
+    }
+
+    bool auto_ssd_prefix_hash(const server_tokens &input,size_t count,std::string &hash) const {
+        if(count==0 || count>input.size() || count>server_auto_ssd::max_prefix_count)return false;
+        auto prefix=input.clone();prefix.keep_first(count);
+        std::string bytes;bytes.reserve(count*sizeof(llama_token));
+        auto append=[&](const void *p,size_t n){bytes.append(static_cast<const char*>(p),n);};
+        for(size_t i=0;i<count;){
+            const auto token=prefix[i];append(&token,sizeof(token));
+            if(token!=LLAMA_TOKEN_NULL){++i;continue;}
+            const auto &chunk=prefix.find_chunk(i);if(!chunk)return false;
+            const auto n=mtmd_input_chunk_get_n_tokens(chunk.get());if(n==0 || i+n>count)return false;
+            const std::string_view id=mtmd_input_chunk_get_id(chunk.get());const uint64_t fields[]={i,n,uint64_t(mtmd_input_chunk_get_n_pos(chunk.get())),id.size()};append(fields,sizeof(fields));append(id.data(),id.size());i+=n;
+        }
+        hash=hash_sha256_hex(bytes.data(),bytes.size());return true;
+    }
+
+    void auto_ssd_before_task(const server_task &task) noexcept {
+        auto_ssd_targets.clear();
+        try {
+            const char *path=std::getenv("MSTY_AUTO_SSD_CACHE_POLICY"),*off=std::getenv("MSTY_AUTO_SSD_CACHE_DISABLED");
+            if(!path || !*path || (off && std::string(off)=="1"))return;
+            if(task.type!=SERVER_TASK_TYPE_COMPLETION || !task.params.cache_prompt || task.is_child() || task.is_parent() || task.is_stateless() || params_base.n_parallel!=1 || slots.size()!=1 || spec || ctx_dft || params_base.n_ctx_checkpoints!=0 || !task.params.lora.empty() || !params_base.lora_adapters.empty())return;
+            static const std::string tag="msty-auto-ssd-v3:";
+            if(task.params.control_text.rfind(tag,0)!=0 || task.params.control_text.size()>8192)return;
+            const auto meta=server_auto_ssd::json::parse(task.params.control_text.substr(tag.size()));
+            if(meta.at("schema")!=3 || meta.at("prefix_mode")!=server_auto_ssd::prefix_mode)return;
+            auto_ssd_tool_hash=meta.at("tool_schema_sha256").get<std::string>();if(!server_auto_ssd::hex64(auto_ssd_tool_hash))return;
+            std::set<std::string> kinds;
+            for(const auto &v:meta.at("boundaries")){
+                auto_ssd_boundary x;x.kind=v.at("kind").get<std::string>();x.tokens=v.at("tokens").get<size_t>();x.hash=v.at("prefix_sha256").get<std::string>();
+                if(!server_auto_ssd::allowed_kind(x.kind) || !kinds.insert(x.kind).second || x.tokens==0 || x.tokens>=task.tokens.size())continue;
+                std::string actual;if(!auto_ssd_prefix_hash(task.tokens,x.tokens,actual) || actual!=x.hash)continue;auto_ssd_targets.push_back(x);
+            }
+            if(auto_ssd_targets.empty())return;
+            std::sort(auto_ssd_targets.begin(),auto_ssd_targets.end(),[](const auto&a,const auto&c){return a.tokens<c.tokens;});
+            if(!auto_ssd_initialized){
+                auto_ssd_initialized=true;std::string reason;
+                const json templates={{"default_sha256",server_auto_ssd::digest(common_chat_templates_source(chat_params.tmpls.get(),""))},{"tool_use_sha256",server_auto_ssd::digest(common_chat_templates_source(chat_params.tmpls.get(),"tool_use"))}};
+                if(!auto_ssd.configure(path,params_base.model.path,params_base.mmproj.path,server_auto_ssd::json::parse(auto_ssd_config().dump()),server_auto_ssd::json::parse(templates.dump()),reason)){SRV_WRN("auto_ssd disabled: %s\n",reason.c_str());return;}
+                for(const auto *kind:{"setup","turn","tools_append"}){auto_ssd_caches[kind]=auto_ssd;auto_ssd_caches[kind].select_kind(kind);}
+                for(size_t n=4096;n<=9*4096;n+=4096){const auto kind="checkpoint_"+std::to_string(n);auto_ssd_caches[kind]=auto_ssd;auto_ssd_caches[kind].select_kind(kind);}
+                SRV_INF("auto_ssd enabled: model=%s mode=incremental_pre_prompt_v1\n",auto_ssd.model_id.c_str());
+            }
+            if(!auto_ssd.enabled)return;
+            for(auto &x:auto_ssd_targets){const auto &cache=auto_ssd_caches.at(x.kind);x.pending=cache.last_capture!=x.hash;}
+            (void)auto_ssd_restore_empty(slots.front(),task,false);
+        }catch(const std::exception&e){auto_ssd_targets.clear();SRV_WRN("auto_ssd request metadata skipped: %s\n",e.what());}
+    }
+
+    bool auto_ssd_restore_empty(server_slot &slot,const server_task &task,bool selected_empty) noexcept {
+        bool commit_started=false;
+        try {
+            const char *off=std::getenv("MSTY_AUTO_SSD_CACHE_DISABLED");
+            if((off && std::string(off)=="1") || auto_ssd_targets.empty() || task.type!=SERVER_TASK_TYPE_COMPLETION || !task.params.cache_prompt || task.is_child() || task.is_parent() || task.is_stateless() || params_base.n_parallel!=1 || spec || ctx_dft || params_base.n_ctx_checkpoints!=0 || !task.params.lora.empty() || !params_base.lora_adapters.empty())return false;
+            if(!server_auto_ssd::can_restore(auto_ssd.enabled,slot.is_processing(),selected_empty,slot.task && slot.task->id==task.id,slot.state==SLOT_STATE_GENERATING,slot.prompt.tokens.size(),slot.stats.n_prompt_processed,batch.size()))return false;
+            if(auto_ssd_restore_task==task.id){if(!selected_empty || !auto_ssd_restore_committed || auto_ssd_restore_retry)return false;auto_ssd_restore_retry=true;}
+            else{auto_ssd_restore_task=task.id;auto_ssd_restore_committed=false;auto_ssd_restore_retry=false;}
+            server_auto_ssd::lock owned(auto_ssd.dir/"auto-v3.lock");if(!owned)return false;
+            struct candidate {std::string kind,hash;size_t tokens=0,keep=0;bool checked=false;llama_tokens packed;};std::vector<candidate> candidates;
+            const bool dense=!llama_model_is_recurrent(model_tgt) && !llama_model_is_hybrid(model_tgt);
+            auto read_tokens=[&](server_auto_ssd::policy &cache,llama_tokens &packed,server_tokens &decoded)->bool {
+                size_t count=0;const auto filebytes=std::filesystem::file_size(cache.state);
+                if(!llama_state_seq_load_file(ctx_tgt,cache.state.u8string().c_str(),slot.id,nullptr,0,&count) || count>filebytes/sizeof(llama_token))return false;
+                if(filebytes>server_auto_ssd::max_file_limit || server_auto_ssd::available_ram()<filebytes+2*uint64_t(count)*sizeof(llama_token)+server_auto_ssd::ram_reserve)return false;
+                packed.resize(std::max<size_t>(1,count));std::ifstream f(cache.state,std::ios::binary);f.seekg(12);f.read(reinterpret_cast<char*>(packed.data()),std::streamsize(count*sizeof(llama_token)));if(!f)return false;
+                decoded=server_tokens::deserialize(packed,mctx!=nullptr);return decoded.size()>0;
+            };
+            for(auto &[kind,cache]:auto_ssd_caches)try{
+                const auto m=server_auto_ssd::read_json(cache.manifest);const auto count=m.at("tokens").get<size_t>();
+                if(m.at("schema")!=3 || m.at("fingerprint")!=auto_ssd.fingerprint || m.at("kind")!=kind || m.at("prefix_mode")!=server_auto_ssd::prefix_mode || count==0 || count>server_auto_ssd::max_prefix_count)continue;
+                std::string hash;
+                if(count<task.tokens.size() && auto_ssd_prefix_hash(task.tokens,count,hash) && m.at("prefix_sha256")==hash){candidates.push_back({kind,hash,count,count,false,{}});continue;}
+                // Dense caches may reuse a causal LCP after an edit. Recurrent caches never take this path.
+                if(!dense || kind.rfind("checkpoint_",0)==0)continue;
+                server_auto_ssd::json verified;std::string reason;if(!cache.cached_metadata(verified,reason))continue;
+                candidate c;c.kind=kind;c.tokens=count;c.hash=m.at("prefix_sha256").get<std::string>();server_tokens decoded;
+                if(!read_tokens(cache,c.packed,decoded) || decoded.size()!=count)continue;
+                const size_t lcp=std::min(decoded.get_common_prefix(task.tokens),task.tokens.size()-1);const size_t align=std::max<int32_t>(1,prompt_reuse_alignment());
+                c.keep=server_auto_ssd::safe_lcp_keep(lcp,task.tokens.size(),align,dense);if(c.keep==0)continue;c.checked=true;candidates.push_back(std::move(c));
+            }catch(...){}
+            std::sort(candidates.begin(),candidates.end(),[](const auto&a,const auto&c){return a.keep>c.keep;});
+            for(auto &candidate:candidates){
+                auto &cache=auto_ssd_caches.at(candidate.kind);server_auto_ssd::json metadata;std::string reason;
+                if(!candidate.checked && !cache.cached_metadata(metadata,reason)){SRV_INF("auto_ssd miss: kind=%s reason=%s\n",cache.kind.c_str(),reason.c_str());continue;}
+                server_tokens restored;
+                if(candidate.packed.empty()){if(!read_tokens(cache,candidate.packed,restored))continue;}else restored=server_tokens::deserialize(candidate.packed,mctx!=nullptr);
+                if(restored.size()!=candidate.tokens || restored.get_common_prefix(task.tokens)<candidate.keep || candidate.keep>=task.tokens.size())continue;
+                if(!dense && !server_auto_ssd::exact_prefix(task.tokens.size(),restored.size(),restored.get_common_prefix(task.tokens)))continue;
+                size_t nread=0,npacked=0;using restore_ptr=std::unique_ptr<llama_state_seq_restore_plan,decltype(&llama_state_seq_restore_plan_free)>;const auto start=ggml_time_us();
+                restore_ptr plan(llama_state_seq_prepare_file(ctx_tgt,cache.state.u8string().c_str(),slot.id,candidate.packed.data(),candidate.packed.size(),&npacked,&nread),llama_state_seq_restore_plan_free);
+                if(!plan || npacked!=candidate.packed.size() || !restored.validate(ctx_tgt))continue;
+                commit_started=true;if(llama_state_seq_restore_plan_commit(plan.get())!=nread)throw std::runtime_error("native prefix commit failed");
+                if(candidate.keep<candidate.tokens){
+                    auto *memory=llama_get_memory(ctx_tgt);
+                    if(!dense || !llama_memory_seq_rm(memory,slot.id,llama_pos(candidate.keep),-1) || llama_memory_seq_pos_max(memory,slot.id)!=llama_pos(candidate.keep-1)){
+                        llama_memory_clear(memory,true);llama_synchronize(ctx_tgt);slot.prompt_reset_after_memory_clear();commit_started=false;continue;
+                    }
+                    restored.keep_first(candidate.keep);
+                }
+                slot.prompt.tokens=std::move(restored);slot.prompt_cache_source="ssd";slot.prompt_cache_reason=candidate.keep<candidate.tokens?"causal_lcp_ssd_restored":"full_pre_prompt_restored";
+                cache.last_capture=candidate.hash;auto_ssd_restore_committed=true;
+                for(auto &x:auto_ssd_targets)if(x.kind==cache.kind && x.hash==candidate.hash)x.pending=false;
+                SRV_INF("auto_ssd restored: model=%s kind=%s tokens=%zu saved_tokens=%zu dependent_suffix=%zu bytes=%zu ms=%.3f\n",cache.model_id.c_str(),cache.kind.c_str(),candidate.keep,candidate.tokens,task.tokens.size()-candidate.keep,nread,(ggml_time_us()-start)/1000.0);return true;
+            }
+            return false;
+        }catch(const std::exception&e){
+            if(commit_started){auto *memory=llama_get_memory(ctx_tgt);if(!llama_memory_seq_rm(memory,slot.id,-1,-1)){llama_memory_clear(memory,true);llama_synchronize(ctx_tgt);auto_ssd.disable();}slot.prompt_reset_after_memory_clear();}
+            SRV_WRN("auto_ssd restore skipped: %s\n",e.what());return false;
+        }
+    }
+
+    bool auto_ssd_boundary_reached(size_t count) const {
+        if(!auto_ssd.enabled)return false;for(const auto &x:auto_ssd_targets)if(server_auto_ssd::should_split(x.pending,count,x.tokens))return true;return false;
+    }
+
+    void auto_ssd_capture_prefix() noexcept {
+        if(!auto_ssd.enabled || slots.size()!=1)return;auto &slot=slots.front();
+        if(!slot.task || slot.task->type!=SERVER_TASK_TYPE_COMPLETION)return;
+        for(auto &target:auto_ssd_targets){
+            if(!server_auto_ssd::should_split(target.pending,slot.prompt.tokens.size(),target.tokens))continue;target.pending=false;
+            try {
+                if(llama_memory_seq_pos_max(llama_get_memory(ctx_tgt),slot.id)!=slot.prompt.tokens.pos_next()-1)throw std::runtime_error("full prefix was not evaluated exactly");
+                std::string hash;if(!auto_ssd_prefix_hash(slot.prompt.tokens,target.tokens,hash) || hash!=target.hash)throw std::runtime_error("prefix identity changed");
+                const auto packed=slot.prompt.tokens.serialize();llama_tokens packed_tokens(packed.size()/sizeof(llama_token));std::memcpy(packed_tokens.data(),packed.data(),packed.size());
+                auto roundtrip=server_tokens::deserialize(packed_tokens,mctx!=nullptr);if(roundtrip.size()!=target.tokens || roundtrip.get_common_prefix(slot.prompt.tokens)!=target.tokens)throw std::runtime_error("prefix envelope roundtrip failed");
+                const auto payload=llama_state_seq_get_size_ext(ctx_tgt,slot.id,LLAMA_STATE_SEQ_FLAGS_NONE);if(payload==0)throw std::runtime_error("prefix state is not serializable");
+                const uint64_t estimate=uint64_t(payload)+packed.size()+12;auto &cache=auto_ssd_caches.at(target.kind);std::string reason;const auto start=ggml_time_us();
+                cache.publish(estimate,hash,target.tokens,auto_ssd_tool_hash,[&](const std::filesystem::path &file){return llama_state_seq_save_file(ctx_tgt,file.u8string().c_str(),slot.id,packed_tokens.data(),packed_tokens.size());},reason);
+                SRV_INF("auto_ssd capture: model=%s kind=%s tokens=%zu estimated=%" PRIu64 " result=%s ms=%.3f\n",cache.model_id.c_str(),cache.kind.c_str(),target.tokens,estimate,reason.c_str(),(ggml_time_us()-start)/1000.0);
+            }catch(const std::exception&e){SRV_WRN("auto_ssd capture skipped: kind=%s reason=%s\n",target.kind.c_str(),e.what());}
+        }
+    }
+
     bool process_single_task(server_task && task, bool is_yielding) {
         // while yielding, an encode / decode is running and only reading the server state is safe
         if (is_yielding && task.type != SERVER_TASK_TYPE_METRICS && task.type != SERVER_TASK_TYPE_SLOT_GET) {
@@ -3458,6 +3631,8 @@ private:
                             break;
                         }
                     }
+
+                    auto_ssd_before_task(task);
 
                     const int id_task = task.id;
 
@@ -4134,6 +4309,10 @@ private:
                 if (ok) {
                     // move the head of the batch forward with the number of tokens we just processed
                     off_next = off + n_tokens;
+                    // decode() synchronized successfully; all queued prefix rows are now real state.
+                    if (off_next == batch.size()) {
+                        auto_ssd_capture_prefix();
+                    }
 
                     // on successful decode, restore the original batch size
                     n_batch = llama_n_batch(ctx_tgt);
@@ -5016,6 +5195,13 @@ private:
                             }
                         }
                     }
+                    // The native planner may clear hybrid/recurrent state for a new chat. Restore only
+                    // this selected request's empty state, after that reset and before any new batch rows.
+                    if (prompt_just_started && slot.prompt.tokens.empty() && batch.size() == 0 && slot.task &&
+                        auto_ssd_restore_empty(slot,*slot.task,true)) {
+                        slot.n_prompt_tokens_planned = int32_t(slot.prompt.tokens.size());
+                        slot.n_prompt_tokens_cache = int32_t(slot.prompt.tokens.size());
+                    }
                     if (prompt_just_started) {
                         // Publish the actual common rollback boundary, not the
                         // lexical prefix before a draft/descriptor rounded it down.
@@ -5191,6 +5377,9 @@ private:
                             batch.set_decision_group(batch.size() - 1, slot.task->decision.group[slot.prompt.n_tokens()]);
                         }
                         slot.prompt.tokens.push_back(cur_tok);
+                        if (slot.id == 0 && auto_ssd_boundary_reached(slot.prompt.tokens.size())) {
+                            break;
+                        }
 
                         // break at the last user message, or at user messages at least min step past the last checkpoint
                         // (standard/recurring caches); KVarN breaks at the group seam just before a user
@@ -6269,6 +6458,35 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                     data);
 
             task.apply_chat_session(chat_session);
+            task.params.control_text.clear();
+            if(res_type==TASK_RESPONSE_TYPE_OAI_CHAT && chat_session.has_template() && data.contains("_msty_autossd_v2")){
+                try {
+                    const auto &native=data.at("_msty_autossd_v2");
+                    if(native.at("schema")==2 && native.at("prefix_mode").get<std::string>()==server_auto_ssd::formatter_prefix_mode){
+                        json verified={{"schema",3},{"prefix_mode",server_auto_ssd::prefix_mode},{"tool_schema_sha256",native.at("tool_schema_sha256").get<std::string>()},{"boundaries",json::array()}};
+                        for(const auto &v:native.at("boundaries"))try{
+                            const auto kind=v.at("kind").get<std::string>();if(kind!="setup" && kind!="turn" && kind!="tools_append")continue;
+                            std::vector<common_chat_prompt_part> parts;std::string flattened;
+                            for(const auto &part:v.at("prefix_parts")){const auto text=part.at("text").get<std::string>();parts.push_back({text,part.at("is_input").get<bool>()});flattened+=text;}
+                            const std::string marker=get_media_marker();size_t count_files=0;
+                            for(size_t pos=flattened.find(marker);pos!=std::string::npos;pos=flattened.find(marker,pos+marker.size()))++count_files;
+                            if(count_files>files.size())continue;const std::vector<raw_buffer> prefix_files(files.begin(),files.begin()+count_files);
+                            auto prefix=server_tokenize_prompt_parts(ctx_server.vocab,ctx_server.mctx,parts,prefix_files,ctx_server.init_opt,true);
+                            if(prefix.empty() || prefix.size()>=task.tokens.size() || prefix.size()>server_auto_ssd::max_prefix_count || prefix[prefix.size()-1]==LLAMA_TOKEN_NULL || prefix.get_common_prefix(task.tokens)!=prefix.size())continue;
+                            std::string bytes;for(size_t i=0;i<prefix.size();){const auto token=prefix[i];bytes.append(reinterpret_cast<const char*>(&token),sizeof(token));if(token!=LLAMA_TOKEN_NULL){++i;continue;}const auto &chunk=prefix.find_chunk(i);if(!chunk)throw std::runtime_error("missing prefix media");const auto n=mtmd_input_chunk_get_n_tokens(chunk.get());if(!n || i+n>prefix.size())throw std::runtime_error("partial prefix media");const std::string_view id=mtmd_input_chunk_get_id(chunk.get());const uint64_t fields[]={i,n,uint64_t(mtmd_input_chunk_get_n_pos(chunk.get())),id.size()};bytes.append(reinterpret_cast<const char*>(fields),sizeof(fields));bytes.append(id.data(),id.size());i+=n;}
+                            verified["boundaries"].push_back({{"kind",kind},{"tokens",prefix.size()},{"prefix_sha256",hash_sha256_hex(bytes.data(),bytes.size())}});
+                        }catch(const std::exception&e){SRV_DBG("auto_ssd boundary skipped: %s\n",e.what());}
+                        // Periodic anchors augment, and never replace, the complete setup and turn boundaries.
+                        size_t setup_count=0;for(const auto &v:verified.at("boundaries"))if(v.at("kind").get<std::string>()=="setup")setup_count=v.at("tokens").get<size_t>();
+                        for(size_t n=4096;n<setup_count && n<=9*4096;n+=4096){
+                            std::string bytes;bool safe=true;
+                            for(size_t i=0;i<n;++i){const auto token=task.tokens[i];if(token==LLAMA_TOKEN_NULL){safe=false;break;}bytes.append(reinterpret_cast<const char*>(&token),sizeof(token));}
+                            if(safe)verified["boundaries"].push_back({{"kind","checkpoint_"+std::to_string(n)},{"tokens",n},{"prefix_sha256",hash_sha256_hex(bytes.data(),bytes.size())}});
+                        }
+                        task.params.control_text="msty-auto-ssd-v3:"+verified.dump();
+                    }
+                }catch(const std::exception&e){SRV_DBG("auto_ssd formatter metadata skipped: %s\n",e.what());}
+            }
 
             task.id_slot = json_value(data, "id_slot", -1);
             sse_ping_interval = task.params.sse_ping_interval;

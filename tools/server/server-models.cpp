@@ -3,6 +3,7 @@
 #include "server-models.h"
 #include "server-context.h"
 #include "server-stream.h"
+#include "server-auto-ssd-readiness.h"
 
 #include "build-info.h"
 #include "preset.h"
@@ -38,6 +39,8 @@ extern char **environ;
 #endif
 
 #define DEFAULT_STOP_TIMEOUT 10 // seconds
+
+static server_auto_ssd_readiness::registry auto_ssd_loader_readiness;
 
 // note: SIGPIPE is ignored by the server
 static void request_child_exit(server_subproc & proc) {
@@ -1435,10 +1438,15 @@ void server_models::update_status(const std::string & name, const update_status_
     auto it = mapping.find(name);
     if (it != mapping.end()) {
         auto & meta = it->second.meta;
+        const bool fresh_loaded = args.status == SERVER_MODEL_STATUS_LOADED &&
+            meta.status != SERVER_MODEL_STATUS_LOADED && meta.status != SERVER_MODEL_STATUS_SLEEPING;
         meta.status      = args.status;
         meta.exit_code   = args.exit_code;
         if (args.status == SERVER_MODEL_STATUS_UNLOADED) {
             stopping_models.erase(name);
+            auto_ssd_loader_readiness.unloaded(name);
+        } else if (fresh_loaded && server_auto_ssd_readiness::enabled_for(name)) {
+            auto_ssd_loader_readiness.loaded(name,meta.port,ggml_time_ms());
         }
         if (!args.loaded_info.is_null()) {
             meta.loaded_info = args.loaded_info;
@@ -2200,6 +2208,29 @@ void server_models_routes::init_routes() {
         // a dead socket must not cancel a session request, only a stop does (checked right below)
         auto should_stop = ticket == 0 ? req.should_stop : nullptr;
         bool waited = autoload && models.ensure_model_ready(name, should_stop);
+        if (server_auto_ssd_readiness::completion_path(req.path) &&
+                server_auto_ssd_readiness::enabled_for(name)) {
+            const auto loaded=models.get_meta(name);
+            if (loaded.has_value() && loaded->is_ready()) {
+                auto retirement=auto_ssd_loader_readiness.get(name,loaded->port);
+                if (waited && retirement.generation==0) {
+                    retirement=auto_ssd_loader_readiness.fallback(name,loaded->port,ggml_time_ms());
+                }
+                if (retirement.generation!=0 && ggml_time_ms()<retirement.deadline) {
+                    SRV_INF("auto_ssd loader retirement: model=%s remaining_ms=%" PRId64 "\n",name.c_str(),retirement.deadline-ggml_time_ms());
+                    const auto outcome=server_auto_ssd_readiness::wait_until(retirement,
+                        [](){return ggml_time_ms();},
+                        [](int64_t ms){std::this_thread::sleep_for(std::chrono::milliseconds(ms));},
+                        [&](){return ticket!=0?!models.conv_models.alive(conv_id,ticket):(req.should_stop && req.should_stop());},
+                        [&](){const auto current=models.get_meta(name);return current.has_value() && current->is_ready() && current->port==retirement.port && auto_ssd_loader_readiness.current(name,retirement);});
+                    if (outcome!=server_auto_ssd_readiness::outcome::ready) {
+                        res_err(error_res,format_error_response(outcome==server_auto_ssd_readiness::outcome::cancelled?
+                            "request cancelled while the model loader was retiring":"model stopped while the loader was retiring",ERROR_TYPE_INVALID_REQUEST));
+                        return error_res;
+                    }
+                }
+            }
+        }
         if (ticket != 0 && !models.conv_models.alive(conv_id, ticket)) {
             SRV_INF("request for conv_id=%s cancelled while model name=%s was loading\n",
                     conv_id.c_str(), name.c_str());

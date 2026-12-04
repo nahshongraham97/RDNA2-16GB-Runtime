@@ -7,6 +7,7 @@
 #include "fattn-mma-kvarn-decode-decl.cuh"
 #include "fattn-mma-kvarn.cuh"
 #include "fattn-kvarn-portable.cuh"
+#include "fattn-kvarn-window-tile.cuh"
 #include "kvarn.cuh"
 
 #include <cstdio>
@@ -1105,6 +1106,13 @@ bool ggml_cuda_flash_attn_ext_kvarn_direct_tail_supported(
         int device,
         const ggml_tensor * dst) {
     const auto capabilities = ggml_cuda_fattn_kvarn_device_capabilities(device);
+#if defined(GGML_USE_HIP) && defined(GGML_CUDA_KVARN)
+    // A prefill with an explicit F16/BF16 tail uses the existing segmented
+    // body/exact merge. Its body pass can then use the bounded tile window.
+    if (ggml_cuda_fattn_kvarn_tile_window_requested(device, dst)) {
+        return false;
+    }
+#endif
     const char * force_portable = getenv("GGML_KVARN_TEST_FORCE_PORTABLE_FATTN");
     ggml_cuda_fattn_kvarn_plan plan;
     const bool portable_route =
@@ -1221,6 +1229,14 @@ bool ggml_cuda_flash_attn_ext_kvarn(
         return ggml_cuda_flash_attn_ext_kvarn_portable(ctx, dst, plan);
     }
 
+#if defined(GGML_USE_HIP) && defined(GGML_CUDA_KVARN)
+    if (ggml_cuda_fattn_kvarn_try_tile_window(ctx, dst, plan)) {
+        g_kvarn_route_prompt_prefill.fetch_add(1, std::memory_order_relaxed);
+        ggml_cuda_fattn_kvarn_debug_route(ctx.device, plan, dst, entry_path,
+            dst->src[0]->ne[1] > 16 ? "prompt-windowed-tile" : "decode-windowed-tile", "opt-in-no-matrix-capability");
+        return true;
+    }
+#endif
     if (!capabilities.specialized_routes) {
         if (!ggml_cuda_fattn_kvarn_portable_supported(plan, dst)) {
             g_kvarn_route_materialize_fallback.fetch_add(1, std::memory_order_relaxed);

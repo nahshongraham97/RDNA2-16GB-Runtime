@@ -1,0 +1,202 @@
+#pragma once
+// Private server-only persistence; no common/llama/HIP ABI or parameter changes.
+#include "hash/hash.h"
+#include "nlohmann/json.hpp"
+extern "C" {
+#include "hash/sha256/sha256.h"
+}
+#include <array>
+#include <chrono>
+#include <cctype>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <set>
+#include <sstream>
+#include <stdexcept>
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
+namespace server_auto_ssd {
+using json = nlohmann::json;
+namespace fs = std::filesystem;
+constexpr uint64_t max_file_limit = 768ull*1024*1024;
+constexpr uint64_t ram_reserve = 2560ull*1024*1024;
+constexpr size_t max_prefix_count = 750080;
+constexpr const char * prefix_mode = "incremental_pre_prompt_v1";
+constexpr const char * formatter_prefix_mode = "full_pre_prompt_v1";
+inline std::string lower(std::string v) { for (auto & c:v) c=char(std::tolower(static_cast<unsigned char>(c))); return v; }
+inline std::string canonical(const std::string & p) { return lower(fs::canonical(fs::u8path(p)).generic_u8string()); }
+inline bool on_d(const std::string & p) { return p.size()>3 && lower(p.substr(0,3))=="d:/"; }
+inline bool hex64(const std::string & s) { return s.size()==64 && s.find_first_not_of("0123456789abcdef")==std::string::npos; }
+inline std::string digest(const std::string & s) { return hash_sha256_hex(s.data(),s.size()); }
+inline uint64_t available_ram() {
+#if defined(_WIN32)
+ MEMORYSTATUSEX m{};m.dwLength=sizeof(m);return GlobalMemoryStatusEx(&m)?m.ullAvailPhys:0;
+#else
+ return 0;
+#endif
+}
+inline bool admit(uint64_t bytes,uint64_t free_ram) { return bytes>0 && bytes<=max_file_limit && free_ram>=bytes+ram_reserve; }
+inline bool saved_size_matches(uint64_t wrote,uint64_t bytes,uint64_t estimated) { return wrote>0 && bytes==wrote && bytes<=estimated && bytes<=max_file_limit; }
+inline bool post_save_admit(uint64_t free_ram) { return free_ram>=ram_reserve; }
+inline bool exact_prefix(size_t incoming,size_t saved,size_t common) { return saved>0 && saved<=max_prefix_count && incoming>saved && common==saved; }
+inline bool can_restore(bool enabled,bool processing,bool selected,bool same_task,bool generating,size_t live,size_t processed,size_t queued) { return enabled && live==0 && queued==0 && (!processing || (selected && same_task && !generating && processed==0)); }
+inline size_t safe_lcp_keep(size_t lcp,size_t incoming,size_t alignment,bool dense) {
+ if(!dense || incoming<2 || alignment==0 || alignment>128)return 0;
+ const auto bound=std::min(lcp,incoming-1);const auto keep=bound-bound%alignment;return bound-keep<=127?keep:0;
+}
+inline bool should_split(bool pending,size_t count,size_t target) { return pending && target>0 && count==target; }
+inline std::string sha_file(const fs::path & p,uint64_t limit=UINT64_MAX) {
+ std::ifstream f(p,std::ios::binary);if(!f)throw std::runtime_error("cannot hash file");
+ sha256_t h;sha256_init(&h);std::array<char,64*1024> b{};uint64_t n=0;
+ while(n<limit && f){const auto want=size_t(std::min<uint64_t>(b.size(),limit-n));f.read(b.data(),std::streamsize(want));const size_t got=size_t(f.gcount());if(!got)break;sha256_update(&h,reinterpret_cast<const unsigned char *>(b.data()),got);n+=got;}
+ if(limit!=UINT64_MAX && n!=limit)throw std::runtime_error("short fingerprint input");
+ if(f.bad())throw std::runtime_error("fingerprint read failed");unsigned char out[32];sha256_final(&h,out);static const char x[]="0123456789abcdef";std::string r;for(auto c:out){r+=x[c>>4];r+=x[c&15];}return r;
+}
+inline json facts(const std::string & path) {
+ const auto name=canonical(path);if(!on_d(name))throw std::runtime_error("identity file is outside D");
+#if defined(_WIN32)
+ WIN32_FILE_ATTRIBUTE_DATA d{};if(!GetFileAttributesExW(fs::u8path(name).c_str(),GetFileExInfoStandard,&d) || (d.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY))throw std::runtime_error("identity file is unavailable");
+ const uint64_t size=(uint64_t(d.nFileSizeHigh)<<32)|d.nFileSizeLow;const uint64_t t=(uint64_t(d.ftLastWriteTime.dwHighDateTime)<<32)|d.ftLastWriteTime.dwLowDateTime;
+ return {{"path",name},{"size",size},{"mtime",std::to_string(t)}};
+#else
+ throw std::runtime_error("native SSD policy is Windows-only");
+#endif
+}
+inline std::string module_path(const std::string & name) {
+#if defined(_WIN32)
+ std::wstring w(name.begin(),name.end());HMODULE m=name=="llama-server.exe"?nullptr:GetModuleHandleW(w.c_str());if(!m && name!="llama-server.exe")throw std::runtime_error("identity module is not loaded");
+ std::array<wchar_t,32768> b{};const auto n=GetModuleFileNameW(m,b.data(),DWORD(b.size()));if(!n || n>=b.size())throw std::runtime_error("module path unavailable");return fs::path(std::wstring(b.data(),n)).u8string();
+#else
+ (void)name;throw std::runtime_error("native SSD policy is Windows-only");
+#endif
+}
+inline bool allowed_model(const std::string & id) {
+ static const std::set<std::string> a={
+  "glm-4-9b-chat-1m-Q4_K_M.gguf","glm-4-9b-chat-1m.i1-Q4_K_S.gguf",
+  "Huihui-Qwythos-9B-Claude-Mythos-5-1M-abliterated-Q4_K.gguf",
+  "PINQWEN-3.5-9B-1M-BF16.i1-Q4_K_S.gguf","Qwen2.5-7B-Instruct-1M-Q4_K_S.gguf",
+  "Qwythos-9B-Claude-Mythos-5-1M-heretic-abliterated.i1-Q4_K_S.gguf","Qwythos-9B-Claude-Mythos-5-1M-Q4_K_M.gguf"};return a.count(id)!=0;
+}
+inline bool allowed_kind(const std::string &k) {
+ if(k=="setup" || k=="turn" || k=="tools_append")return true;
+ if(k.rfind("checkpoint_",0)!=0)return false;
+ const auto n=k.substr(11);if(n.empty() || n.find_first_not_of("0123456789")!=std::string::npos)return false;
+ try{const auto v=std::stoull(n);return v>=4096 && v<=9*4096 && v%4096==0;}catch(...){return false;}
+}
+inline json read_json(const fs::path & p,size_t cap=1024*1024) { if(fs::file_size(p)>cap)throw std::runtime_error("JSON exceeds limit");std::ifstream f(p,std::ios::binary);if(!f)throw std::runtime_error("JSON unavailable");json j;f>>j;return j; }
+class lock {
+#if defined(_WIN32)
+ HANDLE h=INVALID_HANDLE_VALUE;
+#endif
+public:
+ explicit lock(const fs::path & p) {
+#if defined(_WIN32)
+ h=CreateFileW(p.c_str(),GENERIC_READ|GENERIC_WRITE,0,nullptr,OPEN_ALWAYS,FILE_ATTRIBUTE_TEMPORARY|FILE_FLAG_DELETE_ON_CLOSE,nullptr);
+#else
+ (void)p;
+#endif
+ }
+ lock(const lock &)=delete;lock &operator=(const lock &)=delete;
+ ~lock(){
+#if defined(_WIN32)
+ if(h!=INVALID_HANDLE_VALUE)CloseHandle(h);
+#endif
+ }
+ explicit operator bool() const {
+#if defined(_WIN32)
+ return h!=INVALID_HANDLE_VALUE;
+#else
+ return false;
+#endif
+ }
+};
+inline void flush_file(const fs::path & p) {
+#if defined(_WIN32)
+ HANDLE h=CreateFileW(p.c_str(),GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);if(h==INVALID_HANDLE_VALUE)throw std::runtime_error("cannot flush cache");const bool ok=FlushFileBuffers(h)!=0;CloseHandle(h);if(!ok)throw std::runtime_error("cache flush failed");
+#else
+ (void)p;throw std::runtime_error("native SSD policy is Windows-only");
+#endif
+}
+inline void replace(const fs::path & from,const fs::path & to) {
+#if defined(_WIN32)
+ if(!MoveFileExW(from.c_str(),to.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))throw std::runtime_error("cache publish failed");
+#else
+ (void)from;(void)to;throw std::runtime_error("native SSD policy is Windows-only");
+#endif
+}
+struct policy {
+ bool enabled=false;bool capture_pending=false;
+ fs::path dir,state,manifest;std::string model_id,fingerprint,model_slot,kind="setup",prefix_hash,last_capture,last_tool_hash;
+ json identity;uint64_t max_total=0;
+ void disable(){enabled=false;capture_pending=false;}
+ static void verify_file(json & expected,const std::string & actual,bool header) {
+  const auto got=facts(actual);for(const auto *k:{"path","size","mtime"})if(expected.at(k)!=got.at(k))throw std::runtime_error(std::string("identity mismatch: ")+k);
+  if(header){const auto n=expected.at("header_bytes").get<uint64_t>();if(n<24 || n>64ull*1024*1024 || n>got.at("size").get<uint64_t>())throw std::runtime_error("GGUF header limit");std::ifstream f(fs::u8path(actual),std::ios::binary);char magic[4]{};f.read(magic,4);if(std::string(magic,4)!="GGUF" || sha_file(fs::u8path(actual),n)!=expected.at("header_sha256"))throw std::runtime_error("GGUF header mismatch");}
+ }
+ bool configure(const std::string & path,const std::string & model,const std::string & mmproj,const json & config,const json & templates,std::string & reason,const std::function<std::string(const std::string&)> & resolve_module=module_path) {
+  disable();const char *disabled=std::getenv("MSTY_AUTO_SSD_CACHE_DISABLED");if(disabled && std::string(disabled)=="1"){reason="disabled by launcher";return false;}try {
+   const auto policy_path=canonical(path);if(!on_d(policy_path))throw std::runtime_error("policy outside D");const auto root=read_json(fs::u8path(policy_path));
+   if(root.at("schema")!=3 || root.at("prefix_mode")!=prefix_mode || root.at("max_file_bytes")!=max_file_limit || root.at("reserve_ram_bytes")!=ram_reserve || (!root.at("entries").is_array() || (root.at("entries").size()!=6 && root.at("entries").size()!=7)))throw std::runtime_error("policy schema/limits/count");
+   max_total=root.at("max_total_bytes").get<uint64_t>();if(max_total==0 || max_total>32ull*1024*1024*1024)throw std::runtime_error("total cache limit");
+   dir=fs::u8path(canonical(root.at("cache_dir").get<std::string>()));if(!on_d(dir.generic_u8string()) || !fs::is_directory(dir) || dir.generic_u8string().size()>90)throw std::runtime_error("cache dir outside D/unavailable");
+   std::set<std::string> ids;const json *entry=nullptr;
+   for(const auto &e:root.at("entries")){const auto id=e.at("model_id").get<std::string>();if(!allowed_model(id) || !ids.insert(id).second)throw std::runtime_error("unapproved/duplicate model");if(e.at("identity").at("model").at("path")==canonical(model)){entry=&e;model_id=id;}}
+   if(ids.size()==6 && ids.count("glm-4-9b-chat-1m-Q4_K_M.gguf"))throw std::runtime_error("six-model policy must omit only GLM Q4_K_M");
+   if(!entry)throw std::runtime_error("model not admitted");identity=entry->at("identity");if(identity.at("model_id")!=model_id)throw std::runtime_error("model id mismatch");fingerprint=entry->at("fingerprint").get<std::string>();if(!hex64(fingerprint) || digest(identity.dump())!=fingerprint || identity.at("prefix_mode")!=prefix_mode)throw std::runtime_error("identity fingerprint mismatch");
+   verify_file(identity.at("model"),model,true);
+   if(mmproj.empty()){if(!identity.at("mmproj").is_null())throw std::runtime_error("projector mismatch");}else verify_file(identity.at("mmproj"),mmproj,true);
+   for(const auto&v:identity.at("config").items())if(!config.contains(v.key()) || config.at(v.key())!=v.value())throw std::runtime_error("config mismatch: "+v.key()+" expected="+v.value().dump()+" actual="+(config.contains(v.key())?config.at(v.key()).dump():"missing"));if(identity.at("config").size()!=config.size())throw std::runtime_error("config key count mismatch");(void)templates; // Soft content signatures are validated by exact token prefix, not policy invalidation.
+   std::set<std::string> modules;
+   for(auto &f:identity.at("runtime_files")){const auto name=f.at("name").get<std::string>();if(!modules.insert(name).second)throw std::runtime_error("duplicate runtime module");verify_file(f,resolve_module(name),false);if(sha_file(fs::u8path(f.at("path").get<std::string>()))!=f.at("sha256"))throw std::runtime_error("runtime module hash mismatch");}
+   for(const auto *n:{"llama-server.exe","llama-server-impl.dll","llama-common.dll","llama.dll","ggml-hip.dll"})if(!modules.count(n))throw std::runtime_error("missing runtime identity");
+   for(const auto &kv:identity.at("env").items()){const auto &key=kv.key();if(std::set<std::string>{"GGML_CUDA_ENABLE_UNIFIED_MEMORY","GGML_CUDA_NO_PINNED","GGML_KVARN_RDNA2_WINDOW","GGML_KVARN_RDNA2_WINDOW_DECODE","HIP_VISIBLE_DEVICES","HSA_OVERRIDE_GFX_VERSION","LLAMA_ARG_CONTEXT_SHIFT","LLAMA_QWEN2_K_CENTER_PREFIX","ROCBLAS_USE_HIPBLASLT"}.count(key)==0)throw std::runtime_error("unsupported identity environment key");const char *v=std::getenv(key.c_str());if(kv.value()!=(v?v:""))throw std::runtime_error("runtime environment mismatch");}
+   select_kind("setup");enabled=true;reason="enabled";return true;
+  }catch(const std::exception &e){reason=e.what();return false;}
+ }
+ void select_kind(const std::string &k) {
+  if(!allowed_kind(k))throw std::runtime_error("invalid cache kind");kind=k;model_slot=digest(model_id+":"+kind);manifest=dir/("auto-v3-"+model_slot+".json");state.clear();
+  try{const auto old=read_json(manifest);const auto h=old.at("state_sha256").get<std::string>();const std::string n="auto-v3-"+model_slot+"-"+h+".bin";if(hex64(h) && old.at("model_id")==model_id && old.at("kind")==kind && old.at("state_file")==n)state=dir/n;}catch(...){}
+ }
+ bool cached_metadata(json &meta,std::string &reason,const std::string &tools="") {
+  (void)tools; // Soft signature: unchanged causal prefixes remain reusable after tool edits.
+  try{meta=read_json(manifest);const auto h=meta.at("state_sha256").get<std::string>();const std::string name="auto-v3-"+model_slot+"-"+h+".bin";if(!hex64(h) || meta.at("model_id")!=model_id || meta.at("state_file")!=name)throw std::runtime_error("snapshot generation name mismatch");const auto owned=dir/name;const auto bytes=fs::file_size(owned);if(meta.at("schema")!=3 || meta.at("prefix_mode")!=prefix_mode || meta.at("kind")!=kind || meta.at("fingerprint")!=fingerprint || meta.at("tokens").get<uint64_t>()==0 || meta.at("tokens").get<uint64_t>()>max_prefix_count || meta.at("state_bytes")!=bytes || !admit(bytes,available_ram()))throw std::runtime_error("snapshot header/budget mismatch");if(sha_file(owned)!=h)throw std::runtime_error("snapshot hash mismatch");state=owned;return true;}catch(const std::exception&e){reason=e.what();return false;}
+ }
+ bool budget_total(uint64_t newbytes) const {
+  uint64_t total=0;for(const auto &f:fs::directory_iterator(dir)){const auto n=f.path().filename().u8string();if(n.rfind("auto-v3-",0)==0 && f.path().extension()==".bin" && f.path()!=state){const auto size=f.file_size();if(size>max_total-total)return false;total+=size;}}return newbytes<=max_total-total;
+ }
+ template<class Save> bool publish(uint64_t estimated,const std::string &prefix,size_t tokens,const std::string &tools,Save save,std::string &reason) {
+  if(!enabled || tokens==0 || tokens>max_prefix_count || !hex64(prefix) || !hex64(tools) || !admit(estimated,available_ram())){reason="save budget refused";return false;}
+  lock owned(dir/"auto-v3.lock");if(!owned){reason="cache I/O busy";return false;}
+  const auto tmp=dir/"auto-v3.pending.bin";const auto meta_tmp=dir/"auto-v3.pending.json";
+  const auto previous=state;fs::path generation;bool published=false,created=false;
+  try{
+   if(!budget_total(estimated))throw std::runtime_error("total cache budget refused");
+   std::error_code stale;fs::remove(tmp,stale);if(stale)throw std::runtime_error("pending cache cannot be replaced");fs::remove(meta_tmp,stale);if(stale)throw std::runtime_error("pending metadata cannot be replaced");
+   const uint64_t wrote=save(tmp);if(wrote==0 || !fs::exists(tmp))throw std::runtime_error("native save failed");const uint64_t bytes=fs::file_size(tmp);
+   if(!saved_size_matches(wrote,bytes,estimated))throw std::runtime_error("saved size mismatch: wrote="+std::to_string(wrote)+" bytes="+std::to_string(bytes)+" estimate="+std::to_string(estimated));
+   flush_file(tmp);
+   // The payload is already written/accounted. Keep the operation reserve,
+   // rather than charging that same payload again against available memory.
+   const auto free_after_save=available_ram();if(!post_save_admit(free_after_save))throw std::runtime_error("post-save RAM reserve refused: available="+std::to_string(free_after_save)+" required="+std::to_string(ram_reserve));
+   const auto h=sha_file(tmp);const std::string name="auto-v3-"+model_slot+"-"+h+".bin";generation=dir/name;
+   const json meta={{"schema",3},{"prefix_mode",prefix_mode},{"kind",kind},{"model_id",model_id},{"fingerprint",fingerprint},{"tokens",tokens},{"tool_schema_sha256",tools},{"prefix_sha256",prefix},{"state_file",name},{"state_bytes",bytes},{"state_sha256",h}};
+   {std::ofstream f(meta_tmp,std::ios::binary|std::ios::trunc);f<<meta.dump();f.flush();if(!f)throw std::runtime_error("metadata write failed");}flush_file(meta_tmp);
+   if(fs::exists(generation) && sha_file(generation)==h){fs::remove(tmp);}else{replace(tmp,generation);created=true;}
+   replace(meta_tmp,manifest);published=true;state=generation;last_capture=prefix;last_tool_hash=tools;
+   // Only an exact same-model generation from its prior manifest is eligible for cleanup.
+   if(!previous.empty() && previous!=generation && previous.parent_path()==dir){const auto n=previous.filename().u8string();const auto prefix_name="auto-v3-"+model_slot+"-";if(n.rfind(prefix_name,0)==0 && n.size()==prefix_name.size()+64+4 && n.substr(n.size()-4)==".bin" && hex64(n.substr(prefix_name.size(),64))){std::error_code ec;fs::remove(previous,ec);}}
+   reason="saved";return true;
+  }catch(const std::exception&e){std::error_code ec;fs::remove(tmp,ec);fs::remove(meta_tmp,ec);if(!published && created && !generation.empty() && generation!=previous)fs::remove(generation,ec);reason=e.what();return false;}
+ }
+
+};
+} // namespace server_auto_ssd
