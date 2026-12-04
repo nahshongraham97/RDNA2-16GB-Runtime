@@ -793,7 +793,7 @@ static constexpr __host__ __device__ bool mmvq_two_rows_ncols1(ggml_type type) {
 static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int ncols_dst, int table_id, bool small_k = false, int nwarps = 1) {
     if (table_id == MMVQ_PARAMETERS_RDNA2) {
         if (ncols_dst == 1) {
-            return small_k ? nwarps : 1;
+            return small_k ? nwarps : ((GGML_RDNA2_MMVQ_RPB2 && mmvq_rdna2_simple_or_k(type)) ? 2 : 1);
         }
         return (ncols_dst >= 2 && ncols_dst <= 8) ? 2 : 1;
     }
@@ -1461,6 +1461,330 @@ static __global__ void mul_mat_vec_q(
                       type == GGML_TYPE_IQ3_XXS) {
             if (use_gate) {
                 const block_q8_1 * bq8_i = &ygate[kby] + kqs/2;
+                const float d8 = __low2float(bq8_i->ds);
+                int u[8];
+#pragma unroll
+                for (int l = 0; l < 8; ++l) {
+                    u[l] = get_int_b4(bq8_i->qs, l);
+                }
+                const uint32_t * lut_ptr = [&]() -> const uint32_t * {
+                    if constexpr (iq_lut_elems > 0) { return iq_lut; } else { return iq3xxs_grid; }
+                }();
+                tmp[0][0]      += mmvq_dot_iq3xxs_with_y(vx,    kbx_offset + kbx, kqs, u, d8, lut_ptr);
+                tmp_gate[0][0] += mmvq_dot_iq3xxs_with_y(vgate, kbx_offset + kbx, kqs, u, d8, lut_ptr);
+                continue;
+            }
+        }
+#endif
+
+        if constexpr (!has_fusion && ncols_dst >= 2 && mmvq_supports_weight_hoist<type>()) {
+            if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) {
+                const int bq8_offset = QR4_K * ((kqs/2) / (QI8_1/2));
+                const int q8_sub_off = (kqs/2) % 4;
+                const int jj = bq8_offset / 2;
+                const int jm = jj & 1;
+                const uint32_t hi = (uint32_t) -(int32_t) (jj >= 2);
+                constexpr int y_cache_cols = ncols_dst <= 4 ? ncols_dst : 1;
+                float d8_j[y_cache_cols][2];
+                int   dot2_j[y_cache_cols][2];
+                int   u0_j[y_cache_cols][2];
+                int   u1_j[y_cache_cols][2];
+                if constexpr (ncols_dst <= 4) {
+#pragma unroll
+                    for (int j = 0; j < ncols_dst; ++j) {
+#pragma unroll
+                        for (int k = 0; k < 2; ++k) {
+                            const block_q8_1 * bq8i = &y[j*stride_col_y + kby] + bq8_offset + k;
+                            d8_j[j][k]   = __low2float(bq8i->ds);
+                            const int * q8 = (const int *) bq8i->qs + q8_sub_off;
+                            u0_j[j][k]   = q8[0];
+                            u1_j[j][k]   = q8[4];
+                            dot2_j[j][k] = ggml_cuda_dp4a(0x01010101, q8[4], ggml_cuda_dp4a(0x01010101, q8[0], 0));
+                        }
+                    }
+                }
+#pragma unroll
+                for (int i = 0; i < rows_per_cuda_block; ++i) {
+                    const int row_kbx = kbx_offset + i*stride_row_x + kbx;
+                    int vw[4];
+                    const uint16_t * scales_ptr;
+                    half2 dm;
+                    if constexpr (type == GGML_TYPE_Q4_K) {
+                        const block_q4_K * bq4_K = (const block_q4_K *) vx + row_kbx;
+                        const int * q4 = (const int *) (bq4_K->qs + 16 * bq8_offset + 4 * q8_sub_off);
+                        const int q4_0 = q4[0], q4_1 = q4[4];
+                        vw[0] = (q4_0 >> 0) & 0x0F0F0F0F;
+                        vw[1] = (q4_1 >> 0) & 0x0F0F0F0F;
+                        vw[2] = (q4_0 >> 4) & 0x0F0F0F0F;
+                        vw[3] = (q4_1 >> 4) & 0x0F0F0F0F;
+                        scales_ptr = (const uint16_t *) bq4_K->scales;
+                        dm = bq4_K->dm;
+                    } else {
+                        const block_q5_K * bq5_K = (const block_q5_K *) vx + row_kbx;
+                        const int * ql = (const int *) (bq5_K->qs + 16 * bq8_offset + 4 * q8_sub_off);
+                        const int * qh = (const int *) (bq5_K->qh + 4 * q8_sub_off);
+                        const int vl0 = ql[0], vl1 = ql[4];
+                        const int vh0 = qh[0] >> bq8_offset, vh1 = qh[4] >> bq8_offset;
+                        vw[0] = ((vl0 >> 0) & 0x0F0F0F0F) | (((vh0 >> 0) << 4) & 0x10101010);
+                        vw[1] = ((vl1 >> 0) & 0x0F0F0F0F) | (((vh1 >> 0) << 4) & 0x10101010);
+                        vw[2] = ((vl0 >> 4) & 0x0F0F0F0F) | (((vh0 >> 1) << 4) & 0x10101010);
+                        vw[3] = ((vl1 >> 4) & 0x0F0F0F0F) | (((vh1 >> 1) << 4) & 0x10101010);
+                        scales_ptr = (const uint16_t *) bq5_K->scales;
+                        dm = bq5_K->dm;
+                    }
+                    const uint32_t s0 = scales_ptr[jm + 0];
+                    const uint32_t s2 = scales_ptr[jm + 2];
+                    const uint32_t s4 = scales_ptr[jm + 4];
+                    uint16_t aux[2];
+                    aux[0] = (uint16_t) (((s0 & 0x3f3f) & ~hi) | ((((s4 >> 0) & 0x0f0f) | ((s0 & 0xc0c0) >> 2)) & hi));
+                    aux[1] = (uint16_t) (((s2 & 0x3f3f) & ~hi) | ((((s4 >> 4) & 0x0f0f) | ((s2 & 0xc0c0) >> 2)) & hi));
+                    const uint8_t * sc = (const uint8_t *) aux;
+                    const uint8_t * m  = sc + 2;
+                    const float2 dmf = __half22float2(dm);
+
+#pragma unroll
+                    for (int j = 0; j < ncols_dst; ++j) {
+                        float sumf_d = 0.0f;
+                        float sumf_m = 0.0f;
+#pragma unroll
+                        for (int k = 0; k < 2; ++k) {
+                            int uu0, uu1, dt2;
+                            float dd8;
+                            if constexpr (ncols_dst <= 4) {
+                                uu0 = u0_j[j][k];
+                                uu1 = u1_j[j][k];
+                                dt2 = dot2_j[j][k];
+                                dd8 = d8_j[j][k];
+                            } else {
+                                const block_q8_1 * bq8i = &y[j*stride_col_y + kby] + bq8_offset + k;
+                                dd8 = __low2float(bq8i->ds);
+                                const int * q8 = (const int *) bq8i->qs + q8_sub_off;
+                                uu0 = q8[0];
+                                uu1 = q8[4];
+                                dt2 = ggml_cuda_dp4a(0x01010101, uu1, ggml_cuda_dp4a(0x01010101, uu0, 0));
+                            }
+                            const int dot1 = ggml_cuda_dp4a(vw[2*k+1], uu1, ggml_cuda_dp4a(vw[2*k+0], uu0, 0));
+                            sumf_d += dd8 * (dot1 * sc[k]);
+                            sumf_m += dd8 * (dt2 * m[k]);
+                        }
+                        tmp[j][i] += dmf.x * sumf_d - dmf.y * sumf_m;
+                    }
+                }
+                continue;
+            } else if constexpr (type == GGML_TYPE_Q6_K) {
+                const int bq8_offset   = 2 * QR6_K * (kqs / (QI6_K/2)) + (kqs % (QI6_K/2)) / (QI6_K/4);
+                const int scale_offset = (QI6_K/4) * (kqs / (QI6_K/2)) + (kqs % (QI6_K/2)) / (QI6_K/8);
+                const int vh_shift     = 2 * ((kqs % (QI6_K/2)) / (QI6_K/4));
+                const int u_sub        = kqs % QI8_1;
+#pragma unroll
+                for (int i = 0; i < rows_per_cuda_block; ++i) {
+                    const block_q6_K * bq6_K = (const block_q6_K *) vx + (kbx_offset + i*stride_row_x + kbx);
+                    const int vl0 = get_int_b2(bq6_K->ql, kqs + 0);
+                    const int vl1 = get_int_b2(bq6_K->ql, kqs + 1);
+                    const int vh_off = (QI6_K/4) * (kqs / (QI6_K/2)) + kqs % (QI6_K/4);
+                    const int vh0 = get_int_b2(bq6_K->qh, vh_off + 0) >> vh_shift;
+                    const int vh1 = get_int_b2(bq6_K->qh, vh_off + 1) >> vh_shift;
+                    const int8_t * scales = bq6_K->scales + scale_offset;
+                    const int   sc0 = scales[0];
+                    const int   sc1 = scales[4];
+                    const float d6  = bq6_K->d;
+                    const int   v00 = ((vl0 >> 0) & 0x0F0F0F0F) | (((vh0 >> 0) << 4) & 0x30303030);
+                    const int   v01 = ((vl1 >> 0) & 0x0F0F0F0F) | (((vh1 >> 0) << 4) & 0x30303030);
+                    const int   v10 = ((vl0 >> 4) & 0x0F0F0F0F) | (((vh0 >> 4) << 4) & 0x30303030);
+                    const int   v11 = ((vl1 >> 4) & 0x0F0F0F0F) | (((vh1 >> 4) << 4) & 0x30303030);
+#pragma unroll
+                    for (int j = 0; j < ncols_dst; ++j) {
+                        const block_q8_1 * y_col = &y[j*stride_col_y + kby];
+                        const int u00 = get_int_b4(y_col[bq8_offset + 0].qs, u_sub + 0);
+                        const int u01 = get_int_b4(y_col[bq8_offset + 0].qs, u_sub + 1);
+                        const float d80 = __low2float(y_col[bq8_offset + 0].ds);
+                        int sumi0 = ggml_cuda_dp4a(v00, u00, 0);
+                        sumi0 = ggml_cuda_dp4a(0xE0E0E0E0, u00, sumi0);
+                        sumi0 = ggml_cuda_dp4a(v01, u01, sumi0);
+                        sumi0 = ggml_cuda_dp4a(0xE0E0E0E0, u01, sumi0);
+
+                        const int u10 = get_int_b4(y_col[bq8_offset + 2].qs, u_sub + 0);
+                        const int u11 = get_int_b4(y_col[bq8_offset + 2].qs, u_sub + 1);
+                        const float d81 = __low2float(y_col[bq8_offset + 2].ds);
+                        int sumi1 = ggml_cuda_dp4a(v10, u10, 0);
+                        sumi1 = ggml_cuda_dp4a(0xE0E0E0E0, u10, sumi1);
+                        sumi1 = ggml_cuda_dp4a(v11, u11, sumi1);
+                        sumi1 = ggml_cuda_dp4a(0xE0E0E0E0, u11, sumi1);
+
+                        tmp[j][i] += d6 * (d80 * (sumi0 * sc0) + d81 * (sumi1 * sc1));
+                    }
+                }
+                continue;
+            } else if constexpr (type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ3_S ||
+                                 type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_S) {
+#pragma unroll
+                for (int i = 0; i < rows_per_cuda_block; ++i) {
+                    const int row_kbx = kbx_offset + i*stride_row_x + kbx;
+                    int wg[8];
+                    int ls0 = 0, ls1 = 0;
+                    float d_blk = 0.0f;
+                    if constexpr (type == GGML_TYPE_IQ3_XXS) {
+                        const block_iq3_xxs * bq3 = (const block_iq3_xxs *) vx + row_kbx;
+                        const int2 q3_packed = make_int2(get_int_b2(bq3->qs, kqs), get_int_b2(bq3->qs, kqs + 1));
+                        const uint8_t * q3 = (const uint8_t *) &q3_packed;
+                        const uint32_t aux32 = get_int_b2(bq3->qs, QK_K/16 + kqs/2);
+                        const uint32_t * lut_ptr = [&]() -> const uint32_t * {
+                            if constexpr (iq_lut_elems > 0) { return iq_lut; } else { return iq3xxs_grid; }
+                        }();
+#pragma unroll
+                        for (int l0 = 0; l0 < 8; l0 += 2) {
+                            const uint2 gp = make_uint2(lut_ptr[q3[l0 + 0]], lut_ptr[q3[l0 + 1]]);
+                            const uint32_t s8 = ggml_cuda_ksigns_byte(aux32 >> (7*l0/2));
+                            wg[l0 + 0] = ggml_cuda_iq_negate4(gp.x, s8);
+                            wg[l0 + 1] = ggml_cuda_iq_negate4(gp.y, s8 >> 4);
+                        }
+                        ls0   = aux32 >> 28;
+                        d_blk = __half2float(bq3->d);
+                    } else if constexpr (type == GGML_TYPE_IQ3_S) {
+                        const block_iq3_s * bq3 = (const block_iq3_s *) vx + row_kbx;
+                        const int2 qs_packed = make_int2(get_int_b2(bq3->qs, kqs + 0), get_int_b2(bq3->qs, kqs + 1));
+                        const uint8_t * qs = (const uint8_t *) &qs_packed;
+                        const int qh = bq3->qh[kqs/2];
+                        const int signs_packed_32 = get_int_b2(bq3->signs, kqs/2);
+                        const uint8_t * signs_packed_8 = (const uint8_t *) &signs_packed_32;
+                        const uint32_t * lut_ptr = [&]() -> const uint32_t * {
+                            if constexpr (iq_lut_elems > 0) { return iq_lut; } else { return iq3s_grid; }
+                        }();
+#pragma unroll
+                        for (int l0 = 0; l0 < 8; l0 += 2) {
+                            const uint2 gp = make_uint2(
+                                lut_ptr[qs[l0 + 0] | ((qh << (8 - l0)) & 0x100)],
+                                lut_ptr[qs[l0 + 1] | ((qh << (7 - l0)) & 0x100)]);
+                            const uint32_t s8 = signs_packed_8[l0/2];
+                            wg[l0 + 0] = ggml_cuda_iq_negate4(gp.x, s8);
+                            wg[l0 + 1] = ggml_cuda_iq_negate4(gp.y, s8 >> 4);
+                        }
+                        ls0   = 1 + 2 * ((bq3->scales[kqs/4] >> ((kqs << 1) & 0x04)) & 0x0F);
+                        d_blk = __half2float(bq3->d);
+                    } else if constexpr (type == GGML_TYPE_IQ2_XXS) {
+                        const block_iq2_xxs * bq2 = (const block_iq2_xxs *) vx + row_kbx;
+                        const int q2 = get_int_b2(bq2->qs, kqs);
+                        const uint8_t * aux8 = (const uint8_t *) &q2;
+                        const uint32_t aux32 = get_int_b2(bq2->qs, kqs + 1);
+                        const uint2 * lut_ptr = [&]() -> const uint2 * {
+                            if constexpr (iq_lut_elems > 0) { return (const uint2 *) iq_lut; } else { return (const uint2 *) iq2xxs_grid; }
+                        }();
+#pragma unroll
+                        for (int k0 = 0; k0 < 8; k0 += 2) {
+                            const uint2 gp = lut_ptr[aux8[k0/2]];
+                            const uint32_t s8 = ggml_cuda_ksigns_byte(aux32 >> (7 * k0 / 2));
+                            wg[k0 + 0] = ggml_cuda_iq_negate4(gp.x, s8);
+                            wg[k0 + 1] = ggml_cuda_iq_negate4(gp.y, s8 >> 4);
+                        }
+                        ls0   = (aux32 >> 27) | 1;
+                        d_blk = __half2float(bq2->d);
+                    } else if constexpr (type == GGML_TYPE_IQ2_XS) {
+                        const block_iq2_xs * bq2 = (const block_iq2_xs *) vx + row_kbx;
+                        const int2 q2_packed = make_int2(get_int_b2(bq2->qs, kqs + 0), get_int_b2(bq2->qs, kqs + 1));
+                        const uint16_t * q2 = (const uint16_t *) &q2_packed;
+                        const uint2 * lut_ptr = [&]() -> const uint2 * {
+                            if constexpr (iq_lut_elems > 0) { return (const uint2 *) iq_lut; } else { return (const uint2 *) iq2xs_grid; }
+                        }();
+#pragma unroll
+                        for (int l0 = 0; l0 < 8; l0 += 2) {
+                            const uint2 gp = lut_ptr[q2[l0/2] & 0x1FF];
+                            const uint32_t s8 = ggml_cuda_ksigns_byte(q2[l0/2] >> 9);
+                            wg[l0 + 0] = ggml_cuda_iq_negate4(gp.x, s8);
+                            wg[l0 + 1] = ggml_cuda_iq_negate4(gp.y, s8 >> 4);
+                        }
+                        ls0   = bq2->scales[kqs/2] & 0x0F;
+                        ls1   = bq2->scales[kqs/2] >> 4;
+                        d_blk = __half2float(bq2->d);
+                    } else { // GGML_TYPE_IQ2_S
+                        const block_iq2_s * bq2 = (const block_iq2_s *) vx + row_kbx;
+                        const int qs_packed = get_int_b2(bq2->qs, kqs/2);
+                        const uint8_t * qs = (const uint8_t *) &qs_packed;
+                        const int qh = bq2->qh[kqs/2];
+                        const int signs_packed_32 = get_int_b2(bq2->qs, QK_K/32 + kqs/2);
+                        const uint8_t * signs_packed_8 = (const uint8_t *) &signs_packed_32;
+                        const uint2 * lut_ptr = [&]() -> const uint2 * {
+                            if constexpr (iq_lut_elems > 0) { return (const uint2 *) iq_lut; } else { return (const uint2 *) iq2s_grid; }
+                        }();
+#pragma unroll
+                        for (int l0 = 0; l0 < 8; l0 += 2) {
+                            const uint2 gp = lut_ptr[qs[l0/2] | ((qh << (8-l0)) & 0x300)];
+                            const uint32_t s8 = signs_packed_8[l0/2];
+                            wg[l0 + 0] = ggml_cuda_iq_negate4(gp.x, s8);
+                            wg[l0 + 1] = ggml_cuda_iq_negate4(gp.y, s8 >> 4);
+                        }
+                        ls0   = bq2->scales[kqs/2] & 0x0F;
+                        ls1   = bq2->scales[kqs/2] >> 4;
+                        d_blk = __half2float(bq2->d);
+                    }
+
+#pragma unroll
+                    for (int j = 0; j < ncols_dst; ++j) {
+                        const block_q8_1 & yq = y[j*stride_col_y + kby + kqs/2];
+                        int sumi0 = 0;
+                        int sumi1 = 0;
+                        if constexpr (type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_S) {
+#pragma unroll
+                            for (int l = 0; l < 4; ++l) {
+                                sumi0 = ggml_cuda_dp4a(wg[l + 0], get_int_b4(yq.qs, l + 0), sumi0);
+                                sumi1 = ggml_cuda_dp4a(wg[l + 4], get_int_b4(yq.qs, l + 4), sumi1);
+                            }
+                            const int sumi = (sumi0*ls0 + sumi1*ls1 + (sumi0 + sumi1)/2)/4;
+                            tmp[j][i] += d_blk * __low2float(yq.ds) * sumi;
+                        } else {
+#pragma unroll
+                            for (int l = 0; l < 8; ++l) {
+                                sumi0 = ggml_cuda_dp4a(wg[l], get_int_b4(yq.qs, l), sumi0);
+                            }
+                            int sumi = sumi0;
+                            if constexpr (type == GGML_TYPE_IQ3_XXS) {
+                                sumi = (ls0*sumi + sumi/2)/2;
+                            } else if constexpr (type == GGML_TYPE_IQ3_S) {
+                                sumi *= ls0;
+                            } else { // GGML_TYPE_IQ2_XXS
+                                sumi = sumi * ls0 / 8;
+                            }
+                            tmp[j][i] += d_blk * __low2float(yq.ds) * sumi;
+                        }
+                    }
+                }
+                continue;
+            }
+        }
+#endif
+
+#if defined(GGML_USE_HIP) && GGML_RDNA2_MMVQ_HOIST
+        if constexpr (!stream_slc && has_fusion && ncols_dst == 1 && rows_per_cuda_block == 1 &&
+                      (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K)) {
+            if (use_gate) {
+                const int bq8_offset = QR4_K * ((kqs/2) / (QI8_1/2));
+                const int q8_sub_off = (kqs/2) % 4;
+                int   u[4];
+                float d8[2];
+                int   dot2[2];
+#pragma unroll
+                for (int k = 0; k < 2; ++k) {
+                    const block_q8_1 * bq8i = &y[kby] + bq8_offset + k;
+                    d8[k] = __low2float(bq8i->ds);
+                    const int * q8 = (const int *) bq8i->qs + q8_sub_off;
+                    u[2*k+0] = q8[0];
+                    u[2*k+1] = q8[4];
+                    dot2[k]  = ggml_cuda_dp4a(0x01010101, u[2*k+1], ggml_cuda_dp4a(0x01010101, u[2*k+0], 0));
+                }
+                if constexpr (type == GGML_TYPE_Q4_K) {
+                    tmp[0][0]      += mmvq_dot_q4k_with_y(vx,    kbx_offset + kbx, kqs, u, d8, dot2);
+                    tmp_gate[0][0] += mmvq_dot_q4k_with_y(vgate, kbx_offset + kbx, kqs, u, d8, dot2);
+                } else {
+                    tmp[0][0]      += mmvq_dot_q5k_with_y(vx,    kbx_offset + kbx, kqs, u, d8, dot2);
+                    tmp_gate[0][0] += mmvq_dot_q5k_with_y(vgate, kbx_offset + kbx, kqs, u, d8, dot2);
+                }
+                continue;
+            }
+        }
+#if GGML_RDNA2_MMVQ_IQ_HOIST_B1
+        if constexpr (!stream_slc && has_fusion && ncols_dst == 1 && rows_per_cuda_block == 1 &&
+                      type == GGML_TYPE_IQ3_XXS) {
+            if (use_gate) {
+                const block_q8_1 * bq8_i = &y[kby] + kqs/2;
                 const float d8 = __low2float(bq8_i->ds);
                 int u[8];
 #pragma unroll
