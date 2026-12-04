@@ -12,6 +12,8 @@ The launcher keeps **eight CPU threads** and the existing **6 GiB** owned-system
 
 ## Behavior & Limits
 
+- **Warm-slot SSD reuse (v0.1.7):** a short live auxiliary prefix no longer prevents a better validated SSD prefix from being considered before decoding the next request. The runtime retains live reuse when it is already as good or better. In the actual GLM UI sequence, a follow-up after title generation restored 36,619 input tokens and prefilled only 11 new tokens. [Exact observations and scope](ui-lifecycle-validation.md).
+
 - **Auxiliary-request retention (v0.1.6):** a smaller setup with a different tool schema cannot overwrite a valid larger committed setup. Its save callback is skipped and the original manifest/payload stay intact. This protects full-tool setup snapshots from small no-tools title requests. It is a retention rule, not independent storage for every possible setup variant; same-schema edits and larger changed-schema setups can still replace the current setup.
 
 - **100k/200k prompt growth:** reuse only a valid matching setup/history prefix; prefill every remaining token. A changed earlier prefix or an unavailable snapshot can require more recomputation than only the latest message.

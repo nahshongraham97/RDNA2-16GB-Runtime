@@ -70,7 +70,10 @@ inline bool saved_size_matches(uint64_t wrote,uint64_t bytes,uint64_t estimated)
 inline bool post_save_admit(uint64_t free_ram,uint64_t resident=0) { return free_ram>=ram_reserve && resident<=process_ram_limit; }
 inline size_t uncached_tokens(size_t incoming,size_t reused) { return reused<=incoming?incoming-reused:incoming; }
 inline bool exact_prefix(size_t incoming,size_t saved,size_t common) { return saved>0 && saved<=max_prefix_count && incoming>saved && common==saved; }
-inline bool can_restore(bool enabled,bool processing,bool selected,bool same_task,bool generating,size_t live,size_t processed,size_t queued) { return enabled && live==0 && queued==0 && (!processing || (selected && same_task && !generating && processed==0)); }
+inline bool can_restore(bool enabled,bool processing,bool selected,bool same_task,bool generating,size_t live,size_t processed,size_t queued) { (void)live;return enabled && !generating && queued==0 && (!processing || (selected && same_task && processed==0)); }
+// The disk cache may be more useful than an unrelated warm auxiliary request.
+// Compare causal prefix lengths, never total live-token counts or tool hashes.
+inline bool prefer_restore(size_t saved,size_t live_common,size_t incoming) { return incoming>1 && saved>0 && saved<incoming && saved<=max_prefix_count && saved>std::min(live_common,incoming-1); }
 inline size_t safe_lcp_keep(size_t lcp,size_t incoming,size_t alignment,bool dense) {
  if(!dense || incoming<2 || alignment==0 || alignment>128)return 0;
  const auto bound=std::min(lcp,incoming-1);const auto keep=bound-bound%alignment;return bound-keep<=127?keep:0;

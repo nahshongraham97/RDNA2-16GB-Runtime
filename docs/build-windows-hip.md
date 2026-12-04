@@ -1,5 +1,9 @@
 # Windows HIP build provenance
 
+## v0.1.7 warm-slot restore selection
+
+Only the server implementation was rebuilt for the warm-slot SSD selection fix; the core, HIP and common modules are unchanged. The isolated build recompiled `server-context.cpp` and `server-models.cpp` and relinked the existing server libraries. Twenty-seven small CPU eligibility/preference checks passed. The actual GLM Msty UI sequence then confirmed setup restore, title-request retention and a follow-up restore of 36,619 tokens despite a two-token live common prefix. [UI observations and timing scope](ui-lifecycle-validation.md). This does not extend the historical six-model benchmark qualification or establish a full-size snapshot result.
+
 ## v0.1.4 bounded streaming SSD state
 
 The core file-state reader/writer now uses at most 8 MiB transfer chunks instead of retaining the serialized snapshot payload in RAM. The reader retains bounded operation/token metadata and stages required additional payload on disk; preparation validates state structure before commit. Server admission accounts for bounded workspace and operating reserve instead of requiring free RAM equal to the file length. The 12 GB per-file ceiling, atomic publication, payload hashing and causal-prefix checks remain enforced.

@@ -17,7 +17,7 @@ int main(int argc,char **argv) {
   CHECK(should_split(true,24576,24576));CHECK(!should_split(false,24576,24576));CHECK(!should_split(true,24575,24576));
   size_t reached=24499;while(reached<25000){++reached;if(should_split(true,reached,24576))break;}CHECK(reached==24576);
   CHECK(can_restore(true,false,false,false,false,0,0,0));CHECK(can_restore(true,true,true,true,false,0,0,0));CHECK(!can_restore(true,true,false,true,false,0,0,0));
-  CHECK(!can_restore(true,true,true,false,false,0,0,0));CHECK(!can_restore(true,true,true,true,true,0,0,0));CHECK(!can_restore(true,true,true,true,false,1,0,0));
+  CHECK(!can_restore(true,true,true,false,false,0,0,0));CHECK(!can_restore(true,true,true,true,true,0,0,0));CHECK(can_restore(true,true,true,true,false,1,0,0));
   CHECK(!can_restore(true,true,true,true,false,0,1,0));CHECK(!can_restore(true,true,true,true,false,0,0,1));CHECK(!can_restore(false,false,false,false,false,0,0,0));
   std::string reason;policy admitted;
   for(const auto &e:policy_json.at("entries")){

@@ -3514,19 +3514,20 @@ private:
             }
             if(!auto_ssd.enabled)return;
             for(auto &x:auto_ssd_targets){const auto &cache=auto_ssd_caches.at(x.kind);x.pending=cache.last_capture!=x.hash;}
-            (void)auto_ssd_restore_empty(slots.front(),task,false);
+            (void)auto_ssd_restore_prefix(slots.front(),task,false);
         }catch(const std::exception&e){auto_ssd_targets.clear();SRV_WRN("auto_ssd request metadata skipped: %s\n",e.what());}
     }
 
-    bool auto_ssd_restore_empty(server_slot &slot,const server_task &task,bool selected_empty) noexcept {
+    bool auto_ssd_restore_prefix(server_slot &slot,const server_task &task,bool selected) noexcept {
         bool commit_started=false;
         std::string miss_reason="no matching valid SSD prefix";
         try {
             const char *off=std::getenv("MSTY_AUTO_SSD_CACHE_DISABLED");
             if((off && std::string(off)=="1") || auto_ssd_targets.empty() || task.type!=SERVER_TASK_TYPE_COMPLETION || !task.params.cache_prompt || task.is_child() || task.is_parent() || task.is_stateless() || params_base.n_parallel!=1 || spec || ctx_dft || params_base.n_ctx_checkpoints!=0 || !task.params.lora.empty() || !params_base.lora_adapters.empty())return false;
-            if(!server_auto_ssd::can_restore(auto_ssd.enabled,slot.is_processing(),selected_empty,slot.task && slot.task->id==task.id,slot.state==SLOT_STATE_GENERATING,slot.prompt.tokens.size(),slot.stats.n_prompt_processed,batch.size()))return false;
-            if(auto_ssd_restore_task==task.id){if(!selected_empty || !auto_ssd_restore_committed || auto_ssd_restore_retry)return false;auto_ssd_restore_retry=true;}
+            if(!server_auto_ssd::can_restore(auto_ssd.enabled,slot.is_processing(),selected,slot.task && slot.task->id==task.id,slot.state==SLOT_STATE_GENERATING,slot.prompt.tokens.size(),slot.stats.n_prompt_processed,batch.size()))return false;
+            if(auto_ssd_restore_task==task.id){if(!selected || auto_ssd_restore_retry)return false;auto_ssd_restore_retry=true;}
             else{auto_ssd_restore_task=task.id;auto_ssd_restore_committed=false;auto_ssd_restore_retry=false;}
+            const size_t live_common=slot.prompt.tokens.get_common_prefix(task.tokens);
             server_auto_ssd::lock owned(auto_ssd.dir/"auto-v3.lock");if(!owned)return false;
             struct candidate {std::string kind,hash;size_t tokens=0,keep=0;bool checked=false;};std::vector<candidate> candidates;
             const bool dense=!llama_model_is_recurrent(model_tgt) && !llama_model_is_hybrid(model_tgt);
@@ -3540,7 +3541,7 @@ private:
             };
             for(auto &[kind,cache]:auto_ssd_caches)try{
                 const auto m=server_auto_ssd::read_json(cache.manifest);const auto count=m.at("tokens").get<size_t>();
-                if(m.at("schema")!=3 || m.at("fingerprint")!=auto_ssd.fingerprint || m.at("kind")!=kind || m.at("prefix_mode")!=server_auto_ssd::prefix_mode || count==0 || count>server_auto_ssd::max_prefix_count)continue;
+                if(m.at("schema")!=3 || m.at("fingerprint")!=auto_ssd.fingerprint || m.at("kind")!=kind || m.at("prefix_mode")!=server_auto_ssd::prefix_mode || count==0 || count>server_auto_ssd::max_prefix_count || count<=live_common)continue;
                 std::string hash;
                 if(count<task.tokens.size() && auto_ssd_prefix_hash(task.tokens,count,hash) && m.at("prefix_sha256")==hash){candidates.push_back({kind,hash,count,count,false});continue;}
                 // Dense caches may reuse a causal LCP after an edit. Recurrent caches never take this path.
@@ -3549,12 +3550,13 @@ private:
                 candidate c;c.kind=kind;c.tokens=count;c.hash=m.at("prefix_sha256").get<std::string>();server_tokens decoded;llama_tokens packed;
                 if(!read_tokens(cache,packed,decoded) || decoded.size()!=count)continue;
                 const size_t lcp=std::min(decoded.get_common_prefix(task.tokens),task.tokens.size()-1);const size_t align=std::max<int32_t>(1,prompt_reuse_alignment());
-                c.keep=server_auto_ssd::safe_lcp_keep(lcp,task.tokens.size(),align,dense);if(c.keep==0)continue;
+                c.keep=server_auto_ssd::safe_lcp_keep(lcp,task.tokens.size(),align,dense);if(!server_auto_ssd::prefer_restore(c.keep,live_common,task.tokens.size()))continue;
                 // Keep only a descriptor per candidate, never twelve retained token envelopes.
                 c.checked=true;candidates.push_back(std::move(c));
             }catch(const std::exception&e){miss_reason=e.what();}
             std::sort(candidates.begin(),candidates.end(),[](const auto&a,const auto&c){return a.keep>c.keep;});
             for(auto &candidate:candidates){
+                if(!server_auto_ssd::prefer_restore(candidate.keep,live_common,task.tokens.size()))continue;
                 auto &cache=auto_ssd_caches.at(candidate.kind);server_auto_ssd::json metadata;std::string reason;
                 if(!candidate.checked && !cache.cached_metadata(metadata,reason)){miss_reason=reason;continue;}
                 server_tokens restored;llama_tokens packed;
@@ -3572,12 +3574,16 @@ private:
                     }
                     restored.keep_first(candidate.keep);
                 }
+                // Preparation was non-mutating. Commit succeeded; discard stale
+                // live checkpoints/counters only now, then publish restored tokens.
+                slot.prompt_reset_after_memory_clear();
                 slot.prompt.tokens=std::move(restored);slot.prompt_cache_source="ssd";slot.prompt_cache_reason=candidate.keep<candidate.tokens?"causal_lcp_ssd_restored":"full_pre_prompt_restored";
                 cache.last_capture=candidate.hash;auto_ssd_restore_committed=true;
                 for(auto &x:auto_ssd_targets)if(x.kind==cache.kind && x.hash==candidate.hash)x.pending=false;
-                SRV_INF("auto_ssd restored: model=%s kind=%s tokens=%zu saved_tokens=%zu requested_tokens=%zu new_tokens=%zu bytes=%zu ms=%.3f\n",cache.model_id.c_str(),cache.kind.c_str(),candidate.keep,candidate.tokens,task.tokens.size(),server_auto_ssd::uncached_tokens(task.tokens.size(),candidate.keep),nread,(ggml_time_us()-start)/1000.0);return true;
+                SRV_INF("auto_ssd restored: model=%s kind=%s tokens=%zu saved_tokens=%zu requested_tokens=%zu new_tokens=%zu replaced_live_common=%zu bytes=%zu ms=%.3f\n",cache.model_id.c_str(),cache.kind.c_str(),candidate.keep,candidate.tokens,task.tokens.size(),server_auto_ssd::uncached_tokens(task.tokens.size(),candidate.keep),live_common,nread,(ggml_time_us()-start)/1000.0);return true;
             }
-            SRV_INF("auto_ssd miss: requested_tokens=%zu reused_tokens=0 new_tokens=%zu reason=%s; falling back to standard prefill (full input preserved)\n",task.tokens.size(),task.tokens.size(),miss_reason.c_str());
+            if(live_common>0)SRV_INF("auto_ssd not preferred: requested_tokens=%zu live_common=%zu reason=%s; retaining live-prefix reuse (full input preserved)\n",task.tokens.size(),live_common,miss_reason.c_str());
+            else SRV_INF("auto_ssd miss: requested_tokens=%zu reused_tokens=0 new_tokens=%zu reason=%s; falling back to standard prefill (full input preserved)\n",task.tokens.size(),task.tokens.size(),miss_reason.c_str());
             return false;
         }catch(const std::exception&e){
             if(commit_started){auto *memory=llama_get_memory(ctx_tgt);if(!llama_memory_seq_rm(memory,slot.id,-1,-1)){llama_memory_clear(memory,true);llama_synchronize(ctx_tgt);auto_ssd.disable();}slot.prompt_reset_after_memory_clear();}
@@ -5217,10 +5223,11 @@ private:
                             }
                         }
                     }
-                    // The native planner may clear hybrid/recurrent state for a new chat. Restore only
-                    // this selected request's empty state, after that reset and before any new batch rows.
-                    if (prompt_just_started && slot.prompt.tokens.empty() && batch.size() == 0 && slot.task &&
-                        auto_ssd_restore_empty(slot,*slot.task,true)) {
+                    // After native rollback planning and before new batch rows,
+                    // prefer a validated SSD prefix over an unrelated short warm
+                    // prefix (for example, the preceding background title task).
+                    if (prompt_just_started && batch.size() == 0 && slot.task &&
+                        auto_ssd_restore_prefix(slot,*slot.task,true)) {
                         slot.n_prompt_tokens_planned = int32_t(slot.prompt.tokens.size());
                         slot.n_prompt_tokens_cache = int32_t(slot.prompt.tokens.size());
                     }
