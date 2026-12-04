@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: MIT
+param([string]$WorkDirectory)
+$ErrorActionPreference='Stop';$root=Split-Path -Parent $PSScriptRoot
+$self=[Diagnostics.Process]::GetCurrentProcess();$self.ProcessorAffinity=[IntPtr]255;$self.PriorityClass='BelowNormal';$self.Dispose()
+if(!$WorkDirectory){throw 'Pass a writable temporary WorkDirectory outside the release archive.'}
+$work=[IO.Path]::GetFullPath($WorkDirectory);New-Item -ItemType Directory -Force -Path $work|Out-Null
+$env:TEMP=$work;$env:TMP=$work
+. (Join-Path $root 'RDNA2.Launcher.ps1')
+$script:checks=0
+function Check($value,[string]$label){$script:checks++;if(!$value){throw "FAILED:$label"}}
+function Reject([scriptblock]$action,[string]$label){$rejected=$false;try{&$action|Out-Null}catch{$rejected=$true};Check $rejected $label}
+foreach($file in @('Start-RDNA2.ps1','RDNA2.Launcher.ps1','tests\Test-Launcher.ps1')){$tokens=$null;$errors=$null;[Management.Automation.Language.Parser]::ParseFile((Join-Path $root $file),[ref]$tokens,[ref]$errors)|Out-Null;Check ($errors.Count -eq 0) "syntax:$file"}
+Add-Type -Path (Join-Path $root 'RDNA2.Job.cs');Check ($null -ne ('RDNA2Portable.OwnedJob' -as [type])) 'owned job helper compiles without creating a job'
+$presets=@(Get-Rdna2Presets $root);Check ($presets.Count -eq 6) 'six presets';Check (@($presets|Where-Object vision).Count -eq 4) 'four vision presets'
+$settings=New-Rdna2Settings;Check (Test-Rdna2Limits $settings.limits) 'default limits'
+Check ((Test-Rdna2Budget 3000 5000 $settings.limits) -eq '') 'safe budget'
+Check ((Test-Rdna2Budget 2303 1000 $settings.limits) -ne '') 'free RAM early stop'
+Check ((Test-Rdna2Budget 2304 6144 $settings.limits) -eq '') 'exact safe boundary'
+Check ((Test-Rdna2Budget 6000 6145 $settings.limits) -ne '') 'aggregate stop'
+Check ((Test-Rdna2Budget ([double]::NaN) 0 $settings.limits) -ne '') 'telemetry failure'
+Reject {Test-Rdna2Limits @{MaxSystemRamMiB=6145;MinFreeRamMiB=2048}} 'cannot loosen usage cap'
+Reject {Test-Rdna2Limits @{MaxSystemRamMiB=6144;MinFreeRamMiB=2047}} 'cannot lower free reserve'
+foreach($preset in $presets){
+ $dir=Join-Path $work ([string][array]::IndexOf($presets,$preset));New-Item -ItemType Directory -Force -Path $dir|Out-Null
+ $model=Join-Path $dir $preset.model_id;[IO.File]::WriteAllBytes($model,[Text.Encoding]::ASCII.GetBytes('GGUF'+('x'*20)))
+ $paths=@{model=$model;projector='';template=''}
+ if($preset.vision){$name=[IO.Path]::GetFileName(([string]$preset.ini.mmproj).Replace('/','\'));$paths.projector=Join-Path $dir $name;[IO.File]::WriteAllBytes($paths.projector,[Text.Encoding]::ASCII.GetBytes('GGUF'+('p'*20)))}
+ if($preset.model_id -like 'glm-*'){$paths.template=Join-Path $dir 'glm4-openai-tools.jinja';[IO.File]::WriteAllText($paths.template,'{{ messages }}')}
+ Check (Test-Rdna2ModelPaths $preset $paths) 'complete model requirements'
+ $argumentsList=New-Rdna2Arguments $preset $paths 8080 'relative webui' 'relative ui.json'
+ foreach($pair in @(@('--ctx-size','750000'),@('--threads','8'),@('--threads-batch','8'),@('--n-predict','32768'),@('--host','127.0.0.1'),@('--alias',$preset.model_id))){$at=[array]::IndexOf($argumentsList,$pair[0]);Check ($at -ge 0 -and $argumentsList[$at+1] -eq $pair[1]) "argument:$($pair[0])"}
+ Check ($argumentsList -contains '--path') 'external UI path';Check ($argumentsList -contains '--jinja') 'native Jinja';Check ($argumentsList -notcontains '--no-webui') 'UI available'
+ $ui=New-Rdna2UiConfig $preset;Check ($ui.max_tokens -eq 32768) 'UI max';Check (($ui.customJson|ConvertFrom-Json).parallel_tool_calls -eq $false) 'nonparallel request'
+ if($preset.vision){$old=$paths.projector;$paths.projector='';Reject {Test-Rdna2ModelPaths $preset $paths} 'missing projector refused';$paths.projector=$old}
+ if($preset.model_id -like 'glm-*'){$old=$paths.template;$paths.template='';Reject {Test-Rdna2ModelPaths $preset $paths} 'missing GLM template refused';$paths.template=$old}
+ $settings.models[$preset.model_id]=$paths
+}
+$file=Join-Path $work 'settings.json';Write-Rdna2Settings $file $settings;$loaded=Read-Rdna2Settings $file;Check ($loaded.models.Count -eq 6) 'local path persistence';Check ($loaded.limits.MinFreeRamMiB -eq 2048) 'limit persistence'
+Reject {ConvertTo-Rdna2Argument "bad`nargument"} 'argument control characters refused'
+Check ((ConvertTo-Rdna2Argument 'plain') -eq 'plain') 'unquoted simple argument'
+Check ((ConvertTo-Rdna2Argument 'folder with spaces\file.gguf') -eq '"folder with spaces\file.gguf"') 'paths with spaces'
+$result=@{pass=$true;assertions=$script:checks;server_or_model_started=$false;job_created=$false;GPU_calls=$false;fixture_scope='tiny synthetic headers and Jinja text only';work_directory=$work}
+$result|ConvertTo-Json|Set-Content -LiteralPath (Join-Path $work 'launcher-tests.json') -Encoding UTF8;$result|ConvertTo-Json

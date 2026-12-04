@@ -1,0 +1,57 @@
+RDNA2 Windows 16 GB preview
+
+AUTOMATIC SSD CACHING IS OFF IN THIS PREVIEW.
+This standalone package does not include Msty, its MCP execution, persona
+or Skills Studio. Published cached-setup measurements are not an out-of-box
+speed promise for this preview. No model weights or projectors are bundled.
+
+1. Install Microsoft's official Visual C++2015-2022 x64 Redistributable and
+   a compatible AMD driver. Extract the COMPLETE archive to a writable folder.
+   An SSD folder on D: is recommended. Do not run inside the ZIP.
+2. Double-click Start-RDNA2.cmd. Choose one of the six presets.
+3. Choose that exact model GGUF file. Vision presets also require the matching
+   Q8 projector. GLM requires a compatible GLM OpenAI-tools Jinja template;
+   this template is user-supplied and is not silently replaced by another.
+4. Wait for the model to load. Local chat opens at http://127.0.0.1:8080
+   (or the next free nearby localhost port). Text, images, system prompt,
+   streaming replies and Stop are available. Four presets support images.
+5. Press S in the launcher window to stop the model and select another.
+   Closing the launcher closes only its own Windows job and native children.
+
+The default settings request 750000 context tokens, 8 logical CPU threads, full GPU
+layers, per-model KV types and 32768 maximum output. A completely populated
+750k conversation has not been benchmarked. The system RAM guard counts
+native-job resident RAM plus GPU allocations in system RAM plus the launcher.
+It stops early below 2.42 GB (2304 MiB) free to preserve at least 2.15 GB (2048 MiB), or above 6.44 GB (6144 MiB)
+usage. Unrelated browser/application memory is not in the owned-process sum,
+but is reflected in the global-free-system-RAM limit. Sampled monitoring
+cannot guarantee that every very brief peak is captured.
+
+Paths and limits are saved only in user-data/settings.json beside this file.
+Delete/rename that file to choose paths again. Limits can be tightened there:
+MaxSystemRamMiB must be <=6144 MiB, MinFreeRamMiB must be >=2048 MiB. GpuIndex selects
+the AMD HIP device (default 0), renumbered as ROCm0 inside the process.
+No Windows settings, existing app installations or model files are changed.
+No updater is included. Logs stay in user-data/logs. Do not publish that folder.
+
+Other apps may connect to the localhost OpenAI-compatible /v1 endpoint using
+the exact GGUF filename as the model alias. The launcher prints its address.
+Their tool execution and request settings remain the client's responsibility.
+The exact command is saved in user-data/last-launch-arguments.json. A scoped
+runtime-only environment snapshot is in last-launch-environment.json. These
+contain no API tokens; paths remain private to this local installation.
+
+Optional checks without loading a model:
+  Start-RDNA2.cmd -ListPresets
+  Start-RDNA2.cmd -Preset 1 -ValidateOnly
+  Start-RDNA2.cmd -Preset 1 -DryRun
+
+If GPU performance counters are unavailable, the guarded launcher refuses
+to start rather than pretending to enforce the full system RAM aggregate.
+Inspect server stderr logs for runtime dependencies, incompatible GGUF or
+template/projector mismatch. Context, quantization and safety limits are
+never silently reduced to make a failed model appear functional.
+
+Authored launcher/static-UI code: MIT. Native/runtime and model dependencies
+retain their own licenses. Obtain weights, projectors and templates from
+their publishers and follow their licenses. GLM has separate model terms.

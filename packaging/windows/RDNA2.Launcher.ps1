@@ -1,0 +1,146 @@
+# SPDX-License-Identifier: MIT
+Set-StrictMode -Version 2
+
+function ConvertTo-Rdna2Hashtable($Value) {
+ if($null -eq $Value){return $null}
+ if($Value -is [Collections.IDictionary]){$out=@{};foreach($key in $Value.Keys){$out[$key]=ConvertTo-Rdna2Hashtable $Value[$key]};return $out}
+ if($Value -is [pscustomobject]){$out=@{};foreach($property in $Value.PSObject.Properties){$out[$property.Name]=ConvertTo-Rdna2Hashtable $property.Value};return $out}
+ if($Value -is [array]){return ,@($Value|ForEach-Object{ConvertTo-Rdna2Hashtable $_})}
+ return $Value
+}
+function Get-Rdna2Presets([string]$Root) {
+ $catalog=Get-Content -LiteralPath (Join-Path $Root 'presets\six-models.json') -Raw|ConvertFrom-Json
+ if(@($catalog.models).Count -ne 6){throw 'The package must contain exactly six reviewed presets.'}
+ foreach($entry in $catalog.models){if($entry.ini.c -ne '750000' -or $entry.ini.threads -ne '8' -or $entry.request.max_tokens -ne 32768){throw 'Invalid reviewed preset settings.'}}
+ return @($catalog.models|Sort-Object {if($_.model_id -like 'Huihui-Qwythos*'){1}elseif($_.model_id -like 'PINQWEN*'){2}elseif($_.model_id -like 'Qwen2.5*'){3}elseif($_.model_id -like '*heretic*'){5}elseif($_.model_id -like 'glm-*'){6}else{4}})
+}
+function Get-Rdna2DisplayName([string]$Id) {
+ if($Id -like 'Huihui-Qwythos*'){return 'Huihui Qwythos 9B Q4_K (vision)'}
+ if($Id -like 'PINQWEN*'){return 'PINQWEN 9B Q4_K_S (vision)'}
+ if($Id -like '*heretic*'){return 'Qwythos Heretic 9B Q4_K_S (vision)'}
+ if($Id -like 'Qwythos*'){return 'Qwythos Standard 9B Q4_K_M (vision)'}
+ if($Id -like 'glm-*'){return 'GLM 9B Q4_K_S (text; external GLM template required)'}
+ return 'Qwen2.5 Instruct 7B Q4_K_S (text)'
+}
+function New-Rdna2Settings {return @{schema=1;lastPreset='';models=@{};limits=@{MaxSystemRamMiB=6144;MinFreeRamMiB=2048};GpuIndex='0';Port=8080}}
+function Read-Rdna2Settings([string]$File) {
+ if(!(Test-Path -LiteralPath $File)){return New-Rdna2Settings}
+ $settings=ConvertTo-Rdna2Hashtable (Get-Content -LiteralPath $File -Raw|ConvertFrom-Json)
+ if($settings.schema -ne 1 -or !($settings.models -is [Collections.IDictionary])){throw 'Invalid settings file. Rename it to reset local configuration.'}
+ Test-Rdna2Limits $settings.limits|Out-Null
+ if([string]$settings.GpuIndex -notmatch '^\d{1,2}$' -or [int]$settings.Port -lt 1024 -or [int]$settings.Port -gt 65535){throw 'Invalid saved GPU index or port.'}
+ return $settings
+}
+function Write-Rdna2Settings([string]$File,$Settings) {
+ $dir=Split-Path -Parent $File;New-Item -ItemType Directory -Force -Path $dir|Out-Null
+ $temp=$File+'.new';$Settings|ConvertTo-Json -Depth 16|Set-Content -LiteralPath $temp -Encoding UTF8
+ if(Test-Path -LiteralPath $File){Copy-Item -LiteralPath $File -Destination ($File+'.previous') -Force}
+ Move-Item -LiteralPath $temp -Destination $File -Force
+}
+function Test-Rdna2Limits($Limits) {
+ $max=[double]$Limits.MaxSystemRamMiB;$min=[double]$Limits.MinFreeRamMiB
+ if([double]::IsNaN($max) -or [double]::IsNaN($min) -or $max -lt 512 -or $max -gt 6144 -or $min -lt 2048 -or $min -gt 1048576){throw 'Limits must keep system RAM usage at or below 6144 MiB and at least 2048 MiB free.'}
+ return $true
+}
+function Test-Rdna2Budget([double]$FreeMiB,[double]$AggregateMiB,$Limits) {
+ Test-Rdna2Limits $Limits|Out-Null
+ if([double]::IsNaN($FreeMiB) -or [double]::IsNaN($AggregateMiB) -or [double]::IsInfinity($FreeMiB) -or [double]::IsInfinity($AggregateMiB) -or $FreeMiB -lt 0 -or $AggregateMiB -lt 0){return 'Resource telemetry unavailable'}
+ if($FreeMiB -lt ([double]$Limits.MinFreeRamMiB+256)){return 'Free system RAM reserve reached'}
+ if($AggregateMiB -gt [double]$Limits.MaxSystemRamMiB){return 'System RAM usage limit reached'}
+ return ''
+}
+function Test-Rdna2File([string]$File,[string]$Expected,[switch]$Template) {
+ if([string]::IsNullOrWhiteSpace($File) -or $File.IndexOfAny([char[]]"`r`n`0") -ge 0 -or !(Test-Path -LiteralPath $File -PathType Leaf)){throw "File is missing: $Expected"}
+ if($Template){if((Get-Item -LiteralPath $File).Length -gt 1MB){throw 'The Jinja template exceeds the size limit.'};return $true}
+ if(![string]::Equals([IO.Path]::GetFileName($File),$Expected,[StringComparison]::OrdinalIgnoreCase)){throw "This preset expects the filename: $Expected"}
+ $stream=[IO.File]::Open($File,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::ReadWrite)
+ try{$bytes=New-Object byte[] 4;if($stream.Length -lt 24 -or $stream.Read($bytes,0,4) -ne 4 -or [Text.Encoding]::ASCII.GetString($bytes) -ne 'GGUF'){throw "Not a valid GGUF header: $Expected"}}finally{$stream.Dispose()}
+ return $true
+}
+function Test-Rdna2ModelPaths($Preset,$Paths) {
+ Test-Rdna2File $Paths.model $Preset.model_id|Out-Null
+ if($Preset.vision){$expected=[IO.Path]::GetFileName(([string]$Preset.ini.mmproj).Replace('/','\'));Test-Rdna2File $Paths.projector $expected|Out-Null}
+ if($Preset.ini.PSObject.Properties.Name -contains 'chat-template-file'){Test-Rdna2File $Paths.template 'GLM OpenAI-tools Jinja template' -Template|Out-Null}
+ return $true
+}
+function Select-Rdna2File([string]$Title,[string]$Expected,[switch]$Template,[switch]$ConsoleOnly) {
+ if(!$ConsoleOnly){try{Add-Type -AssemblyName System.Windows.Forms;$dialog=New-Object Windows.Forms.OpenFileDialog;$dialog.Title=$Title;$dialog.FileName=$Expected;$dialog.Filter=$(if($Template){'Jinja templates|*.jinja;*.j2;*.txt|All files|*.*'}else{'GGUF files|*.gguf|All files|*.*'});$dialog.CheckFileExists=$true;if($dialog.ShowDialog() -eq 'OK'){return $dialog.FileName};return $null}catch{Write-Host 'File picker unavailable. Use a file or folder path below.'}}
+ while($true){$value=(Read-Host "$Title - enter a full file path, folder to browse, or blank to cancel").Trim('"');if(!$value){return $null};if(Test-Path -LiteralPath $value -PathType Container){$files=@(Get-ChildItem -LiteralPath $value -File|Where-Object{if($Template){$_.Extension -in @('.jinja','.j2','.txt')}else{$_.Extension -eq '.gguf'}});for($i=0;$i -lt $files.Count;$i++){Write-Host "[$($i+1)] $($files[$i].Name)"};$pick=Read-Host 'File number';$number=0;if([int]::TryParse($pick,[ref]$number) -and $number -gt 0 -and $number -le $files.Count){return $files[$number-1].FullName}}elseif(Test-Path -LiteralPath $value -PathType Leaf){return [IO.Path]::GetFullPath($value)}else{Write-Host 'That file or folder does not exist.'}}
+}
+function Set-Rdna2ModelPaths($Preset,$Settings,[switch]$ConsoleOnly,[switch]$Replace) {
+ $id=$Preset.model_id;$paths=@{model='';projector='';template=''}
+ if(!$Replace -and $Settings.models.ContainsKey($id)){$paths=$Settings.models[$id]}
+ $needed=@(@{key='model';expected=$id;title='Choose model GGUF';template=$false})
+ if($Preset.vision){$needed+=@{key='projector';expected=[IO.Path]::GetFileName(([string]$Preset.ini.mmproj).Replace('/','\'));title='Choose the matching Q8 vision projector';template=$false}}
+ if($Preset.ini.PSObject.Properties.Name -contains 'chat-template-file'){$needed+=@{key='template';expected='glm4-openai-tools.jinja';title='Choose the compatible GLM OpenAI-tools Jinja template';template=$true}}
+ foreach($item in $needed){$ok=$false;try{Test-Rdna2File $paths[$item.key] $item.expected -Template:$item.template|Out-Null;$ok=$true}catch{};if(!$ok){Write-Host $item.expected;$chosen=Select-Rdna2File $item.title $item.expected -Template:$item.template -ConsoleOnly:$ConsoleOnly;if(!$chosen){throw 'Selection cancelled. Saved configuration was not changed.'};$paths[$item.key]=$chosen;Test-Rdna2File $chosen $item.expected -Template:$item.template|Out-Null}}
+ Test-Rdna2ModelPaths $Preset $paths|Out-Null;$Settings.models[$id]=$paths;return $paths
+}
+function ConvertTo-Rdna2Argument([string]$Value) {
+ if($Value.IndexOfAny([char[]]"`r`n`0") -ge 0){throw 'Invalid command argument'}
+ if($Value -notmatch '[\s"]'){return $Value}
+ $escaped=[regex]::Replace($Value,'(\\*)"','$1$1\"');$escaped=[regex]::Replace($escaped,'(\\+)$','$1$1');return '"'+$escaped+'"'
+}
+function New-Rdna2Arguments($Preset,$Paths,[int]$Port,[string]$WebRoot,[string]$UiConfig) {
+ Test-Rdna2ModelPaths $Preset $Paths|Out-Null
+ if($Port -lt 1024 -or $Port -gt 65535){throw 'Invalid localhost port'}
+ $aliases=@{c='ctx-size';b='batch-size';ub='ubatch-size';np='parallel';temp='temp'}
+ $values=New-Object Collections.Generic.List[string]
+ foreach($property in $Preset.ini.PSObject.Properties){$key=$property.Name;$value=[string]$property.Value;if($key -eq 'model'){$value=$Paths.model}elseif($key -eq 'mmproj'){$value=$Paths.projector}elseif($key -eq 'chat-template-file'){$value=$Paths.template};if($aliases.ContainsKey($key)){$key=$aliases[$key]};$values.Add('--'+$key);$values.Add($value)}
+ foreach($value in @('--host','127.0.0.1','--port',[string]$Port,'--alias',$Preset.model_id,'--jinja','--n-predict','32768','--image-max-tokens','512','--webui','--path',$WebRoot,'--ui-config-file',$UiConfig)){$values.Add([string]$value)}
+ return ,$values.ToArray()
+}
+function New-Rdna2UiConfig($Preset) {return @{max_tokens=32768;temperature=[double]$Preset.request.temperature;top_p=0.95;top_k=20;min_p=0;repeat_penalty=1;presence_penalty=0;frequency_penalty=0;customJson='{"parallel_tool_calls":false}';titleGenerationUseLLM=$false}}
+function Get-Rdna2FreePort([int]$First) {
+ for($port=$First;$port -le [math]::Min(65535,$First+30);$port++){$listener=$null;try{$listener=New-Object Net.Sockets.TcpListener([Net.IPAddress]::Loopback,$port);$listener.Start();return $port}catch{}finally{if($listener){$listener.Stop()}}};throw 'No free localhost port was found.'
+}
+function Get-Rdna2GpuSystemMiB([int[]]$ProcessIds,$Category) {
+ $total=0.0;$instances=$Category.GetInstanceNames()
+ foreach($processId in $ProcessIds){foreach($instance in $instances){if($instance -notmatch ('^pid_'+$processId+'_')){continue};$counter=$null;try{$counter=New-Object Diagnostics.PerformanceCounter('GPU Process Memory','Shared Usage',$instance,$true);$total+=$counter.NextValue()/1MB}finally{if($counter){$counter.Dispose()}}}}
+ return $total
+}
+function Start-Rdna2Runtime([string]$Root,$Preset,$Paths,$Settings,[switch]$NoBrowser) {
+ $exe=Join-Path $Root 'bin\llama-server.exe';if(!(Test-Path -LiteralPath $exe)){throw 'Packaged bin\llama-server.exe is missing. Extract the complete Windows release archive.'}
+ $data=Join-Path $Root 'user-data';$logs=Join-Path $data 'logs';$tmp=Join-Path $data 'tmp';foreach($dir in @($data,$logs,$tmp)){New-Item -ItemType Directory -Force -Path $dir|Out-Null}
+ $env:TEMP=$tmp;$env:TMP=$tmp
+ if(!('RDNA2Portable.OwnedJob' -as [type])){Add-Type -Path (Join-Path $Root 'RDNA2.Job.cs')}
+ $freeCounter=New-Object Diagnostics.PerformanceCounter('Memory','Available MBytes','',$true)
+ try{$gpuCategory=New-Object Diagnostics.PerformanceCounterCategory('GPU Process Memory');$null=$gpuCategory.GetInstanceNames()}catch{$freeCounter.Dispose();throw 'GPU Process Memory counters are unavailable. The launcher cannot safely monitor GPU allocations in system RAM. Check the AMD driver and Windows performance counters.'}
+ $available=[double]$freeCounter.NextValue();$reason=Test-Rdna2Budget $available 0 $Settings.limits;if($reason){$freeCounter.Dispose();throw "$reason. Close memory-heavy applications before loading a model."}
+ $port=Get-Rdna2FreePort ([int]$Settings.Port);$uri="http://127.0.0.1:$port/";$ui=New-Rdna2UiConfig $Preset;$uiFile=Join-Path $data 'ui-config.json';$ui|ConvertTo-Json|Set-Content -LiteralPath $uiFile -Encoding UTF8
+ $public=@{model=$Preset.model_id;label=(Get-Rdna2DisplayName $Preset.model_id);vision=[bool]$Preset.vision;context=750000;max_tokens=32768;temperature=[double]$Preset.request.temperature;automaticSSD=$false;systemRamCapGB=[math]::Round([double]$Settings.limits.MaxSystemRamMiB*1MB/1e9,2);freeRamFloorGB=[math]::Round([double]$Settings.limits.MinFreeRamMiB*1MB/1e9,2)}
+ $public|ConvertTo-Json|Set-Content -LiteralPath (Join-Path $Root 'webui\launcher-config.json') -Encoding UTF8
+ $argumentsList=New-Rdna2Arguments $Preset $Paths $port (Join-Path $Root 'webui') $uiFile
+ @{executable=$exe;workingDirectory=(Join-Path $Root 'bin');arguments=$argumentsList;apiBase=($uri+'v1');modelAlias=$Preset.model_id;automaticSSD=$false;systemRamCapGB=[math]::Round([double]$Settings.limits.MaxSystemRamMiB*1MB/1e9,2);freeRamFloorGB=[math]::Round([double]$Settings.limits.MinFreeRamMiB*1MB/1e9,2)}|ConvertTo-Json -Depth 8|Set-Content -LiteralPath (Join-Path $data 'last-launch-arguments.json') -Encoding UTF8
+ $stamp=[DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ');$resourceFile=Join-Path $logs "$stamp-resources.csv";'Time,CPUPercentWholeMachine,NativeResidentMiB,GpuSystemRamMiB,SystemRamAggregateMiB,AvailableMiB,Action'|Set-Content -LiteralPath $resourceFile
+ $saved=@{};$environment=Get-Content -LiteralPath (Join-Path $Root 'config\runtime-env.json') -Raw|ConvertFrom-Json
+ $changes=@{};foreach($property in $environment.environment.PSObject.Properties){$changes[$property.Name]=[string]$property.Value}
+ foreach($entry in [Environment]::GetEnvironmentVariables('Process').Keys){if([string]$entry -like 'LLAMA_ARG_*'){$changes[[string]$entry]=$null}}
+ foreach($property in $environment.environment.PSObject.Properties){$changes[$property.Name]=[string]$property.Value}
+ $changes.HIP_VISIBLE_DEVICES=[string]$Settings.GpuIndex;$changes.HSA_OVERRIDE_GFX_VERSION=$null;$changes.MSTY_AUTO_SSD_CACHE_POLICY=$null;$changes.MSTY_AUTO_SSD_CACHE_DISABLED='1';$changes.PATH=(Join-Path $Root 'bin')+';'+$env:PATH
+ $publicEnvironment=@{};foreach($property in $environment.environment.PSObject.Properties){$publicEnvironment[$property.Name]=$changes[$property.Name]};$publicEnvironment.HIP_VISIBLE_DEVICES=[string]$Settings.GpuIndex;$publicEnvironment.MSTY_AUTO_SSD_CACHE_DISABLED='1';$publicEnvironment.HSA_OVERRIDE_GFX_VERSION='UNSET';$publicEnvironment|ConvertTo-Json|Set-Content -LiteralPath (Join-Path $data 'last-launch-environment.json') -Encoding UTF8
+ $job=$null;$process=$null
+ try{
+  foreach($key in $changes.Keys){$saved[$key]=[Environment]::GetEnvironmentVariable($key,'Process');[Environment]::SetEnvironmentVariable($key,$changes[$key],'Process')}
+  $job=New-Object RDNA2Portable.OwnedJob([uint64]255)
+  try{$process=Start-Process -FilePath $exe -ArgumentList (($argumentsList|ForEach-Object{ConvertTo-Rdna2Argument $_}) -join ' ') -WorkingDirectory (Join-Path $Root 'bin') -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $logs "$stamp-server.stdout.log") -RedirectStandardError (Join-Path $logs "$stamp-server.stderr.log");$null=$process.Handle;$process.ProcessorAffinity=[IntPtr]255;$process.PriorityClass='BelowNormal';$job.Assign($process.Handle)}catch{if($process -and !$process.HasExited){$process.Kill()};throw}
+  foreach($key in $saved.Keys){[Environment]::SetEnvironmentVariable($key,$saved[$key],'Process')};$saved.Clear()
+  Write-Host "Loading $(Get-Rdna2DisplayName $Preset.model_id)...";Write-Host 'Automatic SSD cache is OFF in this preview. Models remain local.';Write-Host ('Limits: 8 logical CPUs; system RAM cap {0:N2} GB; free minimum {1:N2} GB.' -f ([double]$Settings.limits.MaxSystemRamMiB*1MB/1e9),([double]$Settings.limits.MinFreeRamMiB*1MB/1e9));Write-Host 'Press S to stop the model and return to the preset menu.'
+  $watch=[Diagnostics.Stopwatch]::StartNew();$lastSample=0L;$previousCpu=0.0;$previousTime=0.0;$ready=$false;$gpu=0.0
+  while(!$process.HasExited){
+   $free=[double]$freeCounter.NextValue();$ids=@($job.ProcessIds());$resident=0.0;$cpu=0.0
+   foreach($processId in $ids){$owned=$null;try{$owned=[Diagnostics.Process]::GetProcessById($processId);$owned.Refresh();$resident+=$owned.WorkingSet64/1MB;$cpu+=$owned.TotalProcessorTime.TotalSeconds}catch{}finally{if($owned){$owned.Dispose()}}}
+   $launcher=[Diagnostics.Process]::GetCurrentProcess();$resident+=$launcher.WorkingSet64/1MB;$launcher.Dispose()
+   if($watch.ElapsedMilliseconds-$lastSample -ge 1000){$gpu=Get-Rdna2GpuSystemMiB $ids $gpuCategory;$now=$watch.Elapsed.TotalSeconds;$cpuPercent=if($now-$previousTime -gt 0){[math]::Max(0,100*($cpu-$previousCpu)/($now-$previousTime)/[Environment]::ProcessorCount)}else{0};$previousCpu=$cpu;$previousTime=$now;$lastSample=$watch.ElapsedMilliseconds
+    "$([DateTime]::UtcNow.ToString('o')),$cpuPercent,$resident,$gpu,$($resident+$gpu),$free,"|Add-Content -LiteralPath $resourceFile
+    if(!$ready){try{$health=Invoke-WebRequest -Uri ($uri+'health') -UseBasicParsing -TimeoutSec 1;if($health.StatusCode -eq 200){$ready=$true;Write-Host "Ready: $uri";Write-Host "API base URL: $($uri)v1";Write-Host "Model alias: $($Preset.model_id)";if(!$NoBrowser){Start-Process $uri}}}catch{}}
+   }
+   $reason=Test-Rdna2Budget $free ($resident+$gpu) $Settings.limits
+   if($reason){"$([DateTime]::UtcNow.ToString('o')),0,$resident,$gpu,$($resident+$gpu),$free,$reason"|Add-Content -LiteralPath $resourceFile;Write-Host "$reason. Stopping only this launcher's native job.";break}
+   if(!$ready -and $watch.Elapsed.TotalSeconds -gt 180){throw 'Model startup timed out. See the server stderr log; no settings were lowered.'}
+   try{if([Console]::KeyAvailable -and [Console]::ReadKey($true).Key -eq 'S'){break}}catch{}
+   Start-Sleep -Milliseconds 250;$process.Refresh()
+  }
+  if($process.HasExited -and $process.ExitCode -ne 0){Write-Host 'The native server exited. Check its stderr log for missing VC++ runtime, model/template mismatch or GPU allocation errors.'}
+ }finally{foreach($key in $saved.Keys){[Environment]::SetEnvironmentVariable($key,$saved[$key],'Process')};if($job){$job.Dispose()};if($process){try{$null=$process.WaitForExit(5000)}catch{};$process.Dispose()};$freeCounter.Dispose()}
+}

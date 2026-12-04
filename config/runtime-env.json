@@ -12,7 +12,9 @@
     "GGML_CUDA_DISABLE_GRAPHS": "1",
     "LLAMA_ARG_IMAGE_MAX_TOKENS": "512",
     "LLAMA_ARG_MODELS_MAX": "1",
-    "OMP_NUM_THREADS": "8"
+    "OMP_NUM_THREADS": "8",
+    "LLAMA_ARG_FIT": "off",
+    "LLAMA_ARG_DEVICE": "ROCm0"
   },
   "note": "Explicitly unset HSA_OVERRIDE_GFX_VERSION. Paths and credentials are not included. Apply environment before starting the runtime. Automatic SSD remains disabled without an independently generated identity policy."
 }

@@ -1,0 +1,135 @@
+# Use the Windows HIP release with other applications
+
+This guide connects a client to **this fork's server**, preserving its selected preset. It does not turn the fork into an LM Studio, Ollama, PyTorch or TRELLIS runtime plugin. Instructions below were checked against primary project documentation on 2026-12-04; the named applications were not all tested end to end with this release.
+
+## Universal setup
+
+1. Extract the complete Windows ZIP to an SSD folder, preferably on `D:`. Keep `bin`, `.kpack`, `webui`, `presets` and the launcher together. Install the [Microsoft Visual C++ x64 runtime](https://aka.ms/vs/17/release/vc_redist.x64.exe) if missing. No compiler, Python or separate ROCm SDK is required.
+2. Run `Start-RDNA2.cmd`. Supply the exact GGUF file and matching projector for a vision preset during first setup. GLM additionally needs the compatible external chat template described by the preset; it is not bundled. The launcher remembers file locations.
+3. Select one of the six presets. Wait for the launcher to report readiness. Keep its window open: it supervises the server and applies the CPU/RAM safeguards.
+4. Copy the **actual API URL and model ID printed by the launcher**. The preferred base URL is `http://127.0.0.1:8080/v1`; an occupied port can change it. The model ID is the exact selected GGUF filename. Do not append `/v1` twice.
+5. In the other application's provider settings, select **OpenAI-compatible / custom OpenAI**, paste that base URL and refresh the model list. Use an empty API key, or a dummy value such as `local` if the client insists. The default loopback server does not require a paid service key.
+6. Use Chat Completions, streaming if desired, maximum output **32,768**, and the preset's sampling values. Keep one active request/model. Preserve system instructions and tool definitions in the client that sends them.
+
+| Field | Value |
+|---|---|
+| Provider/API | OpenAI-compatible **Chat Completions** |
+| Base URL | The launcher URL, normally `http://127.0.0.1:8080/v1` |
+| Models discovery | `GET /v1/models` |
+| Inference | `POST /v1/chat/completions` |
+| Model | Exact ID returned by discovery |
+| Context allocation | Server preset: 750,000 requested; client context metadata does not resize it |
+| Maximum output | 32,768; also limited by remaining context and client support |
+| CPU | Eight threads; launcher affinity and priority are process scoped |
+| Vision | Four vision presets, with their matching projector; use image message content |
+| Tools/MCP | Client must supply schemas, execute returned calls and send tool results back |
+
+Test discovery in PowerShell, changing the port if needed:
+
+```powershell
+$base = 'http://127.0.0.1:8080/v1'
+$catalog = Invoke-RestMethod "$base/models"
+$catalog.data | Select-Object id
+```
+
+A text request using the selected ID:
+
+```powershell
+$body = @{
+    model = $catalog.data[0].id
+    messages = @(@{role='user'; content='Reply with a short greeting.'})
+    max_tokens = 32768
+    stream = $false
+} | ConvertTo-Json -Depth 12
+Invoke-RestMethod "$base/chat/completions" -Method Post `
+    -ContentType 'application/json' -Body $body
+```
+
+The sample omits sampling overrides so the server defaults apply. Clients often override them: match the selected preset's `request` object in `presets/six-models.json`. A lower client output cap also lowers the effective limit. Native server APIs do not execute MCP tools themselves. Enable the client's own MCP connections, persona and skills mechanism; these are not transferred by choosing a model or API URL.
+
+Automatic SSD prefix save/restore is **disabled by default in this standalone preview**. The native cache implementation requires a valid local identity policy; the private Msty policy and prompts are excluded. Normal in-process prompt reuse is separate from persistent SSD restore. The published Msty cache rates are not measurements of this portable interface. See [SSD limitations](auto-ssd-limitations.md).
+
+## llama.cpp and BeeLlama.cpp
+
+The ZIP already contains this fork's `llama-server.exe`, CLI and matching DLLs. Use `Start-RDNA2.cmd` to obtain the complete selected configuration and guard. Do not replace only `ggml-hip.dll` in an unrelated llama.cpp build: the server, model library, cache codecs and plugins must match.
+
+For custom automation, use the generated arguments/configuration from the launcher, apply `config/runtime-env.json` **before** starting the native process, set its working directory to `bin` and put that same directory first in its process `PATH`. Inspect this package's `--help` for accepted flags. Manual starts bypass the launcher's job/RAM guard. Stock upstream builds do not necessarily recognize `q3_1`, `kvarn2/3/4` or this fork's window/SSD options. Copying these six cache choices into a stock server is not equivalent to running the fork.
+
+The API route follows the [llama.cpp server interface](https://github.com/ggml-org/llama.cpp/tree/master/tools/server). This release uses its pinned BeeLlama base; newer upstream documentation is not a promise that every newer endpoint exists here. Use Chat Completions for the portable path.
+
+## LM Studio
+
+1. Start the selected model through `Start-RDNA2.cmd` and leave its launcher running.
+2. Open the official [lmstudio/openai-compat-endpoint adapter](https://lmstudio.ai/lmstudio/openai-compat-endpoint) and use **Run in LM Studio** to install/open it.
+3. Select that generator in LM Studio's model dropdown. Configure its endpoint with the launcher base URL, dummy key if required, and exact discovered model ID.
+4. Apply the preset's output/sampling values and test a short chat before adding images or tools. Check the adapter's actual image/tool support; this release has not qualified it.
+
+LM Studio documents generators as replacements for its local token source. Its own local server settings serve models **from LM Studio** and are the opposite connection direction. Do not load the same GGUF through LM Studio's normal local runtime as well, and do not replace its DLLs with this package. [Generator documentation](https://lmstudio.ai/docs/typescript/plugins/generator).
+
+## Bionic (the LM Studio application)
+
+[Bionic 1.2.1 release notes](https://lmstudio.ai/changelog/bionic-v1.2.1) announce experimental external API models. On a version exposing that feature, add an external OpenAI-compatible model using the universal base URL, exact model ID and client sampling/output values. Select that external model for the conversation, then configure Bionic's tools/MCP separately. Its ordinary **local** model selection uses LM Studio's runtime and does not select this executable.
+
+The official notes establish the feature, but the exact provider editor controls are not documented in the checked [model guide](https://lmstudio.ai/docs/bionic/models). No verified click-by-click recipe or tool/vision pass is claimed. If the installed version lacks an external-provider control, use the bundled chat or another OpenAI-compatible client; copying the GGUF into Bionic will use a different runtime.
+
+If you meant the separate **BionicGPT** product, add an OpenAI Chat Completions provider in its Models administration using the endpoint/model from the universal section. Its [Managing Models guide](https://bionic-gpt.com/docs/guides/managing-models/) explicitly supports external providers. This is a different application.
+
+## Cherry Studio
+
+1. Start the model with the launcher.
+2. In Cherry Studio's provider settings, add a **custom OpenAI-compatible provider**. Choose Chat Completions rather than Responses or Anthropic.
+3. Set the API/base URL to the launcher address, normally `http://127.0.0.1:8080/v1`, and use `local` if a key is mandatory.
+4. Refresh available models or add the exact `/v1/models` ID manually. Select it in the assistant/chat.
+5. Set maximum output to 32,768 and match its preset sampling. Mark image capability only for a vision preset with its projector. Enable Cherry's MCP tools and the assistant instructions separately.
+
+The [maintainer's custom-provider policy](https://github.com/CherryHQ/cherry-studio/issues/13406) and [provider registry documentation](https://github.com/CherryHQ/cherry-studio/blob/main/docs/references/provider-model/provider-registry.md) establish the provider route. They do not establish a complete tool/vision workload pass with this fork.
+
+## Ollama
+
+Ollama is itself a model server. Its [GGUF import](https://docs.ollama.com/import) loads weights into Ollama's engine, and its [OpenAI compatibility](https://docs.ollama.com/api/openai-compatibility) lets clients call Ollama. Neither imports this fork's native backend, KVarN formats or window patches.
+
+To preserve this release's behavior, open the **client you normally use with Ollama**, add an OpenAI-compatible provider, and connect directly to the launcher endpoint. Keep Ollama's separate model unloaded. If a client accepts only Ollama `/api/chat` with no OpenAI option, this server is not a direct replacement: use a client/adapter that supports Chat Completions. No verified arbitrary external-server connector inside Ollama itself was established. An `ollama create` recipe cannot reproduce these runtime fixes by importing the same GGUF.
+
+## Lemonade
+
+Prefer a **provider relay to the running launcher server** so the preset and launcher supervision stay in control. Recent Lemonade supports custom OpenAI-compatible providers through its provider registry:
+
+```powershell
+lemonade cloud install rdna2 --base-url http://127.0.0.1:8080/v1 `
+    --api-key local --allow-insecure-http
+lemonade cloud list --json
+lemonade list
+```
+
+Use the actual port and select the discovered `rdna2.<model-id>` in Lemonade. `cloud` is the registry command's name; the address above stays on your PC. The dummy key satisfies Lemonade's provider-auth requirement. This relay is experimental and has not been qualified here. If the installed version lacks these commands, use a direct OpenAI client instead. [CLI reference](https://lemonade-server.ai/docs/guide/cli/) and [provider routing](https://lemonade-server.ai/docs/guide/configuration/cloud/).
+
+Advanced alternative: Lemonade can select a user-populated binary directory through `llamacpp.rocm_bin`. Setting it to this package's `bin` directory does **not** automatically import the six presets, scoped environment, external template or resource guard. Lemonade then owns process startup and may pass incompatible flags. Use a separate test configuration and review its exact command before choosing that route. Do not replace Lemonade's other backend DLLs. [Binary selection](https://lemonade-server.ai/docs/guide/configuration/#backend-binary-selection).
+
+## Modly
+
+Modly's image-to-3D extensions load their own generation models. This LLM runtime cannot replace TRELLIS, TripoSG or Hunyuan3D weights/backends. Its extension system is documented in [Modly's README](https://github.com/lightningpixel/modly#extension-system); its [AMD guide](https://github.com/lightningpixel/modly/blob/main/docs/running-on-amd-rocm.md) describes a separate ROCm/PyTorch path.
+
+To use an LLM as a **controller**, connect an agent client to this runtime with the universal settings, then configure that client's Modly MCP/automation tools separately. The agent sends a tool request; the client invokes Modly; Modly runs its own 3D backend; the client returns the result to the LLM. This release does not contain a Modly extension or MCP client, and this controller workflow was not verified in this packaging check.
+
+On a 16 GB GPU, unload the LLM before a 3D generation stage that needs its VRAM, then reload it for follow-up reasoning. This is sequential scheduling, not proof that both models can coexist safely. Preserve Modly's existing runtime/configuration.
+
+## Trellis Studio
+
+Two different projects use this name. [pwilkin/trellis.cpp's Trellis Studio](https://github.com/pwilkin/trellis.cpp#trellis-studio-desktop-app) starts **trellis-server**, which speaks the 3D pipeline API. Do not point its server-binary setting at `llama-server.exe`: the protocols and weights differ. Use this fork beside it for language/vision reasoning through an external agent or custom integration, with sequential GPU loading.
+
+[yoslo59/TRELLIS-Studio](https://github.com/yoslo59/TRELLIS-Studio) also runs its own 3D generation stack and exposes REST/MCP automation. Configure that project's supported automation tools in an agent client connected to this fork. It is not a direct LLM-backend substitution. No native integration for either Trellis Studio is included or claimed tested.
+
+## Other applications, containers and troubleshooting
+
+Any app accepting a custom OpenAI Chat Completions base URL can follow the universal section. An app exposing an OpenAI server is not necessarily an OpenAI client. If it only accepts Ollama `/api/chat`, Anthropic Messages, or a proprietary model/runtime plugin, it needs a compatible adapter or client feature; changing the port alone cannot convert protocols.
+
+Inside a container, `127.0.0.1` refers to that container. The default release binds only Windows loopback; do not assume `host.docker.internal` reaches it. Prefer a Windows-native client for this preview. Network/container access needs an explicit host binding, authentication and firewall configuration outside the default local launcher workflow.
+
+- **No models / connection refused:** keep the launcher running; check its actual port and readiness, then test `/v1/models` from Windows.
+- **404:** select Chat Completions and check whether the app expects a base URL ending in `/v1` or the complete `/v1/chat/completions` route.
+- **CPU fallback or memory trouble:** keep the complete ZIP together; do not let the client load a second local model; read the launcher log rather than enabling system-RAM offload as a silent fix.
+- **No image support:** choose a vision preset with the correct projector and enable the client's image capability. GLM and Qwen2.5 Instruct presets are text-only.
+- **Tools print as text or stop after one call:** verify the client's tool protocol, automatic execution and tool-result continuation. Basic chat success is not a full MCP workload pass.
+- **Slow first request:** persistent SSD caching is off in this preview. Repeating a system prefix does not make its initial prefill free, and a different client can format/tokenize that prefix differently.
+
+The bundled observations qualify one RX 6800 XT setup and specific workloads. They do not establish integration passes in every app, coherence across a fully populated 750k context, or support for every RDNA 2 GPU.

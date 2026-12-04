@@ -6,6 +6,12 @@ Based on [Anbeeld's BeeLlama.cpp v0.5.1](https://github.com/Anbeeld/beellama.cpp
 
 The native runtime follows the upstream MIT license; retain upstream notices and see `LICENSE`. I use Msty Studio, but, **Msty Studio is proprietary and is not distributed here.** Its application bundles, modified client code, local configuration/database, persona/skills contents and tool definitions are excluded. These runtime files and presets do not by themselves install the private integration or provide a one-click Msty setup.
 
+## Prebuilt Windows HIP preview
+
+[Download the Windows gfx1030 release](https://github.com/nahshongraham97/RDNA2-16GB-Runtime/releases/tag/v0.1.0-windows-hip-preview) to run without compiling. Extract the whole ZIP, install the Microsoft VC++ x64 runtime if missing, and double-click **Start-RDNA2.cmd**. Choose a preset and locate your exact model/projector files; GLM also requires its external compatible Jinja adapter. Paths are remembered locally. The package includes six presets, HIP dependencies, a local text/vision chat interface and an eight-thread launcher with sampled RAM supervision.
+
+**Automatic SSD caching is off by default in this standalone preview.** The private Msty client/policy is excluded, and its recorded cache timings are not standalone-launcher benchmark claims. [Quick start, prerequisites and provenance](docs/prebuilt-windows.md) · [App-by-app and universal connection guide](docs/app-integration.md).
+
 ## What is measured
 
 - **750,000 requested / 750,080 allocated context**, with approximately 28,000–36,000 tokens actually populated. A fully populated 750,000-token prompt was not benchmarked.
