@@ -16,5 +16,5 @@
     "LLAMA_ARG_FIT": "off",
     "LLAMA_ARG_DEVICE": "ROCm0"
   },
-  "note": "Explicitly unset HSA_OVERRIDE_GFX_VERSION. Paths and credentials are not included. Apply environment before starting the runtime. Automatic SSD remains disabled without an independently generated identity policy."
+  "note": "Explicitly unset HSA_OVERRIDE_GFX_VERSION. Paths and credentials are not included. Apply environment before starting the runtime. The portable launcher automatically generates the selected preset's local SSD identity policy and enables native save/restore. Manual starts require their own policy path."
 }

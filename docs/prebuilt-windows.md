@@ -7,7 +7,7 @@ No compilation, Python installation or separate ROCm SDK is needed. Install the 
 ## Start
 
 1. Verify the ZIP's SHA-256 with `Get-FileHash -Algorithm SHA256`, comparing against the release checksum file.
-2. Extract the whole ZIP to an SSD folder on `D:`. Keep `.kpack` beside `bin`; do not copy only the EXE.
+2. Extract the whole ZIP to an SSD folder on `D:`. This native cache version requires the installation, selected model/projector and cache identity paths on D:. Keep `.kpack` beside `bin`; do not copy only the EXE.
 3. Double-click `Start-RDNA2.cmd`, choose a preset and locate its exact GGUF file. Vision presets also need their named matching Q8 projector. GLM needs a compatible external OpenAI-tools Jinja adapter. Weights, projectors and that external adapter are not distributed.
 4. Wait for readiness. The launcher opens a local browser chat interface with streaming, Stop, system instructions and image input for the vision presets. Keep the launcher open and use its stop/menu control to change models. It remembers your selected files locally.
 5. To use another client, follow [app integration](app-integration.md); copy the printed API base URL and exact model ID.
@@ -22,8 +22,8 @@ The launcher uses an owned Windows job with eight logical processors, BelowNorma
 
 - The browser interface is new MIT-licensed client code. It does not contain Msty application assets or implement Msty personas, Skills Studio or MCP execution.
 - External tool-capable clients can send Chat Completions tool schemas to the native API and execute returned calls themselves. The client owns tool authorization, execution and continuation.
-- **Automatic SSD save/restore is off by default.** The native implementation is included, but requires a correctly generated local identity policy. The private Msty integration/policy is not redistributed; this preview includes no portable policy generator. Ordinary warm in-process reuse is distinct from persistent SSD restore.
-- Published cache timing charts were measured in that private integration, not in this newly packaged launcher. Twelve accepted cache probes and earlier tools-only workloads do not establish passes in every external client.
+- **Automatic SSD save/restore is enabled for all six presets.** Before starting the selected model, the launcher generates a local identity policy from its GGUF/projector, native modules, preset and scoped environment. The owned cache defaults to `D:\Codex\cache\rdna2\<installation-id>`. Nothing is imported from Msty. Setup/history boundaries and matching token prefixes are derived inside the native server for ordinary OpenAI Chat Completions requests, so compatible apps need no custom cache fields. The first eligible request creates a snapshot; later requests/processes automatically restore matching prefixes when resource admission permits.
+- Published cache timing charts were measured through ordinary API requests from the earlier private integration using the same native binaries. Its twelve accepted cache probes cover save/restore for all six presets. Those results are reused; the new portable policy/launcher wiring was not rerun because the user requested no additional checks. They do not establish tool-workload passes in every external client.
 - The UI opens after readiness; on first use the selected model must load. This ZIP is not a Msty installer or application patch.
 
 ## Provenance

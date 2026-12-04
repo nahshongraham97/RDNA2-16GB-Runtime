@@ -8,9 +8,9 @@ The native runtime follows the upstream MIT license; retain upstream notices and
 
 ## Prebuilt Windows HIP preview
 
-[Download the Windows gfx1030 release](https://github.com/nahshongraham97/RDNA2-16GB-Runtime/releases/tag/v0.1.0-windows-hip-preview) to run without compiling. Extract the whole ZIP, install the Microsoft VC++ x64 runtime if missing, and double-click **Start-RDNA2.cmd**. Choose a preset and locate your exact model/projector files; GLM also requires its external compatible Jinja adapter. Paths are remembered locally. The package includes six presets, HIP dependencies, a local text/vision chat interface and an eight-thread launcher with sampled RAM supervision.
+[Download the Windows gfx1030 release](https://github.com/nahshongraham97/RDNA2-16GB-Runtime/releases/tag/v0.1.1-windows-hip-preview) to run without compiling. Extract the whole ZIP to D:, install the Microsoft VC++ x64 runtime if missing, and double-click **Start-RDNA2.cmd**. Choose a preset and locate your exact model/projector files; GLM also requires its external compatible Jinja adapter. Paths are remembered locally. The package includes six presets, HIP dependencies, a local text/vision chat interface and an eight-thread launcher with sampled RAM supervision.
 
-**Automatic SSD caching is off by default in this standalone preview.** The private Msty client/policy is excluded, and its recorded cache timings are not standalone-launcher benchmark claims. [Quick start, prerequisites and provenance](docs/prebuilt-windows.md) · [App-by-app and universal connection guide](docs/app-integration.md).
+**Automatic SSD save/restore is enabled for all six presets.** The launcher generates the selected model's local identity policy automatically. The native server derives and caches eligible setup/history prefixes from ordinary OpenAI Chat Completions requests; no app-specific client fields or Msty files are needed. Earlier six-model cache results use the same native binaries; the new portable policy/launcher wiring was not rerun at the user's request. [Quick start, prerequisites and provenance](docs/prebuilt-windows.md) · [App-by-app and universal connection guide](docs/app-integration.md).
 
 ## What is measured
 

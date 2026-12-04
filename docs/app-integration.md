@@ -4,7 +4,7 @@ This guide connects a client to **this fork's server**, preserving its selected 
 
 ## Universal setup
 
-1. Extract the complete Windows ZIP to an SSD folder, preferably on `D:`. Keep `bin`, `.kpack`, `webui`, `presets` and the launcher together. Install the [Microsoft Visual C++ x64 runtime](https://aka.ms/vs/17/release/vc_redist.x64.exe) if missing. No compiler, Python or separate ROCm SDK is required.
+1. Extract the complete Windows ZIP to an SSD folder on `D:`. This version's native identity policy requires D: paths. Keep `bin`, `.kpack`, `webui`, `presets` and the launcher together. Install the [Microsoft Visual C++ x64 runtime](https://aka.ms/vs/17/release/vc_redist.x64.exe) if missing. No native build toolchain, Python or separate ROCm SDK is required.
 2. Run `Start-RDNA2.cmd`. Supply the exact GGUF file and matching projector for a vision preset during first setup. GLM additionally needs the compatible external chat template described by the preset; it is not bundled. The launcher remembers file locations.
 3. Select one of the six presets. Wait for the launcher to report readiness. Keep its window open: it supervises the server and applies the CPU/RAM safeguards.
 4. Copy the **actual API URL and model ID printed by the launcher**. The preferred base URL is `http://127.0.0.1:8080/v1`; an occupied port can change it. The model ID is the exact selected GGUF filename. Do not append `/v1` twice.
@@ -47,7 +47,7 @@ Invoke-RestMethod "$base/chat/completions" -Method Post `
 
 The sample omits sampling overrides so the server defaults apply. Clients often override them: match the selected preset's `request` object in `presets/six-models.json`. A lower client output cap also lowers the effective limit. Native server APIs do not execute MCP tools themselves. Enable the client's own MCP connections, persona and skills mechanism; these are not transferred by choosing a model or API URL.
 
-Automatic SSD prefix save/restore is **disabled by default in this standalone preview**. The native cache implementation requires a valid local identity policy; the private Msty policy and prompts are excluded. Normal in-process prompt reuse is separate from persistent SSD restore. The published Msty cache rates are not measurements of this portable interface. See [SSD limitations](auto-ssd-limitations.md).
+Automatic SSD prefix save/restore is **enabled by the launcher for all six presets**. The launcher generates its own local identity policy; private Msty policies/prompts are excluded. The native server formats/tokenizes ordinary Chat Completions requests and automatically identifies cacheable setup/history boundaries. A client need not implement a cache API, send a special annotation or manually save/restore slots. Your active system instructions, skill catalogue and tool schemas are included when your client actually sends them. Keep the stable setup before the changing user prompt. Actual token-prefix matching governs reuse; adding a tool cannot make an incompatible suffix valid. Normal in-process reuse remains separate from fresh-process SSD restore. Existing six-model cache observations use the same native binaries; new portable integration timing was not remeasured. See [SSD behavior and limits](auto-ssd-limitations.md).
 
 ## llama.cpp and BeeLlama.cpp
 
@@ -130,6 +130,6 @@ Inside a container, `127.0.0.1` refers to that container. The default release bi
 - **CPU fallback or memory trouble:** keep the complete ZIP together; do not let the client load a second local model; read the launcher log rather than enabling system-RAM offload as a silent fix.
 - **No image support:** choose a vision preset with the correct projector and enable the client's image capability. GLM and Qwen2.5 Instruct presets are text-only.
 - **Tools print as text or stop after one call:** verify the client's tool protocol, automatic execution and tool-result continuation. Basic chat success is not a full MCP workload pass.
-- **Slow first request:** persistent SSD caching is off in this preview. Repeating a system prefix does not make its initial prefill free, and a different client can format/tokenize that prefix differently.
+- **Slow first request:** the first eligible request computes and saves its prefix. Later fresh-process requests can restore it. Missing/mismatching snapshots or resource admission can require normal prefill; a different client's actual system/history/tool ordering can change the reusable token prefix. The bundled interface displays reported SSD/live cache use separately from the enabled setting.
 
 The bundled observations qualify one RX 6800 XT setup and specific workloads. They do not establish integration passes in every app, coherence across a fully populated 750k context, or support for every RDNA 2 GPU.

@@ -1,13 +1,20 @@
 RDNA2 Windows 16 GB preview
 
-AUTOMATIC SSD CACHING IS OFF IN THIS PREVIEW.
+AUTOMATIC SSD SAVE AND RESTORE IS ENABLED FOR ALL SIX PRESETS.
+The launcher generates a valid local identity policy automatically when you
+select a model. Extract to D:; cache files default to the short SSD path
+D:\Codex\cache\rdna2\<installation-id>. No manual cache commands are needed.
+The native server handles ordinary OpenAI Chat Completions requests from
+compatible apps. No app-specific client annotations or Msty files are needed.
 This standalone package does not include Msty, its MCP execution, persona
-or Skills Studio. Published cached-setup measurements are not an out-of-box
-speed promise for this preview. No model weights or projectors are bundled.
+or Skills Studio. Your client supplies its own active instructions and tools.
+Existing six-model cache results use the identical native binaries; the new
+portable policy/launcher wiring was not rerun at the user's request.
+No model weights or projectors are bundled.
 
 1. Install Microsoft's official Visual C++2015-2022 x64 Redistributable and
-   a compatible AMD driver. Extract the COMPLETE archive to a writable folder.
-   An SSD folder on D: is recommended. Do not run inside the ZIP.
+   a compatible AMD driver. Extract the COMPLETE archive to a writable folder
+   on D:. This native cache version requires D: paths. Do not run inside ZIP.
 2. Double-click Start-RDNA2.cmd. Choose one of the six presets.
 3. Choose that exact model GGUF file. Vision presets also require the matching
    Q8 projector. GLM requires a compatible GLM OpenAI-tools Jinja template;
@@ -37,6 +44,10 @@ No updater is included. Logs stay in user-data/logs. Do not publish that folder.
 Other apps may connect to the localhost OpenAI-compatible /v1 endpoint using
 the exact GGUF filename as the model alias. The launcher prints its address.
 Their tool execution and request settings remain the client's responsibility.
+Stable system/persona/skill/tool prefixes are computed and saved automatically
+on the first eligible request. Later processes restore matching prefixes;
+changed user suffix tokens still need processing. The chat UI distinguishes
+cache enabled from an actual reported SSD hit. See docs/app-integration.md.
 The exact command is saved in user-data/last-launch-arguments.json. A scoped
 runtime-only environment snapshot is in last-launch-environment.json. These
 contain no API tokens; paths remain private to this local installation.

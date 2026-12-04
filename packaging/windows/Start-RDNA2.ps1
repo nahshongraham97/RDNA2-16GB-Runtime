@@ -13,15 +13,15 @@ try{
  if(!$held){Write-Host 'This package is already running. Use its open launcher window to select or stop a model.';exit 0}
  $settings=Read-Rdna2Settings $ConfigFile
  while($true){
-  if(!$Preset){Write-Host "`nRDNA2 16 GB Windows preview - six model presets";Write-Host 'Models and Q8 projectors are not bundled. Automatic SSD caching is OFF.';for($i=0;$i -lt $presets.Count;$i++){Write-Host "[$($i+1)] $(Get-Rdna2DisplayName $presets[$i].model_id)"};Write-Host '[Q] Quit';$choice=Read-Host 'Select a preset';if($choice -eq 'q'){break}}else{$choice=$Preset}
+  if(!$Preset){Write-Host "`nRDNA2 16 GB Windows preview - six model presets";Write-Host 'Automatic SSD caching is enabled. Models and Q8 projectors are not bundled.';for($i=0;$i -lt $presets.Count;$i++){Write-Host "[$($i+1)] $(Get-Rdna2DisplayName $presets[$i].model_id)"};Write-Host '[Q] Quit';$choice=Read-Host 'Select a preset';if($choice -eq 'q'){break}}else{$choice=$Preset}
   $number=0;$selected=$null
   if([int]::TryParse($choice,[ref]$number) -and $number -gt 0 -and $number -le $presets.Count){$selected=$presets[$number-1]}else{$selected=$presets|Where-Object model_id -eq $choice|Select-Object -First 1}
   if(!$selected){if($Preset){throw 'Unknown preset. Use -ListPresets to see valid names.'};Write-Host 'Choose a number from 1 to 6.';continue}
   try{
    if($ValidateOnly -or $DryRun){if(!$settings.models.ContainsKey($selected.model_id)){throw 'This preset has no saved paths yet. Run the launcher normally to choose its files.'};$paths=$settings.models[$selected.model_id];Test-Rdna2ModelPaths $selected $paths|Out-Null;Test-Rdna2Limits $settings.limits|Out-Null}
    else{$paths=Set-Rdna2ModelPaths $selected $settings -ConsoleOnly:$ConsolePicker;$settings.lastPreset=$selected.model_id;Write-Rdna2Settings $ConfigFile $settings}
-   if($ValidateOnly){Write-Output "Configuration valid: $($selected.model_id); 750000 context; 8 threads; 32768 maximum output; automatic SSD off";break}
-   if($DryRun){$argumentsList=New-Rdna2Arguments $selected $paths ([int]$settings.Port) (Join-Path $PSScriptRoot 'webui') (Join-Path $PSScriptRoot 'user-data\ui-config.json');[pscustomobject]@{Executable=(Join-Path $PSScriptRoot 'bin\llama-server.exe');WorkingDirectory=(Join-Path $PSScriptRoot 'bin');Arguments=$argumentsList;AutomaticSSD=$false}|ConvertTo-Json -Depth 5;break}
+   if($ValidateOnly){Write-Output "Configuration valid: $($selected.model_id); 750000 context; 8 threads; 32768 maximum output; automatic SSD enabled at launch";break}
+   if($DryRun){$argumentsList=New-Rdna2Arguments $selected $paths ([int]$settings.Port) (Join-Path $PSScriptRoot 'webui') (Join-Path $PSScriptRoot 'user-data\ui-config.json');[pscustomobject]@{Executable=(Join-Path $PSScriptRoot 'bin\llama-server.exe');WorkingDirectory=(Join-Path $PSScriptRoot 'bin');Arguments=$argumentsList;AutomaticSSD=$true;CachePolicyGeneratedAtLaunch=$true}|ConvertTo-Json -Depth 5;break}
    Start-Rdna2Runtime $PSScriptRoot $selected $paths $settings -NoBrowser:$NoBrowser
   }catch{if($Preset){throw};Write-Host "`n$($_.Exception.Message)" -ForegroundColor Yellow;Write-Host 'Files were not downloaded and context/quantization was not silently changed.'}
   if($Preset){break}

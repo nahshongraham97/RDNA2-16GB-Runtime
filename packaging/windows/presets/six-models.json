@@ -6,7 +6,7 @@
   "maximum_output_tokens": 32768,
   "CPU_threads": 8,
   "model_weights_or_projectors_distributed": false,
-  "automatic_SSD_policy_generator_included": false,
+  "automatic_SSD_policy_generator_included": true,
   "models": [
     {
       "model_id": "glm-4-9b-chat-1m.i1-Q4_K_S.gguf",
