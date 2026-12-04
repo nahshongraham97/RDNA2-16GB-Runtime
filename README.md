@@ -4,7 +4,7 @@ Windows HIP runtime work for the **AMD Radeon RX 6800 XT**, with public, privacy
 
 Based on [Anbeeld's BeeLlama.cpp v0.5.1](https://github.com/Anbeeld/beellama.cpp/tree/6e10ebe3a87e712911b7c9e0f9f36d7abd2a3552). The original [upstream README](README.upstream.md), MIT license and author notices are preserved.
 
-The native runtime follows the upstream MIT license; retain upstream notices and see `LICENSE`. **Msty Studio is proprietary and is not distributed here.** Its application bundles, modified client code, local configuration/database, persona/skills contents and tool definitions are excluded. These runtime files and presets do not by themselves install the private integration or provide a one-click Msty setup.
+The native runtime follows the upstream MIT license; retain upstream notices and see `LICENSE`. I use Msty Studio, but, **Msty Studio is proprietary and is not distributed here.** Its application bundles, modified client code, local configuration/database, persona/skills contents and tool definitions are excluded. These runtime files and presets do not by themselves install the private integration or provide a one-click Msty setup.
 
 ## What is measured
 
