@@ -608,6 +608,82 @@ void ggml_cuda_flash_attn_ext_vec_case(ggml_backend_cuda_context & ctx, ggml_ten
     // the kv_rows variant exists for one query per sequence without softcap
     GGML_ASSERT(!dst->src[5] || (Q->ne[1] == 1 && logit_softcap == 0.0f));
 
+    if constexpr ((D == 64 || D == 128 || D == 256) &&
+            (type_K == GGML_TYPE_Q8_0 || type_K == GGML_TYPE_Q4_0 || type_K == GGML_TYPE_Q4_1) &&
+            (type_V == GGML_TYPE_Q8_0 || type_V == GGML_TYPE_Q4_0 || type_V == GGML_TYPE_Q4_1)) {
+        const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+        if (GGML_CUDA_CC_IS_RDNA2(cc) && !dst->src[5] && !ggml_flash_attn_ext_bias_is_indexed(dst)) {
+            const ggml_tensor * K    = dst->src[1];
+            const ggml_tensor * mask = dst->src[3];
+            float max_bias = 0.0f;
+            memcpy(&max_bias, (const float *) KQV->op_params + 1, sizeof(float));
+            const int gqa_ratio = Q->ne[2] / K->ne[2];
+            constexpr bool h2_vkq  = true;
+            constexpr bool deq_v   = type_V != GGML_TYPE_Q8_0;
+            constexpr bool split_s = false;
+
+            bool gqa_opt_applies = gqa_ratio >= 2 && mask && mask->ne[2] == 1 && max_bias == 0.0f &&
+                K->ne[1] % FATTN_KQ_STRIDE == 0;
+            if (gqa_opt_applies) {
+                for (size_t i = 1; i < GGML_MAX_DIMS; ++i) {
+                    if (Q->nb[i] % 8 != 0) {
+                        gqa_opt_applies = false;
+                        break;
+                    }
+                }
+            }
+            if (gqa_opt_applies && gqa_ratio % 6 == 0) {
+                if (Q->ne[1] == 1) {
+                    ggml_cuda_flash_attn_ext_rdna2_launch<D, 1, 6, 6, type_K, type_V, h2_vkq, deq_v, split_s>(ctx, dst, logit_softcap);
+                    return;
+                } else if (Q->ne[1] == 2) {
+                    ggml_cuda_flash_attn_ext_rdna2_launch<D, 2, 6, 6, type_K, type_V, h2_vkq, deq_v, split_s>(ctx, dst, logit_softcap);
+                    return;
+                } else if (Q->ne[1] == 3) {
+                    ggml_cuda_flash_attn_ext_rdna2_launch<D, 3, 6, 6, type_K, type_V, h2_vkq, deq_v, split_s>(ctx, dst, logit_softcap);
+                    return;
+                } else {
+                    ggml_cuda_flash_attn_ext_rdna2_launch<D, 4, 6, 6, type_K, type_V, h2_vkq, deq_v, split_s>(ctx, dst, logit_softcap);
+                    return;
+                }
+            }
+            if (gqa_opt_applies && gqa_ratio % 4 == 0) {
+                if (Q->ne[1] == 1) {
+                    ggml_cuda_flash_attn_ext_rdna2_launch<D, 1, 4, 4, type_K, type_V, h2_vkq, deq_v, split_s>(ctx, dst, logit_softcap);
+                    return;
+                } else if (Q->ne[1] == 2) {
+                    ggml_cuda_flash_attn_ext_rdna2_launch<D, 2, 4, 4, type_K, type_V, h2_vkq, deq_v, split_s>(ctx, dst, logit_softcap);
+                    return;
+                } else if (Q->ne[1] == 3) {
+                    ggml_cuda_flash_attn_ext_rdna2_launch<D, 3, 4, 4, type_K, type_V, h2_vkq, deq_v, split_s>(ctx, dst, logit_softcap);
+                    return;
+                } else {
+                    ggml_cuda_flash_attn_ext_rdna2_launch<D, 4, 4, 4, type_K, type_V, h2_vkq, deq_v, split_s>(ctx, dst, logit_softcap);
+                    return;
+                }
+            }
+            if (gqa_opt_applies && gqa_ratio % 2 == 0) {
+                if (Q->ne[1] == 1) {
+                    ggml_cuda_flash_attn_ext_rdna2_launch<D, 1, 2, 2, type_K, type_V, h2_vkq, deq_v, split_s>(ctx, dst, logit_softcap);
+                    return;
+                } else if (Q->ne[1] == 2) {
+                    ggml_cuda_flash_attn_ext_rdna2_launch<D, 2, 2, 4, type_K, type_V, h2_vkq, deq_v, split_s>(ctx, dst, logit_softcap);
+                    return;
+                } else if (Q->ne[1] == 3) {
+                    ggml_cuda_flash_attn_ext_rdna2_launch<D, 3, 2, 6, type_K, type_V, h2_vkq, deq_v, split_s>(ctx, dst, logit_softcap);
+                    return;
+                } else {
+                    ggml_cuda_flash_attn_ext_rdna2_launch<D, 4, 2, 4, type_K, type_V, h2_vkq, deq_v, split_s>(ctx, dst, logit_softcap);
+                    return;
+                }
+            }
+            if (Q->ne[1] >= 3) {
+                ggml_cuda_flash_attn_ext_rdna2_launch<D, 4, 1, 4, type_K, type_V, h2_vkq, deq_v, split_s>(ctx, dst, logit_softcap);
+                return;
+            }
+        }
+    }
+
     if (Q->ne[1] == 1) {
         constexpr int cols_per_block = 1;
         if (logit_softcap == 0.0f) {

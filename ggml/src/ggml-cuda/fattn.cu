@@ -1077,7 +1077,12 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
                 }
             }
         } else {
-            if (Q->ne[1] <= 2) {
+            const bool rdna2_qkv_fa = GGML_CUDA_CC_IS_RDNA2(cc) &&
+                (Q->ne[0] == 64 || Q->ne[0] == 128 || Q->ne[0] == 256) &&
+                (K->type == GGML_TYPE_Q8_0 || K->type == GGML_TYPE_Q4_0 || K->type == GGML_TYPE_Q4_1) &&
+                (V->type == GGML_TYPE_Q8_0 || V->type == GGML_TYPE_Q4_0 || V->type == GGML_TYPE_Q4_1) &&
+                ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) != nullptr;
+            if (Q->ne[1] <= (rdna2_qkv_fa ? 8 : 2)) {
                 return BEST_FATTN_KERNEL_VEC;
             }
         }
