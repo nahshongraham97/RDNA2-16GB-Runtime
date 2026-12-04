@@ -194,7 +194,9 @@ function Write-Rdna2CacheAtomic([string]$Path,[string]$Json) {
   $bytes=(New-Object Text.UTF8Encoding($false)).GetBytes($Json)
   $stream=[IO.File]::Open($temp,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
   try{$stream.Write($bytes,0,$bytes.Length);$stream.Flush($true)}finally{$stream.Dispose()}
-  if(Test-Path -LiteralPath $Path){[IO.File]::Replace($temp,$Path,$null)}else{[IO.File]::Move($temp,$Path)}
+  # Windows PowerShell 5.1 coerces an ordinary $null string argument to ''.
+  # Pass a real null backup filename; an empty filename makes File.Replace fail.
+  if(Test-Path -LiteralPath $Path){[IO.File]::Replace($temp,$Path,[System.Management.Automation.Language.NullString]::Value)}else{[IO.File]::Move($temp,$Path)}
  }finally{if(Test-Path -LiteralPath $temp){[IO.File]::Delete($temp)}}
 }
 function New-Rdna2CachePolicy {
