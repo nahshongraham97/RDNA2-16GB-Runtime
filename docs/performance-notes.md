@@ -1,5 +1,7 @@
 # Corrected performance notes — RDNA2 v0.1.2
 
+**Project target: compatible 16 GB RDNA 2 GPUs. Benchmark host: RX 6800 XT.** Other compatible GPUs can use the runtime without having their own benchmark published first; this document attributes the recorded measurements to the hardware that produced them.
+
 The custom automatic SSD implementation produced its intended outcome for all six models: successful saved-prefix restoration, evaluation of only the changed suffix and much shorter requests. **Lead with the achieved cache-enabled results**, not the initial cache-creation cost. [Current results and measured latency gains](achieved-results.md). The measurements used the custom runtime through the earlier Msty Studio integration; no model tests were rerun for the v0.1.2 portable update or this note.
 
 ## Achieved cache-enabled operation

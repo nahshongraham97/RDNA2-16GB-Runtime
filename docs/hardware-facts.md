@@ -1,4 +1,6 @@
-# Hardware facts for the v0.1.2 drafts
+# Hardware facts — RX 6800 XT benchmark host
+
+These are the **RX 6800 XT benchmark host's specifications**. The project targets **compatible 16 GB RDNA 2 GPUs**, with the current `gfx1030` package covering the RX 6800 / 6800 XT / 6900 XT / 6950 XT architecture. These host specifications describe the measurements, rather than imposing an RX 6800 XT-only restriction.
 
 Recorded on 2026-12-04. The local inventory read used Windows CIM only; no model, cache or performance tests were run.
 

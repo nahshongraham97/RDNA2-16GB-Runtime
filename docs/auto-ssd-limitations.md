@@ -1,5 +1,7 @@
 # Native automatic-SSD scope
 
+The project is for **compatible 16 GB RDNA 2 GPUs**, with published results **benchmarked on the RX 6800 XT**. Automatic SSD persistence is not tied to that GPU's model name. The current `gfx1030` package targets the RX 6800 / 6800 XT / 6900 XT / 6950 XT architecture; other architectures require matching runtime/kernel/library support.
+
 The native server implementation is included; the original application integration is not. Presets, standalone runtime source and published measurements do not by themselves reproduce the original one-click application, its persona/skills construction, tool execution, resource guard or update controls.
 
 The v0.1.2 portable launcher enables automatic SSD for every preset and generates its own policy using `RDNA2.Cache.ps1` before native startup. It binds the selected model/projector, module facts/hashes, effective preset and scoped environment, without reading Msty configuration. The package, model and projector may be on any Windows drive. Only the selected preset needs its files configured; inactive policy entries cannot admit another model. Moving the installation or changing bound files regenerates the policy and prevents incompatible snapshot reuse. Do not copy a measured installation's policy.

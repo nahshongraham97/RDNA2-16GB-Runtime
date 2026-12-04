@@ -1,6 +1,8 @@
 # RDNA2 16GB Runtime
 
-Windows HIP runtime work for the **AMD Radeon RX 6800 XT**, with public, privacy-filtered observations for six GGUF models. The tested host had a Ryzen 7 7800X3D (8 cores / 16 logical processors), 16 GB DDR5 system RAM and an eight-thread allowance. No other GPU is qualified by these observations.
+Windows HIP runtime improvements and custom automatic SSD prefix caching for **compatible 16 GB RDNA 2 GPUs**, **benchmarked on the AMD Radeon RX 6800 XT**. The current `gfx1030` package targets the architecture shared by the **RX 6800, RX 6800 XT, RX 6900 XT and RX 6950 XT**. The benchmark host had a Ryzen 7 7800X3D (8 cores / 16 logical processors), 16 GB DDR5 system RAM and an eight-thread allowance.
+
+GPU compatibility and benchmark coverage are separate: the implementation has no RX 6800 XT model-name lock. Results below were measured on that card; other compatible cards can use the runtime, with their own performance and resource results. Other AMD architectures require matching kernel/library builds and supported cache paths; 16 GB capacity alone does not select a compatible binary.
 
 Based on [Anbeeld's BeeLlama.cpp v0.5.1](https://github.com/Anbeeld/beellama.cpp/tree/6e10ebe3a87e712911b7c9e0f9f36d7abd2a3552). The original [upstream README](README.upstream.md), MIT license and author notices are preserved.
 

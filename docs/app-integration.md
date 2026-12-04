@@ -1,5 +1,7 @@
 # RDNA2 Runtime v0.1.2 — application guides
 
+**Target hardware: compatible 16 GB RDNA 2 GPUs. Benchmark hardware: RX 6800 XT.** The current `gfx1030` download targets the RX 6800 / 6800 XT / 6900 XT / 6950 XT architecture. There is no RX 6800 XT model-name gate. Use a matching runtime/kernel/library build for another GPU architecture.
+
 This guide connects a client to **this fork's server**, preserving its selected preset. It does not turn the fork into an LM Studio, Ollama, PyTorch or TRELLIS runtime plugin. Instructions are based on primary project documentation and research recorded on 2026-12-04. The named applications were not all tested end to end with this release. No model or cache tests were rerun for this documentation update.
 
 ## Universal setup
@@ -149,4 +151,4 @@ Inside a container, `127.0.0.1` refers to that container. The default release bi
 - **Tools print as text or stop after one call:** verify the client's tool protocol, automatic execution and tool-result continuation. Basic chat success is not a full MCP workload pass.
 - **Slow first request:** the first eligible request computes and saves its prefix. Later fresh-process requests can restore it. Missing/mismatching snapshots or resource admission can require normal prefill; a different client's actual system/history/tool ordering can change the reusable token prefix. The bundled interface displays reported SSD/live cache use separately from the enabled setting.
 
-The bundled observations qualify one RX 6800 XT setup and specific workloads. They do not establish integration passes in every app, coherence across a fully populated 750k context, or support for every RDNA 2 GPU.
+The project targets compatible 16 GB RDNA 2 GPUs; the bundled performance observations were measured on the RX 6800 XT. Compatibility is determined by the runtime, GPU target, driver and supported cache/kernel paths, rather than whether that card has already been benchmarked. App integrations and a fully populated 750k workload have their own measurement scope. Other cards' speeds and resource use should be reported as additional results.

@@ -1,5 +1,9 @@
 RDNA2 Windows 16 GB preview
 
+For compatible 16 GB RDNA 2 GPUs; benchmarked on the RX 6800 XT.
+This gfx1030 package targets the RX 6800 / 6800 XT / 6900 XT / 6950 XT
+architecture. The recorded performance numbers belong to the benchmark host.
+
 AUTOMATIC SSD SAVE AND RESTORE IS ENABLED FOR ALL SIX PRESETS.
 The launcher generates a valid local identity policy automatically when you
 select a model. Extract to a folder on any Windows drive. Cache and settings

@@ -1,5 +1,7 @@
 # Achieved results with the custom automatic SSD implementation
 
+**Designed for compatible 16 GB RDNA 2 GPUs; the results here were benchmarked on the RX 6800 XT.** The current `gfx1030` package targets the RX 6800 / 6800 XT / 6900 XT / 6950 XT family. Benchmark coverage identifies where these numbers were measured, rather than restricting the implementation to that card.
+
 The implementation produced its intended result for all six models: a fresh model process restored the saved setup prefix, evaluated the changed suffix and completed the accepted response. This is measured custom SSD prefix persistence and automatic reuse implemented in the fork, rather than a claim that the unmodified upstream runtime provides this workflow.
 
 **Use the achieved SSD-restored results below as the ongoing-performance view.** The first prefix computation/capture is an initial setup cost. It is not a pre-implementation measurement and should not be presented as the normal performance after restoration.

@@ -1,8 +1,10 @@
 # Prebuilt Windows HIP preview
 
+**For compatible 16 GB RDNA 2 GPUs; benchmarked on the RX 6800 XT.** The current Windows HIP package targets `gfx1030`, shared by the RX 6800, RX 6800 XT, RX 6900 XT and RX 6950 XT. Those cards are the intended audience, rather than hardware that becomes compatible only after a benchmark is published.
+
 Download the ZIP and `SHA256SUMS.txt` from [the v0.1.2 Windows HIP preview](https://github.com/nahshongraham97/RDNA2-16GB-Runtime/releases/tag/v0.1.2-windows-hip-preview). This standalone package contains the Windows x64 **gfx1030** HIP server/CLI, matching native libraries, required TheRock HIP/BLAS dependencies and library data, six preset definitions, a PowerShell launcher and an independently authored browser chat interface. This version rebuilds the server implementation to remove the fixed-drive restriction; the HIP, common and core modules are unchanged from the earlier qualified runtime. No new model runs or tests were performed for that change.
 
-No compilation, Python installation or separate ROCm SDK is needed. Install the [Microsoft Visual C++ x64 runtime](https://aka.ms/vs/17/release/vc_redist.x64.exe) if it is absent. Microsoft system DLLs are not copied into the ZIP. An AMD driver capable of running the included HIP runtime is required. The measured host was an RX 6800 XT; other gfx1030 cards are candidates for testing, not qualified performance claims. This is not a gfx1031/gfx1032, RDNA 3 or RDNA 4 universal build.
+No compilation, Python installation or separate ROCm SDK is needed. Install the [Microsoft Visual C++ x64 runtime](https://aka.ms/vs/17/release/vc_redist.x64.exe) if it is absent. Microsoft system DLLs are not copied into the ZIP. An AMD driver capable of running the included HIP runtime is required. Published speeds and resource measurements belong to the RX 6800 XT benchmark host; performance on other compatible cards can differ. Other GPU architectures, including gfx1031/gfx1032, RDNA 3 and RDNA 4, need their matching runtime/kernel/library package and supported cache paths.
 
 ## Start
 
