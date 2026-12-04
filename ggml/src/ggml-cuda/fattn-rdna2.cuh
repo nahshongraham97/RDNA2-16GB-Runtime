@@ -9,7 +9,9 @@
 
 template <ggml_type type>
 static constexpr __device__ __host__ int ggml_cuda_fattn_rdna2_row_bytes(const int D) {
-    if constexpr (type == GGML_TYPE_Q8_0) {
+    if constexpr (type == GGML_TYPE_F16) {
+        return D * int(sizeof(half));
+    } else if constexpr (type == GGML_TYPE_Q8_0) {
         return (D / QK8_0) * int(sizeof(block_q8_0));
     } else if constexpr (type == GGML_TYPE_Q4_0) {
         return (D / QK4_0) * int(sizeof(block_q4_0));
@@ -116,14 +118,32 @@ static __device__ __forceinline__ int ggml_cuda_fattn_rdna2_align_mode(const cha
     return 2;
 }
 
-template <ggml_type type_K, int W, int cpw>
+template <ggml_type type_K, int W, int cpw, int q_i32_c, int q_i32_k, int q_ds_c, int q_h2_c, int q_h2_k>
 static __device__ __forceinline__ float ggml_cuda_fattn_rdna2_block_qkt(
         const char * GGML_CUDA_RESTRICT K_row,
         const int sub_lane,
-        const int (&Q_i32)[cpw][8],
-        const float2 (&Q_ds)[cpw],
+        const int (&Q_i32)[q_i32_c][q_i32_k],
+        const float2 (&Q_ds)[q_ds_c],
+        const half2 (&Q_h2)[q_h2_c][q_h2_k],
         float (&out_terms)[cpw]) {
-    if constexpr (type_K == GGML_TYPE_Q8_0) {
+    if constexpr (type_K == GGML_TYPE_F16) {
+        const uint2 * blk_u2 = (const uint2 *) (K_row + sub_lane * 64);
+#pragma unroll
+        for (int jc0 = 0; jc0 < cpw; ++jc0) {
+            out_terms[jc0] = 0.0f;
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const uint2 v2 = blk_u2[i];
+            const half2 kh0 = *((const half2 *) &v2.x);
+            const half2 kh1 = *((const half2 *) &v2.y);
+#pragma unroll
+            for (int jc0 = 0; jc0 < cpw; ++jc0) {
+                ggml_cuda_mad(out_terms[jc0], kh0, Q_h2[jc0][2 * i + 0]);
+                ggml_cuda_mad(out_terms[jc0], kh1, Q_h2[jc0][2 * i + 1]);
+            }
+        }
+    } else if constexpr (type_K == GGML_TYPE_Q8_0) {
         const int byte_start = sub_lane * int(sizeof(block_q8_0));
         const int aligned8   = byte_start & ~7;
         const int off2       = (byte_start - aligned8) >> 1;
@@ -285,7 +305,7 @@ static __device__ __forceinline__ float ggml_cuda_fattn_rdna2_block_qkt(
         }
 #endif
     }
-    GGML_UNUSED(W);
+    GGML_UNUSED_VARS(W, Q_i32, Q_ds, Q_h2);
     return 0.0f;
 }
 
@@ -320,8 +340,8 @@ static __global__ void flash_attn_ext_rdna2(
     GGML_UNUSED_VARS(KV_rows_ptr, ne00, ne03, ne10, ne13, ne31, bias);
 
     static_assert(D == 64 || D == 128 || D == 256, "fattn-rdna2 requires D in {64, 128, 256}");
-    static_assert(type_K == GGML_TYPE_Q8_0 || type_K == GGML_TYPE_Q4_0 || type_K == GGML_TYPE_Q4_1, "unsupported type_K");
-    static_assert(type_V == GGML_TYPE_Q8_0 || type_V == GGML_TYPE_Q4_0 || type_V == GGML_TYPE_Q4_1, "unsupported type_V");
+    static_assert(type_K == GGML_TYPE_F16 || type_K == GGML_TYPE_Q8_0 || type_K == GGML_TYPE_Q4_0 || type_K == GGML_TYPE_Q4_1, "unsupported type_K");
+    static_assert(type_V == GGML_TYPE_F16 || type_V == GGML_TYPE_Q8_0 || type_V == GGML_TYPE_Q4_0 || type_V == GGML_TYPE_Q4_1, "unsupported type_V");
     static_assert(ncols1 >= 1 && ncols1 <= 4, "bad ncols1");
     static_assert(ncols2 == 1 || ncols2 == 2 || ncols2 == 4 || ncols2 == 6, "bad ncols2");
 
@@ -372,8 +392,10 @@ static __global__ void flash_attn_ext_rdna2(
 
     __shared__ __align__(16) char KV_smem[kv_smem_bytes];
 
-    int    Q_i32[cpw][8];
-    float2 Q_ds [cpw];
+    constexpr bool k_is_f16 = type_K == GGML_TYPE_F16;
+    int    Q_i32[k_is_f16 ? 1 : cpw][k_is_f16 ? 1 : 8];
+    float2 Q_ds [k_is_f16 ? 1 : cpw];
+    half2  Q_h2 [k_is_f16 ? cpw : 1][k_is_f16 ? 16 : 1];
 
     constexpr int v_chunks      = D == 256 ? 2 : 1;
     constexpr int elems_chunk   = D == 64 ? 2 : 4;
@@ -396,8 +418,30 @@ static __global__ void flash_attn_ext_rdna2(
 
     ggml_cuda_pdl_sync();
 
-    // Quantize warp's Q columns into Q8_1 registers (each lane holds block ib = sub_lane).
-    {
+    // Quantize warp's Q columns into Q8_1 registers (or scaled half2 registers for F16 K).
+    if constexpr (k_is_f16) {
+#pragma unroll
+        for (int jc0 = 0; jc0 < cpw; ++jc0) {
+            const int jc      = int(threadIdx.y) * cpw + jc0;
+            const int j_jc    = jc / ncols2;
+            const int c_jc    = jc % ncols2;
+            const bool q_valid = (ncols1 == 1) || (col_Q_0 + j_jc < int(ne01.z));
+
+            if (!q_valid) {
+#pragma unroll
+                for (int q = 0; q < 16; ++q) {
+                    Q_h2[jc0][q] = make_half2(0.0f, 0.0f);
+                }
+            } else {
+                const float2 * Q_col = Q_f2 + int64_t(c_jc) * s02 + int64_t(col_Q_0 + j_jc) * s01 + sub_lane * 16;
+#pragma unroll
+                for (int q = 0; q < 16; ++q) {
+                    const float2 qf = Q_col[q];
+                    Q_h2[jc0][q] = make_half2(qf.x * scale, qf.y * scale);
+                }
+            }
+        }
+    } else {
         int    * tmp_q_i32 = (int    *) (KV_smem + int(threadIdx.y) * q_smem_stride);
         float2 * tmp_q_ds  = (float2 *) (tmp_q_i32 + q_q8_words_pad);
 
@@ -446,8 +490,8 @@ static __global__ void flash_attn_ext_rdna2(
                 ggml_cuda_syncwarp();
             }
         }
+        __syncthreads();
     }
-    __syncthreads();
 
     const int k_VKQ_max  = KV_max ? KV_max[sequence * int(gridDim.x) + int(blockIdx.x)] : ne11;
     const int k_align    = ggml_cuda_fattn_rdna2_align_mode(K_c, s11);
@@ -497,7 +541,7 @@ static __global__ void flash_attn_ext_rdna2(
             const char * K_row = K_smem_ptr + r_safe * K_stride_smem;
 
             float terms[cpw];
-            ggml_cuda_fattn_rdna2_block_qkt<type_K, W, cpw>(K_row, sub_lane, Q_i32, Q_ds, terms);
+            ggml_cuda_fattn_rdna2_block_qkt<type_K, W, cpw>(K_row, sub_lane, Q_i32, Q_ds, Q_h2, terms);
 
 #pragma unroll
             for (int jc0 = 0; jc0 < cpw; ++jc0) {
@@ -575,7 +619,7 @@ static __global__ void flash_attn_ext_rdna2(
 #if defined(FAST_FP16_AVAILABLE)
             if constexpr (use_half2_vkq) {
                 constexpr dequantize_V_t dequantize_V_h = get_dequantize_V<type_V, half, elems_chunk>();
-                half2 v_reg[vkq_h2_elems];
+                __align__(8) half2 v_reg[vkq_h2_elems];
                 if constexpr (pre_deq_v_smem) {
                     const half2 * V_row_h2 = V_smem_h2 + r * V_deq_stride;
 #pragma unroll
@@ -757,8 +801,10 @@ template <int D, int ncols1, int ncols2, int nwarps, ggml_type type_K, ggml_type
     bool use_half2_vkq = true, bool pre_deq_v_smem = false, bool split_kv_smem = false>
 static void ggml_cuda_flash_attn_ext_rdna2_launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const float logit_softcap) {
     constexpr size_t nbytes_shared = 0;
+    constexpr bool need_f16_K = type_K == GGML_TYPE_F16;
+    constexpr bool need_f16_V = type_V == GGML_TYPE_F16;
     fattn_kernel_t fattn_kernel = logit_softcap == 0.0f
         ? flash_attn_ext_rdna2<D, ncols1, ncols2, nwarps, type_K, type_V, false, use_half2_vkq, pre_deq_v_smem, split_kv_smem>
         : flash_attn_ext_rdna2<D, ncols1, ncols2, nwarps, type_K, type_V, true,  use_half2_vkq, pre_deq_v_smem, split_kv_smem>;
-    launch_fattn<D, ncols1, ncols2, char, char>(ctx, dst, fattn_kernel, nwarps, nbytes_shared, WARP_SIZE, false, false, false, false);
+    launch_fattn<D, ncols1, ncols2, char, char>(ctx, dst, fattn_kernel, nwarps, nbytes_shared, WARP_SIZE, need_f16_K, need_f16_V, false, false);
 }

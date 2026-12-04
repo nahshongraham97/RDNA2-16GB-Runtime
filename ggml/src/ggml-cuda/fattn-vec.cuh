@@ -604,8 +604,8 @@ void ggml_cuda_flash_attn_ext_vec_case(ggml_backend_cuda_context & ctx, ggml_ten
     GGML_ASSERT(!dst->src[5] || (Q->ne[1] == 1 && logit_softcap == 0.0f));
 
     if constexpr ((D == 64 || D == 128 || D == 256) &&
-            (type_K == GGML_TYPE_Q8_0 || type_K == GGML_TYPE_Q4_0 || type_K == GGML_TYPE_Q4_1) &&
-            (type_V == GGML_TYPE_Q8_0 || type_V == GGML_TYPE_Q4_0 || type_V == GGML_TYPE_Q4_1)) {
+            (type_K == GGML_TYPE_F16 || type_K == GGML_TYPE_Q8_0 || type_K == GGML_TYPE_Q4_0 || type_K == GGML_TYPE_Q4_1) &&
+            (type_V == GGML_TYPE_F16 || type_V == GGML_TYPE_Q8_0 || type_V == GGML_TYPE_Q4_0 || type_V == GGML_TYPE_Q4_1)) {
         const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
         if (GGML_CUDA_CC_IS_RDNA2(cc) && !dst->src[5] && !ggml_flash_attn_ext_has_indexed_bias(dst)) {
             const ggml_tensor * K    = dst->src[1];
@@ -614,7 +614,7 @@ void ggml_cuda_flash_attn_ext_vec_case(ggml_backend_cuda_context & ctx, ggml_ten
             memcpy(&max_bias, (const float *) KQV->op_params + 1, sizeof(float));
             const int gqa_ratio = Q->ne[2] / K->ne[2];
             constexpr bool h2_vkq  = true;
-            constexpr bool deq_v   = type_V != GGML_TYPE_Q8_0;
+            constexpr bool deq_v   = type_V != GGML_TYPE_Q8_0 && type_V != GGML_TYPE_F16;
             constexpr bool split_s = false;
 
             bool gqa_opt_applies = gqa_ratio >= 2 && mask && mask->ne[2] == 1 && max_bias == 0.0f &&
