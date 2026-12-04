@@ -376,9 +376,20 @@ static __device__ __forceinline__ uint32_t ggml_hip_perm(const uint32_t hi, cons
 // DS swizzle mask codes.
 #define GGML_HIP_SWIZZLE_SWAP16      0x401F // XOR16 within each 32-lane group
 
-// Lanes excluded from the DPP operation (row_mask, out-of-bounds) receive a fallback value: x, or 0 when mask_fallback_is_x is false.
-template <int dpp_ctrl, int row_mask = 0xf, bool mask_fallback_is_x = true, typename T>
+template <int dpp_ctrl, bool bound_ctrl = true, typename T>
 static __device__ __forceinline__ T ggml_hip_dpp_update(T x) {
+    static_assert(sizeof(T) == 4, "DPP updates require 32-bit values");
+    int i;
+    __builtin_memcpy(&i, &x, sizeof(i));
+    i = __builtin_amdgcn_update_dpp(i, i, dpp_ctrl, 0xf, 0xf, bound_ctrl);
+    T out;
+    __builtin_memcpy(&out, &i, sizeof(out));
+    return out;
+}
+
+// Explicit row-mask form retained for the fork's split-wave reductions.
+template <int dpp_ctrl, int row_mask = 0xf, bool mask_fallback_is_x = true, typename T>
+static __device__ __forceinline__ T ggml_hip_dpp_update_masked(T x) {
     static_assert(sizeof(T) == 4, "DPP updates require 32-bit values");
     union { T t; int i; } value;
     value.t = x;
