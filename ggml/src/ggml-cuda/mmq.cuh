@@ -1233,7 +1233,11 @@ static __global__ void mul_mat_q(
     // Skip unused template specializations for faster compilation (the host only uses 4-bit src1 with native FP4):
     if (ggml_cuda_mmq_get_config(type, J, fallback, prec_src1).type == GGML_TYPE_COUNT ||
             (has_fusion && (!fusion_available || (prec_src1 == GGML_PREC_Q4 && !native_fp4_available)))) {
+#if defined(GGML_USE_HIP)
+        __builtin_trap();
+#else
         NO_DEVICE_CODE;
+#endif
         return;
     }
 

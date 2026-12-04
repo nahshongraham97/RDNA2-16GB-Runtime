@@ -611,7 +611,11 @@ template <ggml_type type, int J, bool fallback, ggml_prec prec_src1> static __de
     }
 #else
     GGML_UNUSED_VARS(x, y, sum, k00);
+#if defined(GGML_USE_HIP)
+    __builtin_trap();
+#else
     NO_DEVICE_CODE;
+#endif
 #endif // AMD_MFMA_AVAILABLE || AMD_WMMA_AVAILABLE
 }
 
@@ -871,7 +875,11 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     }
 #else
     GGML_UNUSED_VARS(x, y, sum, k00);
+#if defined(GGML_USE_HIP)
+    __builtin_trap();
+#else
     NO_DEVICE_CODE;
+#endif
 #endif // AMD_MFMA_AVAILABLE || AMD_WMMA_AVAILABLE
 }
 
@@ -1203,7 +1211,11 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     }
 #else
     GGML_UNUSED_VARS(x, y, sum, k00);
+#if defined(GGML_USE_HIP)
+    __builtin_trap();
+#else
     NO_DEVICE_CODE;
+#endif
 #endif // AMD_MFMA_AVAILABLE || AMD_WMMA_AVAILABLE
 }
 
