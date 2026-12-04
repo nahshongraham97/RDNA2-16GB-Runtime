@@ -6,6 +6,7 @@
 #include "llama-impl.h"
 #include "llama-batch.h"
 #include "llama-io.h"
+#include "llama-io-file.h"
 #include "llama-io-write-host.h"
 #include "llama-kv-cache-kvarn.h"
 #include "llama-kv-cache-iswa.h"
@@ -4074,104 +4075,6 @@ bool llama_context::grow_dflash_swa() {
     }
 }
 
-class llama_io_write_file : public llama_io_write_i {
-public:
-    llama_io_write_file(llama_file * f) : file(f) {}
-
-    void write(const void * src, size_t size) override {
-        file->write_raw(src, size);
-        size_written += size;
-    }
-
-    void write_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
-        temp_buffer.resize(size);
-        ggml_backend_tensor_get(tensor, temp_buffer.data(), offset, size);
-        write(temp_buffer.data(), temp_buffer.size());
-    }
-
-    size_t n_bytes() override {
-        return size_written;
-    }
-
-private:
-    llama_file * file;
-    size_t size_written = 0;
-    std::vector<uint8_t> temp_buffer;
-};
-
-class llama_io_read_file : public llama_io_read_i {
-public:
-    llama_io_read_file(llama_file * f) : file(f) {}
-
-    ~llama_io_read_file() {
-        cancel();
-    }
-
-    void read(void * dst, size_t size) override {
-        file->read_raw(dst, size);
-        size_read += size;
-    }
-
-    void read_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
-        read_info info { tensor, {}, size, offset, false };
-        info.data.resize(size);
-        read(info.data.data(), size);
-        rinfos.push_back(std::move(info));
-    }
-
-    void stage_tensor_set(ggml_tensor * tensor, const void * src, size_t offset, size_t size) override {
-        read_info info { tensor, {}, size, offset, false };
-        info.data.resize(size);
-        memcpy(info.data.data(), src, size);
-        rinfos.push_back(std::move(info));
-    }
-
-    void stage_tensor_clear(ggml_tensor * tensor, size_t offset, size_t size) override {
-        rinfos.push_back({ tensor, {}, size, offset, true });
-    }
-
-    void on_commit(std::function<void()> callback) override {
-        callbacks.push_back(std::move(callback));
-    }
-
-    void commit() override {
-        for (const auto & rinfo : rinfos) {
-            if (rinfo.clear) {
-                ggml_backend_tensor_memset(rinfo.tensor, 0, rinfo.offset, rinfo.size);
-            } else {
-                ggml_backend_tensor_set(rinfo.tensor, rinfo.data.data(), rinfo.offset, rinfo.size);
-            }
-        }
-        for (auto & callback : callbacks) {
-            callback();
-        }
-        cancel();
-    }
-
-    void cancel() override {
-        rinfos.clear();
-        callbacks.clear();
-    }
-
-    size_t n_bytes() override {
-        return size_read;
-    }
-
-private:
-    llama_file * file;
-    size_t size_read = 0;
-
-    struct read_info {
-        ggml_tensor * tensor;
-        std::vector<uint8_t> data;
-        size_t size;
-        size_t offset;
-        bool clear;
-    };
-    std::vector<read_info> rinfos;
-    std::vector<std::function<void()>> callbacks;
-};
-
 class llama_io_write_device : public llama_io_write_i {
 public:
     llama_io_write_device(uint8_t * p, size_t len, llama_memory_buffers & mbufs) : ptr(p), buf_size(len), mbufs(mbufs)  {
@@ -4740,7 +4643,7 @@ llama_state_seq_restore_plan * llama_context::state_seq_prepare_file(
         }
         std::vector<llama_token> tokens(count);
         file.read_raw(tokens.data(), sizeof(llama_token) * count);
-        plan->io = std::make_unique<llama_io_read_file>(&file);
+        plan->io = std::make_unique<llama_io_read_file>(&file, filepath);
         if (!state_seq_read_data(*plan->io, seq_id, 0)) {
             throw std::runtime_error("unable to prepare sequence state file");
         }
@@ -4786,7 +4689,7 @@ bool llama_context::state_load_file(const char * filepath, llama_token * tokens_
     {
         const size_t n_state_size_cur = file.size() - file.tell();
 
-        llama_io_read_file io( &file);
+        llama_io_read_file io(&file, filepath);
         const size_t n_read = state_read_data(io);
 
         if (n_read != n_state_size_cur) {
@@ -4860,7 +4763,7 @@ size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * file
     // restore the context state
     {
         const size_t state_size = file.size() - file.tell();
-        llama_io_read_file io(&file);
+        llama_io_read_file io(&file, filepath);
         const size_t nread = state_seq_read_data(io, seq_id, 0);
         if (!nread) {
             LLAMA_LOG_ERROR("%s: failed to restore sequence state\n", __func__);

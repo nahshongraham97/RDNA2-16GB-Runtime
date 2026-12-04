@@ -22,14 +22,19 @@ extern "C" {
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <psapi.h>
 #endif
 
 namespace server_auto_ssd {
 using json = nlohmann::json;
 namespace fs = std::filesystem;
-// Decimal GB: disk ceiling only; full-payload RAM admission remains enforced.
+// Decimal GB: disk ceiling is independent of the bounded streaming workspace.
 constexpr uint64_t max_file_limit = 12000000000ull;
 constexpr uint64_t ram_reserve = 2560ull*1024*1024;
+// Includes the 8 MiB transfer chunk, bounded I/O descriptors and token envelopes.
+constexpr uint64_t stream_workspace = 192ull*1024*1024;
+constexpr uint64_t max_token_envelope_bytes = 16ull*1024*1024;
+constexpr uint64_t process_ram_limit = 6ull*1024*1024*1024;
 constexpr size_t max_prefix_count = 750080;
 constexpr const char * prefix_mode = "incremental_pre_prompt_v1";
 constexpr const char * formatter_prefix_mode = "full_pre_prompt_v1";
@@ -44,9 +49,26 @@ inline uint64_t available_ram() {
  return 0;
 #endif
 }
-inline bool admit(uint64_t bytes,uint64_t free_ram) { return bytes>0 && bytes<=max_file_limit && free_ram>=bytes+ram_reserve; }
+inline uint64_t process_ram() {
+#if defined(_WIN32)
+ using query_type=BOOL (WINAPI *)(HANDLE,PPROCESS_MEMORY_COUNTERS,DWORD);
+ static const auto query=reinterpret_cast<query_type>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"),"K32GetProcessMemoryInfo"));
+ PROCESS_MEMORY_COUNTERS counters{};counters.cb=sizeof(counters);
+ return query && query(GetCurrentProcess(),&counters,sizeof(counters))?uint64_t(counters.WorkingSetSize):UINT64_MAX;
+#else
+ return 0;
+#endif
+}
+inline const char * admission_reason(uint64_t bytes,uint64_t free_ram,uint64_t resident=0) {
+ if(bytes==0 || bytes>max_file_limit)return "snapshot exceeds the 12 GB file limit or is empty";
+ if(free_ram<stream_workspace+ram_reserve)return "bounded SSD workspace would violate the available-RAM reserve";
+ if(resident>process_ram_limit-stream_workspace)return "bounded SSD workspace would exceed the process RAM allowance";
+ return nullptr;
+}
+inline bool admit(uint64_t bytes,uint64_t free_ram,uint64_t resident=0) { return admission_reason(bytes,free_ram,resident)==nullptr; }
 inline bool saved_size_matches(uint64_t wrote,uint64_t bytes,uint64_t estimated) { return wrote>0 && bytes==wrote && bytes<=estimated && bytes<=max_file_limit; }
-inline bool post_save_admit(uint64_t free_ram) { return free_ram>=ram_reserve; }
+inline bool post_save_admit(uint64_t free_ram,uint64_t resident=0) { return free_ram>=ram_reserve && resident<=process_ram_limit; }
+inline size_t uncached_tokens(size_t incoming,size_t reused) { return reused<=incoming?incoming-reused:incoming; }
 inline bool exact_prefix(size_t incoming,size_t saved,size_t common) { return saved>0 && saved<=max_prefix_count && incoming>saved && common==saved; }
 inline bool can_restore(bool enabled,bool processing,bool selected,bool same_task,bool generating,size_t live,size_t processed,size_t queued) { return enabled && live==0 && queued==0 && (!processing || (selected && same_task && !generating && processed==0)); }
 inline size_t safe_lcp_keep(size_t lcp,size_t incoming,size_t alignment,bool dense) {
@@ -168,13 +190,14 @@ struct policy {
  }
  bool cached_metadata(json &meta,std::string &reason,const std::string &tools="") {
   (void)tools; // Soft signature: unchanged causal prefixes remain reusable after tool edits.
-  try{meta=read_json(manifest);const auto h=meta.at("state_sha256").get<std::string>();const std::string name="auto-v3-"+model_slot+"-"+h+".bin";if(!hex64(h) || meta.at("model_id")!=model_id || meta.at("state_file")!=name)throw std::runtime_error("snapshot generation name mismatch");const auto owned=dir/name;const auto bytes=fs::file_size(owned);if(meta.at("schema")!=3 || meta.at("prefix_mode")!=prefix_mode || meta.at("kind")!=kind || meta.at("fingerprint")!=fingerprint || meta.at("tokens").get<uint64_t>()==0 || meta.at("tokens").get<uint64_t>()>max_prefix_count || meta.at("state_bytes")!=bytes || !admit(bytes,available_ram()))throw std::runtime_error("snapshot header/budget mismatch");if(sha_file(owned)!=h)throw std::runtime_error("snapshot hash mismatch");state=owned;return true;}catch(const std::exception&e){reason=e.what();return false;}
+  try{meta=read_json(manifest);const auto h=meta.at("state_sha256").get<std::string>();const std::string name="auto-v3-"+model_slot+"-"+h+".bin";if(!hex64(h) || meta.at("model_id")!=model_id || meta.at("state_file")!=name)throw std::runtime_error("snapshot generation name mismatch");const auto owned=dir/name;const auto bytes=fs::file_size(owned);if(meta.at("schema")!=3 || meta.at("prefix_mode")!=prefix_mode || meta.at("kind")!=kind || meta.at("fingerprint")!=fingerprint || meta.at("tokens").get<uint64_t>()==0 || meta.at("tokens").get<uint64_t>()>max_prefix_count || meta.at("state_bytes")!=bytes)throw std::runtime_error("snapshot header mismatch");if(const auto refused=admission_reason(bytes,available_ram(),process_ram()))throw std::runtime_error(refused);if(sha_file(owned)!=h)throw std::runtime_error("snapshot hash mismatch");state=owned;return true;}catch(const std::exception&e){reason=e.what();return false;}
  }
  bool budget_total(uint64_t newbytes) const {
   uint64_t total=0;for(const auto &f:fs::directory_iterator(dir)){const auto n=f.path().filename().u8string();if(n.rfind("auto-v3-",0)==0 && f.path().extension()==".bin" && f.path()!=state){const auto size=f.file_size();if(size>max_total-total)return false;total+=size;}}return newbytes<=max_total-total;
  }
  template<class Save> bool publish(uint64_t estimated,const std::string &prefix,size_t tokens,const std::string &tools,Save save,std::string &reason) {
-  if(!enabled || tokens==0 || tokens>max_prefix_count || !hex64(prefix) || !hex64(tools) || !admit(estimated,available_ram())){reason="save budget refused";return false;}
+  if(!enabled || tokens==0 || tokens>max_prefix_count || !hex64(prefix) || !hex64(tools)){reason="save metadata refused";return false;}
+  if(const auto refused=admission_reason(estimated,available_ram(),process_ram())){reason=refused;return false;}
   lock owned(dir/"auto-v3.lock");if(!owned){reason="cache I/O busy";return false;}
   const auto tmp=dir/"auto-v3.pending.bin";const auto meta_tmp=dir/"auto-v3.pending.json";
   const auto previous=state;fs::path generation;bool published=false,created=false;
@@ -186,7 +209,7 @@ struct policy {
    flush_file(tmp);
    // The payload is already written/accounted. Keep the operation reserve,
    // rather than charging that same payload again against available memory.
-   const auto free_after_save=available_ram();if(!post_save_admit(free_after_save))throw std::runtime_error("post-save RAM reserve refused: available="+std::to_string(free_after_save)+" required="+std::to_string(ram_reserve));
+   const auto free_after_save=available_ram();if(!post_save_admit(free_after_save,process_ram()))throw std::runtime_error("post-save RAM reserve refused: available="+std::to_string(free_after_save)+" required="+std::to_string(ram_reserve));
    const auto h=sha_file(tmp);const std::string name="auto-v3-"+model_slot+"-"+h+".bin";generation=dir/name;
    const json meta={{"schema",3},{"prefix_mode",prefix_mode},{"kind",kind},{"model_id",model_id},{"fingerprint",fingerprint},{"tokens",tokens},{"tool_schema_sha256",tools},{"prefix_sha256",prefix},{"state_file",name},{"state_bytes",bytes},{"state_sha256",h}};
    {std::ofstream f(meta_tmp,std::ios::binary|std::ios::trunc);f<<meta.dump();f.flush();if(!f)throw std::runtime_error("metadata write failed");}flush_file(meta_tmp);

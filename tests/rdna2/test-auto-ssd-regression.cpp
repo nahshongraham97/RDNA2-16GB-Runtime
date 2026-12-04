@@ -10,7 +10,9 @@ int main(int argc,char **argv) {
   if(argc!=3)throw std::runtime_error("expected preview policy and D test dir");
   const auto preview=read_json(fs::u8path(argv[1]));const fs::path base=fs::u8path(argv[2]);fs::create_directories(base);const auto data=base/"cache";fs::create_directories(data);
   auto policy_json=preview;policy_json["cache_dir"]=canonical(data.u8string());const auto policy_path=base/"policy.json";write_json(policy_path,policy_json);
-  CHECK(!admit(0,UINT64_MAX));CHECK(!admit(max_file_limit+1,UINT64_MAX));CHECK(admit(64,64+ram_reserve));CHECK(!admit(64,63+ram_reserve));
+  CHECK(!admit(0,UINT64_MAX));CHECK(!admit(max_file_limit+1,UINT64_MAX));CHECK(admit(64,stream_workspace+ram_reserve));CHECK(!admit(64,stream_workspace+ram_reserve-1));
+  CHECK(admit(max_file_limit,stream_workspace+ram_reserve,process_ram_limit-stream_workspace));CHECK(!admit(max_file_limit,stream_workspace+ram_reserve,process_ram_limit-stream_workspace+1));
+  CHECK(uncached_tokens(100000,28704)==71296);CHECK(uncached_tokens(200000,28704)==171296);CHECK(uncached_tokens(200000,0)==200000);
   CHECK(!exact_prefix(24575,24576,24575));CHECK(!exact_prefix(24576,24576,24576));CHECK(exact_prefix(24577,24576,24576));CHECK(!exact_prefix(25000,24576,24575));
   CHECK(should_split(true,24576,24576));CHECK(!should_split(false,24576,24576));CHECK(!should_split(true,24575,24576));
   size_t reached=24499;while(reached<25000){++reached;if(should_split(true,reached,24576))break;}CHECK(reached==24576);

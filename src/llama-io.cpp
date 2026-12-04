@@ -13,6 +13,10 @@ void llama_io_read_i::read_string(std::string & str) {
     uint32_t str_size;
     read(&str_size, sizeof(str_size));
 
+    if (str_size > 16 * 1024 * 1024) {
+        throw std::runtime_error("state string exceeds metadata limit");
+    }
+
     std::vector<char> buf(str_size);
     read(buf.data(), str_size);
 

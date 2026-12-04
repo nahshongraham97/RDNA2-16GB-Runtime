@@ -5154,13 +5154,13 @@ std::vector<std::vector<uint32_t>> llama_kv_cache::state_v2_read_payload_and_ins
         uint32_t count;
         uint32_t v_element;
         bool key;
-        std::vector<uint8_t> data;
+        llama_io_read_payload data;
     };
     struct tail_chunk {
         uint32_t layer;
         uint32_t payload;
         bool key;
-        std::vector<uint8_t> data;
+        llama_io_read_payload data;
     };
     const bool on_device = (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) != 0;
     const bool self_contained = (flags & LLAMA_STATE_SEQ_FLAGS_SELF_CONTAINED) != 0;
@@ -5184,8 +5184,7 @@ std::vector<std::vector<uint32_t>> llama_kv_cache::state_v2_read_payload_and_ins
                 uint32_t ordinal = 0;
                 for (uint32_t run : stream.payload_runs) {
                     body_chunk chunk { s, l, ordinal, run, 0, true, {} };
-                    chunk.data.resize(checked_bytes(manifest.body_layers[l].k_row, run));
-                    io.read(chunk.data.data(), chunk.data.size());
+                    chunk.data = io.read_payload(checked_bytes(manifest.body_layers[l].k_row, run));
                     body_chunks.push_back(std::move(chunk));
                     ordinal += run;
                 }
@@ -5198,8 +5197,7 @@ std::vector<std::vector<uint32_t>> llama_kv_cache::state_v2_read_payload_and_ins
                     uint32_t ordinal = 0;
                     for (uint32_t run : stream.payload_runs) {
                         body_chunk chunk { s, l, ordinal, run, 0, false, {} };
-                        chunk.data.resize(checked_bytes(manifest.body_layers[l].v_unit, run));
-                        io.read(chunk.data.data(), chunk.data.size());
+                        chunk.data = io.read_payload(checked_bytes(manifest.body_layers[l].v_unit, run));
                         body_chunks.push_back(std::move(chunk));
                         ordinal += run;
                     }
@@ -5213,8 +5211,7 @@ std::vector<std::vector<uint32_t>> llama_kv_cache::state_v2_read_payload_and_ins
                         uint32_t ordinal = 0;
                         for (uint32_t run : stream.payload_runs) {
                             body_chunk chunk { s, l, ordinal, run, j, false, {} };
-                            chunk.data.resize(checked_bytes(manifest.body_layers[l].v_unit, run));
-                            io.read(chunk.data.data(), chunk.data.size());
+                            chunk.data = io.read_payload(checked_bytes(manifest.body_layers[l].v_unit, run));
                             body_chunks.push_back(std::move(chunk));
                             ordinal += run;
                         }
@@ -5233,14 +5230,12 @@ std::vector<std::vector<uint32_t>> llama_kv_cache::state_v2_read_payload_and_ins
             for (uint32_t payload = 0; payload < manifest.tail_payload_count; ++payload) {
                 if (manifest.tail_layers[l].has_k) {
                     tail_chunk chunk { l, payload, true, {} };
-                    chunk.data.resize(size_t(manifest.tail_layers[l].k_row));
-                    io.read(chunk.data.data(), chunk.data.size());
+                    chunk.data = io.read_payload(size_t(manifest.tail_layers[l].k_row));
                     tail_chunks.push_back(std::move(chunk));
                 }
                 if (manifest.tail_layers[l].has_v) {
                     tail_chunk chunk { l, payload, false, {} };
-                    chunk.data.resize(size_t(manifest.tail_layers[l].v_row));
-                    io.read(chunk.data.data(), chunk.data.size());
+                    chunk.data = io.read_payload(size_t(manifest.tail_layers[l].v_row));
                     tail_chunks.push_back(std::move(chunk));
                 }
             }
@@ -5556,7 +5551,7 @@ std::vector<std::vector<uint32_t>> llama_kv_cache::state_v2_read_payload_and_ins
             const size_t unit = chunk.key ? manifest.body_layers[chunk.layer].k_row :
                     manifest.body_layers[chunk.layer].v_unit;
             for (uint32_t i = 0; i < chunk.count; ++i) {
-                io.stage_tensor_set(body_tensor(chunk), chunk.data.data() + size_t(i)*unit,
+                io.stage_tensor_payload(body_tensor(chunk), chunk.data, size_t(i)*unit,
                         body_offset(chunk, i), unit);
             }
         }
@@ -5661,7 +5656,7 @@ std::vector<std::vector<uint32_t>> llama_kv_cache::state_v2_read_payload_and_ins
                     manifest.tail_layers[chunk.layer].v_row;
             ggml_tensor * tensor = chunk.key ? layers[chunk.layer].k_tail : layers[chunk.layer].v_tail;
             for (int32_t slot : destinations) {
-                io.stage_tensor_set(tensor, chunk.data.data(), size_t(slot)*row, row);
+                io.stage_tensor_payload(tensor, chunk.data, 0, size_t(slot)*row, row);
             }
         }
     } else {

@@ -375,10 +375,7 @@ void read_kvarn_swa_records(
         io.read_tensor(tensor, 0, saved_size);
         return;
     }
-    std::vector<uint8_t> saved(saved_size);
-    if (!saved.empty()) {
-        io.read(saved.data(), saved.size());
-    }
+    const auto saved = io.read_payload(size_t(saved_size));
     io.stage_tensor_clear(tensor, 0, ggml_nbytes(tensor));
     if (saved_pos_max < llama_pos(KVAR_N_GROUP - 1)) {
         return;
@@ -390,11 +387,9 @@ void read_kvarn_swa_records(
     for (int64_t group = first_current; group <= last_complete; ++group) {
         const uint32_t src = uint32_t(group % saved_groups);
         const uint32_t dst = uint32_t(group % current_groups);
-        io.stage_tensor_set(
-                tensor,
-                saved.data() + size_t(src)*group_bytes,
-                size_t(dst)*group_bytes,
-                group_bytes);
+        io.stage_tensor_payload(
+                tensor, saved, size_t(src)*group_bytes,
+                size_t(dst)*group_bytes, group_bytes);
     }
 }
 

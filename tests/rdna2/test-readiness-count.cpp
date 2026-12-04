@@ -48,13 +48,13 @@ int main(int argc,char **argv) {
     // Callback reacquires registry mutex: no readiness mutex can be held by wait.
     now=fallback.deadline-25;CHECK(wait_until(fallback,clock,sleep,[](){return false;},[&](){return state.current(name,fallback);})==outcome::ready);
     CHECK(server_auto_ssd::ram_reserve==2560ull*1024*1024);
-    CHECK(server_auto_ssd::admit(1024*1024,2561ull*1024*1024));
-    CHECK(!server_auto_ssd::admit(1024*1024,2561ull*1024*1024-1));
+    CHECK(server_auto_ssd::admit(1024*1024,server_auto_ssd::ram_reserve+server_auto_ssd::stream_workspace));
+    CHECK(!server_auto_ssd::admit(1024*1024,server_auto_ssd::ram_reserve+server_auto_ssd::stream_workspace-1));
     constexpr uint64_t payload=512ull*1024*1024;
-    const auto before=server_auto_ssd::ram_reserve+payload;
+    const auto before=server_auto_ssd::ram_reserve+server_auto_ssd::stream_workspace;
     CHECK(server_auto_ssd::admit(payload,before));
-    CHECK(!server_auto_ssd::admit(payload,before-payload));
-    CHECK(server_auto_ssd::post_save_admit(before-payload));
+    CHECK(!server_auto_ssd::admit(payload,before-server_auto_ssd::stream_workspace));
+    CHECK(server_auto_ssd::post_save_admit(before-server_auto_ssd::stream_workspace));
     CHECK(!server_auto_ssd::post_save_admit(server_auto_ssd::ram_reserve-1));
     CHECK(server_auto_ssd::saved_size_matches(payload,payload,payload+8));
     CHECK(!server_auto_ssd::saved_size_matches(payload-1,payload,payload+8));

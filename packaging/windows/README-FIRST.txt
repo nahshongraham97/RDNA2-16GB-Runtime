@@ -59,11 +59,16 @@ Stable system/persona/skill/tool prefixes are computed and saved automatically
 on the first eligible request. Later processes restore matching prefixes;
 changed user suffix tokens still need processing. The chat UI distinguishes
 cache enabled from an actual reported SSD hit. See docs/app-integration.md.
-Version 0.1.3 permits up to 12 GB (12000000000 bytes) per serialized KV-state
-snapshot, within the existing 34.36 GB total owned-cache budget. RAM admission
-is unchanged and may refuse large snapshots. This is not a raw document upload
-limit or an increase in model context. A changed runtime identity triggers a
-fresh cache build. Full 12 GB snapshot restores have not been benchmarked.
+Version 0.1.4 streams serialized KV state in chunks of at most 8 MiB, with
+separate bounded metadata/staging costs. Up to 12 GB (12000000000 bytes) per
+snapshot is permitted within the 34.36 GB steady owned-cache budget. A 12 GB
+snapshot does not require a 12 GB RAM payload buffer. Workspace and resource
+admission still apply. A fresh 100k/200k user prompt still prefills all new
+tokens after the matching cached setup. Oversized/refused cache operations
+fall back to a smaller valid prefix or normal prefill without dropping prompt
+tokens. Context/GPU allocation failures remain separate. The new core/server
+identities require a ONE-TIME FRESH PREFIX CACHE BUILD. No full 12 GB stress
+test or new model benchmark is claimed. See docs/ssd-streaming.md.
 The exact command is saved in user-data/last-launch-arguments.json. A scoped
 runtime-only environment snapshot is in last-launch-environment.json. These
 contain no API tokens; paths remain private to this local installation.

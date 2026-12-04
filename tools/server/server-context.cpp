@@ -3520,6 +3520,7 @@ private:
 
     bool auto_ssd_restore_empty(server_slot &slot,const server_task &task,bool selected_empty) noexcept {
         bool commit_started=false;
+        std::string miss_reason="no matching valid SSD prefix";
         try {
             const char *off=std::getenv("MSTY_AUTO_SSD_CACHE_DISABLED");
             if((off && std::string(off)=="1") || auto_ssd_targets.empty() || task.type!=SERVER_TASK_TYPE_COMPLETION || !task.params.cache_prompt || task.is_child() || task.is_parent() || task.is_stateless() || params_base.n_parallel!=1 || spec || ctx_dft || params_base.n_ctx_checkpoints!=0 || !task.params.lora.empty() || !params_base.lora_adapters.empty())return false;
@@ -3527,12 +3528,13 @@ private:
             if(auto_ssd_restore_task==task.id){if(!selected_empty || !auto_ssd_restore_committed || auto_ssd_restore_retry)return false;auto_ssd_restore_retry=true;}
             else{auto_ssd_restore_task=task.id;auto_ssd_restore_committed=false;auto_ssd_restore_retry=false;}
             server_auto_ssd::lock owned(auto_ssd.dir/"auto-v3.lock");if(!owned)return false;
-            struct candidate {std::string kind,hash;size_t tokens=0,keep=0;bool checked=false;llama_tokens packed;};std::vector<candidate> candidates;
+            struct candidate {std::string kind,hash;size_t tokens=0,keep=0;bool checked=false;};std::vector<candidate> candidates;
             const bool dense=!llama_model_is_recurrent(model_tgt) && !llama_model_is_hybrid(model_tgt);
             auto read_tokens=[&](server_auto_ssd::policy &cache,llama_tokens &packed,server_tokens &decoded)->bool {
                 size_t count=0;const auto filebytes=std::filesystem::file_size(cache.state);
-                if(!llama_state_seq_load_file(ctx_tgt,cache.state.u8string().c_str(),slot.id,nullptr,0,&count) || count>filebytes/sizeof(llama_token))return false;
-                if(filebytes>server_auto_ssd::max_file_limit || server_auto_ssd::available_ram()<filebytes+2*uint64_t(count)*sizeof(llama_token)+server_auto_ssd::ram_reserve)return false;
+                if(!llama_state_seq_load_file(ctx_tgt,cache.state.u8string().c_str(),slot.id,nullptr,0,&count) || count>filebytes/sizeof(llama_token)){miss_reason="invalid snapshot token header";return false;}
+                if(count>server_auto_ssd::max_token_envelope_bytes/sizeof(llama_token)){miss_reason="snapshot token envelope exceeds bounded metadata workspace";return false;}
+                if(const auto refused=server_auto_ssd::admission_reason(filebytes,server_auto_ssd::available_ram(),server_auto_ssd::process_ram())){miss_reason=refused;return false;}
                 packed.resize(std::max<size_t>(1,count));std::ifstream f(cache.state,std::ios::binary);f.seekg(12);f.read(reinterpret_cast<char*>(packed.data()),std::streamsize(count*sizeof(llama_token)));if(!f)return false;
                 decoded=server_tokens::deserialize(packed,mctx!=nullptr);return decoded.size()>0;
             };
@@ -3540,26 +3542,28 @@ private:
                 const auto m=server_auto_ssd::read_json(cache.manifest);const auto count=m.at("tokens").get<size_t>();
                 if(m.at("schema")!=3 || m.at("fingerprint")!=auto_ssd.fingerprint || m.at("kind")!=kind || m.at("prefix_mode")!=server_auto_ssd::prefix_mode || count==0 || count>server_auto_ssd::max_prefix_count)continue;
                 std::string hash;
-                if(count<task.tokens.size() && auto_ssd_prefix_hash(task.tokens,count,hash) && m.at("prefix_sha256")==hash){candidates.push_back({kind,hash,count,count,false,{}});continue;}
+                if(count<task.tokens.size() && auto_ssd_prefix_hash(task.tokens,count,hash) && m.at("prefix_sha256")==hash){candidates.push_back({kind,hash,count,count,false});continue;}
                 // Dense caches may reuse a causal LCP after an edit. Recurrent caches never take this path.
                 if(!dense || kind.rfind("checkpoint_",0)==0)continue;
-                server_auto_ssd::json verified;std::string reason;if(!cache.cached_metadata(verified,reason))continue;
-                candidate c;c.kind=kind;c.tokens=count;c.hash=m.at("prefix_sha256").get<std::string>();server_tokens decoded;
-                if(!read_tokens(cache,c.packed,decoded) || decoded.size()!=count)continue;
+                server_auto_ssd::json verified;std::string reason;if(!cache.cached_metadata(verified,reason)){miss_reason=reason;continue;}
+                candidate c;c.kind=kind;c.tokens=count;c.hash=m.at("prefix_sha256").get<std::string>();server_tokens decoded;llama_tokens packed;
+                if(!read_tokens(cache,packed,decoded) || decoded.size()!=count)continue;
                 const size_t lcp=std::min(decoded.get_common_prefix(task.tokens),task.tokens.size()-1);const size_t align=std::max<int32_t>(1,prompt_reuse_alignment());
-                c.keep=server_auto_ssd::safe_lcp_keep(lcp,task.tokens.size(),align,dense);if(c.keep==0)continue;c.checked=true;candidates.push_back(std::move(c));
-            }catch(...){}
+                c.keep=server_auto_ssd::safe_lcp_keep(lcp,task.tokens.size(),align,dense);if(c.keep==0)continue;
+                // Keep only a descriptor per candidate, never twelve retained token envelopes.
+                c.checked=true;candidates.push_back(std::move(c));
+            }catch(const std::exception&e){miss_reason=e.what();}
             std::sort(candidates.begin(),candidates.end(),[](const auto&a,const auto&c){return a.keep>c.keep;});
             for(auto &candidate:candidates){
                 auto &cache=auto_ssd_caches.at(candidate.kind);server_auto_ssd::json metadata;std::string reason;
-                if(!candidate.checked && !cache.cached_metadata(metadata,reason)){SRV_INF("auto_ssd miss: kind=%s reason=%s\n",cache.kind.c_str(),reason.c_str());continue;}
-                server_tokens restored;
-                if(candidate.packed.empty()){if(!read_tokens(cache,candidate.packed,restored))continue;}else restored=server_tokens::deserialize(candidate.packed,mctx!=nullptr);
+                if(!candidate.checked && !cache.cached_metadata(metadata,reason)){miss_reason=reason;continue;}
+                server_tokens restored;llama_tokens packed;
+                if(!read_tokens(cache,packed,restored))continue;
                 if(restored.size()!=candidate.tokens || restored.get_common_prefix(task.tokens)<candidate.keep || candidate.keep>=task.tokens.size())continue;
                 if(!dense && !server_auto_ssd::exact_prefix(task.tokens.size(),restored.size(),restored.get_common_prefix(task.tokens)))continue;
                 size_t nread=0,npacked=0;using restore_ptr=std::unique_ptr<llama_state_seq_restore_plan,decltype(&llama_state_seq_restore_plan_free)>;const auto start=ggml_time_us();
-                restore_ptr plan(llama_state_seq_prepare_file(ctx_tgt,cache.state.u8string().c_str(),slot.id,candidate.packed.data(),candidate.packed.size(),&npacked,&nread),llama_state_seq_restore_plan_free);
-                if(!plan || npacked!=candidate.packed.size() || !restored.validate(ctx_tgt))continue;
+                restore_ptr plan(llama_state_seq_prepare_file(ctx_tgt,cache.state.u8string().c_str(),slot.id,packed.data(),packed.size(),&npacked,&nread),llama_state_seq_restore_plan_free);
+                if(!plan || npacked!=packed.size() || !restored.validate(ctx_tgt)){miss_reason="native snapshot validation failed";continue;}
                 commit_started=true;if(llama_state_seq_restore_plan_commit(plan.get())!=nread)throw std::runtime_error("native prefix commit failed");
                 if(candidate.keep<candidate.tokens){
                     auto *memory=llama_get_memory(ctx_tgt);
@@ -3571,17 +3575,32 @@ private:
                 slot.prompt.tokens=std::move(restored);slot.prompt_cache_source="ssd";slot.prompt_cache_reason=candidate.keep<candidate.tokens?"causal_lcp_ssd_restored":"full_pre_prompt_restored";
                 cache.last_capture=candidate.hash;auto_ssd_restore_committed=true;
                 for(auto &x:auto_ssd_targets)if(x.kind==cache.kind && x.hash==candidate.hash)x.pending=false;
-                SRV_INF("auto_ssd restored: model=%s kind=%s tokens=%zu saved_tokens=%zu dependent_suffix=%zu bytes=%zu ms=%.3f\n",cache.model_id.c_str(),cache.kind.c_str(),candidate.keep,candidate.tokens,task.tokens.size()-candidate.keep,nread,(ggml_time_us()-start)/1000.0);return true;
+                SRV_INF("auto_ssd restored: model=%s kind=%s tokens=%zu saved_tokens=%zu requested_tokens=%zu new_tokens=%zu bytes=%zu ms=%.3f\n",cache.model_id.c_str(),cache.kind.c_str(),candidate.keep,candidate.tokens,task.tokens.size(),server_auto_ssd::uncached_tokens(task.tokens.size(),candidate.keep),nread,(ggml_time_us()-start)/1000.0);return true;
             }
+            SRV_INF("auto_ssd miss: requested_tokens=%zu reused_tokens=0 new_tokens=%zu reason=%s; falling back to standard prefill (full input preserved)\n",task.tokens.size(),task.tokens.size(),miss_reason.c_str());
             return false;
         }catch(const std::exception&e){
             if(commit_started){auto *memory=llama_get_memory(ctx_tgt);if(!llama_memory_seq_rm(memory,slot.id,-1,-1)){llama_memory_clear(memory,true);llama_synchronize(ctx_tgt);auto_ssd.disable();}slot.prompt_reset_after_memory_clear();}
-            SRV_WRN("auto_ssd restore skipped: %s\n",e.what());return false;
+            SRV_WRN("auto_ssd restore skipped: requested_tokens=%zu reused_tokens=0 new_tokens=%zu reason=%s; falling back to standard prefill (full input preserved)\n",task.tokens.size(),task.tokens.size(),e.what());return false;
         }
     }
 
     bool auto_ssd_boundary_reached(size_t count) const {
         if(!auto_ssd.enabled)return false;for(const auto &x:auto_ssd_targets)if(server_auto_ssd::should_split(x.pending,count,x.tokens))return true;return false;
+    }
+
+    bool auto_ssd_envelope_fits(const server_tokens &tokens) const {
+        const uint64_t limit=server_auto_ssd::max_token_envelope_bytes;
+        uint64_t bytes=19+uint64_t(tokens.size())*sizeof(llama_token); // Header plus final padding.
+        if(bytes>limit)return false;
+        for(size_t i=0;i<tokens.size();){
+            if(tokens[i]!=LLAMA_TOKEN_NULL){++i;continue;}
+            const auto &chunk=tokens.find_chunk(i);if(!chunk)return false;
+            const auto n=mtmd_input_chunk_get_n_tokens(chunk.get());size_t payload=0;
+            if(!n || n>tokens.size()-i || mtmd_input_chunk_save(chunk.get(),nullptr,0,&payload)!=0 || !payload || bytes>limit-8 || payload>limit-bytes-8)return false;
+            bytes+=8+payload;i+=n;
+        }
+        return true;
     }
 
     void auto_ssd_capture_prefix() noexcept {
@@ -3592,13 +3611,16 @@ private:
             try {
                 if(llama_memory_seq_pos_max(llama_get_memory(ctx_tgt),slot.id)!=slot.prompt.tokens.pos_next()-1)throw std::runtime_error("full prefix was not evaluated exactly");
                 std::string hash;if(!auto_ssd_prefix_hash(slot.prompt.tokens,target.tokens,hash) || hash!=target.hash)throw std::runtime_error("prefix identity changed");
+                if(const auto refused=server_auto_ssd::admission_reason(1,server_auto_ssd::available_ram(),server_auto_ssd::process_ram()))throw std::runtime_error(refused);
+                if(!auto_ssd_envelope_fits(slot.prompt.tokens))throw std::runtime_error("token envelope exceeds bounded metadata workspace");
                 const auto packed=slot.prompt.tokens.serialize();llama_tokens packed_tokens(packed.size()/sizeof(llama_token));std::memcpy(packed_tokens.data(),packed.data(),packed.size());
                 auto roundtrip=server_tokens::deserialize(packed_tokens,mctx!=nullptr);if(roundtrip.size()!=target.tokens || roundtrip.get_common_prefix(slot.prompt.tokens)!=target.tokens)throw std::runtime_error("prefix envelope roundtrip failed");
                 const auto payload=llama_state_seq_get_size_ext(ctx_tgt,slot.id,LLAMA_STATE_SEQ_FLAGS_NONE);if(payload==0)throw std::runtime_error("prefix state is not serializable");
                 const uint64_t estimate=uint64_t(payload)+packed.size()+12;auto &cache=auto_ssd_caches.at(target.kind);std::string reason;const auto start=ggml_time_us();
-                cache.publish(estimate,hash,target.tokens,auto_ssd_tool_hash,[&](const std::filesystem::path &file){return llama_state_seq_save_file(ctx_tgt,file.u8string().c_str(),slot.id,packed_tokens.data(),packed_tokens.size());},reason);
+                const bool saved=cache.publish(estimate,hash,target.tokens,auto_ssd_tool_hash,[&](const std::filesystem::path &file){return llama_state_seq_save_file(ctx_tgt,file.u8string().c_str(),slot.id,packed_tokens.data(),packed_tokens.size());},reason);
                 SRV_INF("auto_ssd capture: model=%s kind=%s tokens=%zu estimated=%" PRIu64 " result=%s ms=%.3f\n",cache.model_id.c_str(),cache.kind.c_str(),target.tokens,estimate,reason.c_str(),(ggml_time_us()-start)/1000.0);
-            }catch(const std::exception&e){SRV_WRN("auto_ssd capture skipped: kind=%s reason=%s\n",target.kind.c_str(),e.what());}
+                if(!saved)SRV_WRN("auto_ssd save skipped: kind=%s reason=%s; continuing standard prefill with full prompt and previous snapshots preserved\n",target.kind.c_str(),reason.c_str());
+            }catch(const std::exception&e){SRV_WRN("auto_ssd capture skipped: kind=%s reason=%s; continuing standard prefill with full prompt and previous snapshots preserved\n",target.kind.c_str(),e.what());}
         }
     }
 

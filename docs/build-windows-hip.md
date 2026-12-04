@@ -1,10 +1,16 @@
 # Windows HIP build provenance
 
-## v0.1.3 SSD snapshot ceiling
+## v0.1.4 bounded streaming SSD state
 
-The per-file serialized KV snapshot ceiling is now **12 GB** (12,000,000,000 bytes), raised from the measured build's 0.81 GB ceiling. The server implementation was rebuilt in an isolated source overlay by recompiling `server-context.cpp` and `server-models.cpp` and relinking against the existing qualified objects/libraries. HIP, common and core DLLs remain unchanged. One build job, eight logical processors, BelowNormal priority and a 2.68 GB available-RAM floor were used. Fifteen CPU-only cap and RAM-admission boundary checks passed; no app or model was launched. [Build receipt](rdna2/windows-release/cache-cap-build.json).
+The core file-state reader/writer now uses at most 8 MiB transfer chunks instead of retaining the serialized snapshot payload in RAM. The reader retains bounded operation/token metadata and stages required additional payload on disk; preparation validates state structure before commit. Server admission accounts for bounded workspace and operating reserve instead of requiring free RAM equal to the file length. The 12 GB per-file ceiling, atomic publication, payload hashing and causal-prefix checks remain enforced.
 
-The whole-payload RAM admission requirement is retained. A 12 GB disk ceiling does not mean a 12 GB snapshot can be restored within the launcher's 6.44 GB RAM limit: unsafe saves/restores are refused. The limit is serialized KV state, not a source-file upload allowance or an increase in context. Runtime identities change with the DLL, so older snapshots fail identity matching and are rebuilt normally; their identity checks are not bypassed. This release has no new inference or full-size snapshot benchmark.
+This change requires rebuilding core state-I/O translation units plus the server context/models translation units. The isolated build retains the qualified HIP/common modules and other existing objects. Build output and receipts identify the current DLLs; a clean unified reproducible build is not claimed. The launcher uses eight threads, the existing 6144 MiB owned-RAM limit (6 GiB; 6.44 GB) and a 2 GiB free-system-RAM target. **New core/server module identities require a one-time cache rebuild.** No full 12 GB snapshot stress test, model rerun or new performance benchmark is claimed. See [long-prompt and fallback behavior](ssd-streaming.md).
+
+## Historical v0.1.3 SSD snapshot ceiling
+
+Version 0.1.3 raised the per-file serialized KV snapshot ceiling from the measured build's 0.81 GB to **12 GB** (12,000,000,000 bytes). The server implementation was rebuilt in an isolated source overlay by recompiling `server-context.cpp` and `server-models.cpp` and relinking against the existing qualified objects/libraries. HIP, common and core DLLs remained unchanged. One build job, eight logical processors, BelowNormal priority and a 2.68 GB available-RAM floor were used. Fifteen CPU-only cap and RAM-admission boundary checks passed; no app or model was launched. [Build receipt](rdna2/windows-release/cache-cap-build.json).
+
+That version retained the whole-payload RAM admission requirement. A 12 GB disk ceiling did not mean a 12 GB snapshot could be restored within the launcher's 6.44 GB RAM limit: unsafe saves/restores were refused. The limit was serialized KV state, not a source-file upload allowance or an increase in context. Runtime identities changed with the DLL, requiring normal cache rebuilding; identity checks were not bypassed. That release had no new inference or full-size snapshot benchmark.
 
 ## v0.1.2 portable cache paths
 
@@ -72,7 +78,7 @@ The following argument values are transcribed from the successful configure scri
 
 The effective cache also recorded `GGML_HIP_NO_VMM=ON`, `GGML_CUDA_FA=ON` and `HIP_PLATFORM=amd`. Those came from the configured source/defaults and environment; they are not evidence that unrelated release versions use identical defaults. The HIP backend intentionally shares CUDA-named quantization and attention switches in this source tree.
 
-The final standard-cache change recompiled only `ggml-cuda/fattn.cu`, then linked the existing199-object backend. The older KVarN window implementation had previously required the full HIP backend build. The final opt-in standard route covers q4_0 K with q3_0 or q3_1 V, D256/GQA4 and3–16 query rows on the reviewed RDNA2 path. Query rows1–2 retain the original direct quantized decode path. Its scratch chunk is1024, not the earlier unqualified4096 experiment.
+The final standard-cache change recompiled only `ggml-cuda/fattn.cu`, then linked the existing199-object backend. The older KVarN window implementation had previously required the full HIP backend build. The final opt-in standard route covers q4_0 K with q3_0 or q3_1 V, D256/GQA4 and3â€“16 query rows on the reviewed RDNA2 path. Query rows1â€“2 retain the original direct quantized decode path. Its scratch chunk is1024, not the earlier unqualified4096 experiment.
 
 ## Common and server: recorded separate build
 
