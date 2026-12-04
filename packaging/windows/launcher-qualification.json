@@ -1,14 +1,14 @@
 {
-  "release": "v0.1.5-windows-hip-preview",
+  "release": "v0.1.6-windows-hip-preview",
   "automatic_SSD_enabled": true,
   "policy_generator_included": true,
   "native_binaries_unchanged": false,
   "existing_six_model_save_restore_evidence": "docs/release-evidence/automatic-ssd-evidence.json",
   "earlier_launcher_checks": "launcher-qualification-v0.1.0.json",
-  "new_checks_run": 4,
+  "new_checks_run": 20,
   "new_model_runs": 0,
   "new_policy_launcher_wiring_executed_or_tested": false,
-  "reason": "Actual cache-policy create and replacement exercised under Windows PowerShell 5.1; native binaries unchanged from v0.1.4.",
+  "reason": "Native setup retention guard: smaller different-schema auxiliary requests cannot replace a valid larger setup.",
   "native_path_guard_server_rebuild": true,
   "fixed_drive_or_folder_required": false,
   "storage_resolution": "Writable installation-local user-data, then operating-system per-user data, automatically.",
@@ -22,5 +22,6 @@
   "small_actual_file_io_checks": 13,
   "bounded_admission_checks": 24,
   "massive_snapshot_test_run": false,
-  "prior_v0_1_4_small_checks": 37
+  "prior_v0_1_4_small_checks": 37,
+  "setup_retention_checks_passed": 20
 }

@@ -12,6 +12,8 @@ The launcher keeps **eight CPU threads** and the existing **6 GiB** owned-system
 
 ## Behavior & Limits
 
+- **Auxiliary-request retention (v0.1.6):** a smaller setup with a different tool schema cannot overwrite a valid larger committed setup. Its save callback is skipped and the original manifest/payload stay intact. This protects full-tool setup snapshots from small no-tools title requests. It is a retention rule, not independent storage for every possible setup variant; same-schema edits and larger changed-schema setups can still replace the current setup.
+
 - **100k/200k prompt growth:** reuse only a valid matching setup/history prefix; prefill every remaining token. A changed earlier prefix or an unavailable snapshot can require more recomputation than only the latest message.
 - **File or workspace limit:** skip the refused snapshot, try a smaller eligible prefix or use standard prefill. The complete incoming prompt remains unchanged; the 12 GB file cap never silently drops user tokens.
 - **Context overflow:** the configured 750k context remains a separate limit. Input/output that cannot fit needs the existing context-limit handling; SSD caching does not expand context or introduce cache-driven prompt trimming.

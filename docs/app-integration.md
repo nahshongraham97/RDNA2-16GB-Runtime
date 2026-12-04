@@ -1,4 +1,4 @@
-# RDNA2 Runtime v0.1.5 — application guides
+# RDNA2 Runtime v0.1.6 — application guides
 
 **Target hardware: compatible 16 GB RDNA 2 GPUs. Benchmark hardware: RX 6800 XT.** The current `gfx1030` download targets the RX 6800 / 6800 XT / 6900 XT / 6950 XT architecture. There is no RX 6800 XT model-name gate. Use a matching runtime/kernel/library build for another GPU architecture.
 
@@ -6,7 +6,7 @@ This guide connects a client to **this fork's server**, preserving its selected 
 
 ## Universal setup
 
-1. Extract the complete [v0.1.5 Windows HIP ZIP](https://github.com/nahshongraham97/RDNA2-16GB-Runtime/releases/tag/v0.1.5-windows-hip-preview) to a folder on any Windows drive; an SSD is recommended. Models and projectors may also be on any Windows drive. Keep `bin`, `.kpack`, `webui`, `presets` and the launcher together. The launcher automatically selects writable user data and cache: first beside the installation, then under the per-user operating-system LocalApplicationData directory, then its temporary directory if necessary. No fixed drive or installation folder is required. Temporary storage may be cleaned by the operating system. Install the [Microsoft Visual C++ x64 runtime](https://aka.ms/vs/17/release/vc_redist.x64.exe) if missing. No native build toolchain, Python or separate ROCm SDK is required.
+1. Extract the complete [v0.1.6 Windows HIP ZIP](https://github.com/nahshongraham97/RDNA2-16GB-Runtime/releases/tag/v0.1.6-windows-hip-preview) to a folder on any Windows drive; an SSD is recommended. Models and projectors may also be on any Windows drive. Keep `bin`, `.kpack`, `webui`, `presets` and the launcher together. The launcher automatically selects writable user data and cache: first beside the installation, then under the per-user operating-system LocalApplicationData directory, then its temporary directory if necessary. No fixed drive or installation folder is required. Temporary storage may be cleaned by the operating system. Install the [Microsoft Visual C++ x64 runtime](https://aka.ms/vs/17/release/vc_redist.x64.exe) if missing. No native build toolchain, Python or separate ROCm SDK is required.
 2. Run `Start-RDNA2.cmd`. Supply the exact GGUF file and matching projector for a vision preset during first setup. GLM additionally needs the compatible external chat template described by the preset; it is not bundled. The launcher remembers file locations.
 3. Select one of the six presets. Wait for the launcher to report readiness. Keep its window open: it supervises the server and applies the CPU/RAM safeguards.
 4. Copy the **actual API URL and model ID printed by the launcher**. The preferred base URL is `http://127.0.0.1:8080/v1`; an occupied port can change it. Use the exact model ID printed by the launcher and returned by discovery; do not infer an alias from a display name or local filename. Do not append `/v1` twice.

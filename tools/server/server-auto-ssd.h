@@ -199,6 +199,18 @@ struct policy {
   if(!enabled || tokens==0 || tokens>max_prefix_count || !hex64(prefix) || !hex64(tools)){reason="save metadata refused";return false;}
   if(const auto refused=admission_reason(estimated,available_ram(),process_ram())){reason=refused;return false;}
   lock owned(dir/"auto-v3.lock");if(!owned){reason="cache I/O busy";return false;}
+  // Auxiliary requests (for example title generation without tools) must not
+  // evict a larger complete setup belonging to the user's full tool schema.
+  // Inspect the committed manifest while holding the publication lock: a
+  // policy object's in-memory state may still refer to an older generation.
+  if(kind=="setup") {
+   json committed;std::string ignored;
+   if(cached_metadata(committed,ignored) && committed.at("tokens").get<uint64_t>()>tokens &&
+      committed.at("tool_schema_sha256")!=tools) {
+    reason="retained larger complete setup; smaller different-tool-schema request was not published";
+    return false;
+   }
+  }
   const auto tmp=dir/"auto-v3.pending.bin";const auto meta_tmp=dir/"auto-v3.pending.json";
   const auto previous=state;fs::path generation;bool published=false,created=false;
   try{
