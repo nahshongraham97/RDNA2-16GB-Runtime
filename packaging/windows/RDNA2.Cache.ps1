@@ -230,7 +230,7 @@ function New-Rdna2CachePolicy {
   # The native exact-six admission guard reads all IDs but verifies file/config
   # facts only for the selected matching model path. Empty-path placeholders can
   # never match a canonical model path and never authorize another local file.
-  $policy=@{schema=[int64]3;prefix_mode='incremental_pre_prompt_v1';cache_dir=$cache;max_file_bytes=[int64]805306368;reserve_ram_bytes=[int64]2684354560;max_total_bytes=[int64]34359738368;entries=$entries}
+  $policy=@{schema=[int64]3;prefix_mode='incremental_pre_prompt_v1';cache_dir=$cache;max_file_bytes=[int64]12000000000;reserve_ram_bytes=[int64]2684354560;max_total_bytes=[int64]34359738368;entries=$entries}
   Write-Rdna2CacheAtomic $PolicyPath (ConvertTo-Rdna2CacheJson $policy)
   $selected=@($entries|Where-Object{$_.model_id -ceq $id})[0]
   return [pscustomobject]@{Enabled=$true;PolicyPath=$PolicyPath;CacheDirectory=$cache;Fingerprint=$selected.fingerprint;Environment=@{MSTY_AUTO_SSD_CACHE_DISABLED='0';MSTY_AUTO_SSD_CACHE_POLICY=$PolicyPath};Reason='Native incremental SSD prefix caching enabled; resource/identity/prefix refusals use normal prefill';Schema=3;SelectedModelId=$id;InactiveModelEntries=5}

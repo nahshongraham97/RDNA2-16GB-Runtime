@@ -121,7 +121,7 @@
   "restrictions_retained": [
     "Native automatic SSD policy remains Windows/D-drive-only",
     "Exact original-seven or retained-six approved model-ID policy sets remain enforced",
-    "Per-file 768MiB/global32GiB limits; 2560MiB admission reserve retained",
+    "Measured implementation: per-file 768MiB/global32GiB limits; 2560MiB admission reserve retained. v0.1.3 raises the file ceiling to 12000000000 bytes with reserve and global budget unchanged; not a new inference qualification.",
     "Prefix mode incremental_pre_prompt_v1/schema3 and actual token provenance retained",
     "No public performance claim for a fully populated750k context"
   ]

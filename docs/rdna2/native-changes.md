@@ -55,6 +55,7 @@ The deployed native automatic-cache code is **not generalized** in this export:
 - The opt-in policy uses `MSTY_AUTO_SSD_CACHE_POLICY`; process-only
   `MSTY_AUTO_SSD_CACHE_DISABLED=1` takes precedence. No policy containing local
   model paths, credentials or runtime-file facts is distributed here.
+- The measured implementation used the limits below. Version 0.1.3 raises the per-snapshot ceiling to **12 GB** (12,000,000,000 bytes), retaining the **34.36 GB** total budget and **2.68 GB** available-RAM reserve beyond the payload. This does not enlarge the model context or waive RAM admission; full 12 GB snapshots have not been benchmarked.
 - Schema 3 / `incremental_pre_prompt_v1` permits up to twelve owned snapshots per
   model, a 768 MiB per-file limit, a 32 GiB steady managed-cache limit and one
   bounded transient generation. Snapshot admission requires the estimated file

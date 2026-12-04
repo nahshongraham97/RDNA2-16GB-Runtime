@@ -10,9 +10,11 @@ The native runtime follows the upstream MIT license; retain upstream notices and
 
 ## Prebuilt Windows HIP preview
 
-[Download the Windows gfx1030 release](https://github.com/nahshongraham97/RDNA2-16GB-Runtime/releases/tag/v0.1.2-windows-hip-preview) to run without compiling. Extract the whole ZIP to a folder on any Windows drive, install the Microsoft VC++ x64 runtime if missing, and double-click **Start-RDNA2.cmd**. Choose a preset and locate your exact model/projector files on any Windows drive; GLM also requires its external compatible Jinja adapter. Paths are remembered locally. The package includes six presets, HIP dependencies, a local text/vision chat interface and an eight-thread launcher with sampled RAM supervision.
+[Download the Windows gfx1030 release](https://github.com/nahshongraham97/RDNA2-16GB-Runtime/releases/tag/v0.1.3-windows-hip-preview) to run without compiling. Extract the whole ZIP to a folder on any Windows drive, install the Microsoft VC++ x64 runtime if missing, and double-click **Start-RDNA2.cmd**. Choose a preset and locate your exact model/projector files on any Windows drive; GLM also requires its external compatible Jinja adapter. Paths are remembered locally. The package includes six presets, HIP dependencies, a local text/vision chat interface and an eight-thread launcher with sampled RAM supervision.
 
 **Automatic SSD save/restore is enabled for all six presets.** The launcher generates the selected model's local identity policy automatically and keeps cache files in writable user data beside the installation, with an automatic per-user LocalAppData fallback when needed. No fixed drive or manual cache command is required. The native server derives and caches eligible setup/history prefixes from ordinary OpenAI Chat Completions requests; no app-specific client fields or Msty files are needed. The twelve accepted six-model cache cases are reused evidence. Version 0.1.2 rebuilds the server implementation to remove the fixed-drive restriction; HIP, common and core modules retain their previous identities. The changed server DLL and portable wiring were not subjected to new model runs or tests at the user's request. [Quick start, prerequisites and provenance](docs/prebuilt-windows.md) · [App-by-app and universal connection guide](docs/app-integration.md).
+
+**Version 0.1.3 SSD cache capacity:** each serialized KV-state snapshot may be up to **12 GB** (12,000,000,000 bytes), within a **34.36 GB** total owned-cache budget. Existing RAM admission and launcher safeguards still apply. This is not a raw upload limit or an extension of the model's context: client-ingested code and documents must fit the token budget. The published benchmarks used the earlier 0.81 GB snapshot ceiling; full 12 GB snapshots have not been benchmarked.
 
 ## Achieved results with the custom SSD implementation
 
@@ -20,7 +22,7 @@ The custom server-side automatic SSD implementation successfully restored **28,4
 
 [Achieved token metrics and request times](docs/achieved-results.md) · [Performance interpretation and resources](docs/performance-notes.md) · [Correct hardware facts](docs/hardware-facts.md) · [App-specific and universal guides](docs/app-integration.md)
 
-The measurements predate the portable launcher/path update; v0.1.2 retains the cache implementation with a server rebuild removing path restrictions. No new inference qualification is claimed for that rebuild.
+The measurements predate the portable launcher/path update. Version 0.1.2 removed fixed-drive restrictions; version 0.1.3 raises the per-snapshot ceiling to 12 GB while retaining RAM admission. Neither update is a new inference qualification or a full 12 GB snapshot benchmark.
 
 ## What is measured
 

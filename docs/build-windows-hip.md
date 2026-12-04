@@ -1,5 +1,11 @@
 # Windows HIP build provenance
 
+## v0.1.3 SSD snapshot ceiling
+
+The per-file serialized KV snapshot ceiling is now **12 GB** (12,000,000,000 bytes), raised from the measured build's 0.81 GB ceiling. The server implementation was rebuilt in an isolated source overlay by recompiling `server-context.cpp` and `server-models.cpp` and relinking against the existing qualified objects/libraries. HIP, common and core DLLs remain unchanged. One build job, eight logical processors, BelowNormal priority and a 2.68 GB available-RAM floor were used. Fifteen CPU-only cap and RAM-admission boundary checks passed; no app or model was launched. [Build receipt](rdna2/windows-release/cache-cap-build.json).
+
+The whole-payload RAM admission requirement is retained. A 12 GB disk ceiling does not mean a 12 GB snapshot can be restored within the launcher's 6.44 GB RAM limit: unsafe saves/restores are refused. The limit is serialized KV state, not a source-file upload allowance or an increase in context. Runtime identities change with the DLL, so older snapshots fail identity matching and are rebuilt normally; their identity checks are not bypassed. This release has no new inference or full-size snapshot benchmark.
+
 ## v0.1.2 portable cache paths
 
 The Windows release now includes a server implementation rebuilt to remove fixed-drive admission checks in `server-auto-ssd.h` and `server-auto-ssd-readiness.h`, plus the arbitrary 90-character cache-directory guard. `server-context.cpp` and `server-models.cpp` were recompiled through the recorded toolchain in an isolated source overlay, then linked with the existing qualified libraries/objects. HIP, common and core DLLs were retained. The build used one job, eight logical processors, BelowNormal priority and an available-RAM reserve. No model runs or runtime checks were performed, following the user's instruction. [Build receipt](rdna2/windows-release/portable-paths-build.json).

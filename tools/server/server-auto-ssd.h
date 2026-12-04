@@ -27,7 +27,8 @@ extern "C" {
 namespace server_auto_ssd {
 using json = nlohmann::json;
 namespace fs = std::filesystem;
-constexpr uint64_t max_file_limit = 768ull*1024*1024;
+// Decimal GB: disk ceiling only; full-payload RAM admission remains enforced.
+constexpr uint64_t max_file_limit = 12000000000ull;
 constexpr uint64_t ram_reserve = 2560ull*1024*1024;
 constexpr size_t max_prefix_count = 750080;
 constexpr const char * prefix_mode = "incremental_pre_prompt_v1";
