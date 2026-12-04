@@ -1,6 +1,6 @@
 # RDNA2 16GB Runtime
 
-Windows HIP runtime work for the **AMD Radeon RX 6800 XT**, with public, privacy-filtered observations for six GGUF models. The tested host had a Ryzen 7 7800X3D, 16 GB system RAM and an eight-thread allowance. No other GPU is qualified by these observations.
+Windows HIP runtime work for the **AMD Radeon RX 6800 XT**, with public, privacy-filtered observations for six GGUF models. The tested host had a Ryzen 7 7800X3D (8 cores / 16 logical processors), 16 GB DDR5 system RAM and an eight-thread allowance. No other GPU is qualified by these observations.
 
 Based on [Anbeeld's BeeLlama.cpp v0.5.1](https://github.com/Anbeeld/beellama.cpp/tree/6e10ebe3a87e712911b7c9e0f9f36d7abd2a3552). The original [upstream README](README.upstream.md), MIT license and author notices are preserved.
 
@@ -11,6 +11,14 @@ The native runtime follows the upstream MIT license; retain upstream notices and
 [Download the Windows gfx1030 release](https://github.com/nahshongraham97/RDNA2-16GB-Runtime/releases/tag/v0.1.2-windows-hip-preview) to run without compiling. Extract the whole ZIP to a folder on any Windows drive, install the Microsoft VC++ x64 runtime if missing, and double-click **Start-RDNA2.cmd**. Choose a preset and locate your exact model/projector files on any Windows drive; GLM also requires its external compatible Jinja adapter. Paths are remembered locally. The package includes six presets, HIP dependencies, a local text/vision chat interface and an eight-thread launcher with sampled RAM supervision.
 
 **Automatic SSD save/restore is enabled for all six presets.** The launcher generates the selected model's local identity policy automatically and keeps cache files in writable user data beside the installation, with an automatic per-user LocalAppData fallback when needed. No fixed drive or manual cache command is required. The native server derives and caches eligible setup/history prefixes from ordinary OpenAI Chat Completions requests; no app-specific client fields or Msty files are needed. The twelve accepted six-model cache cases are reused evidence. Version 0.1.2 rebuilds the server implementation to remove the fixed-drive restriction; HIP, common and core modules retain their previous identities. The changed server DLL and portable wiring were not subjected to new model runs or tests at the user's request. [Quick start, prerequisites and provenance](docs/prebuilt-windows.md) · [App-by-app and universal connection guide](docs/app-integration.md).
+
+## Achieved results with the custom SSD implementation
+
+The custom server-side automatic SSD implementation successfully restored **28,445–35,459 cached tokens**, processed only **39–503 new prompt tokens**, and completed the six accepted restored requests in **4.04–7.78 seconds**. That reused **98.28–99.89%** of input. Initial cache creation is setup cost, rather than the ongoing restored-cache performance. The recorded initial-creation/restored-request time ratios were **8.54–23.65×**, with different suffix/output lengths; these are observed request comparisons rather than GPU-kernel ratios.
+
+[Achieved token metrics and request times](docs/achieved-results.md) · [Performance interpretation and resources](docs/performance-notes.md) · [Correct hardware facts](docs/hardware-facts.md) · [App-specific and universal guides](docs/app-integration.md)
+
+The measurements predate the portable launcher/path update; v0.1.2 retains the cache implementation with a server rebuild removing path restrictions. No new inference qualification is claimed for that rebuild.
 
 ## What is measured
 
