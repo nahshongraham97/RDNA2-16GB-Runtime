@@ -181,9 +181,11 @@ function New-Rdna2CachePolicy {
   $id=[string](Get-Rdna2CacheValue $Preset 'model_id');if($ids -cnotcontains $id){throw 'Model is not one of the six reviewed presets'}
   $rootCanonical=Get-Rdna2CachePath $Root
   if(!$CacheDirectory){$CacheDirectory=Join-Path 'D:\Codex\cache\rdna2' (Get-Rdna2CacheTextHash $rootCanonical).Substring(0,12)}
+  if([IO.Path]::GetPathRoot([IO.Path]::GetFullPath($CacheDirectory)) -ine 'D:\'){throw 'Cache output must be on D:'}
   [IO.Directory]::CreateDirectory($CacheDirectory)|Out-Null;$cache=Get-Rdna2CachePath $CacheDirectory
   if($cache.Length -gt 90){throw 'Native cache directory must be at most90 characters'}
   if(!$PolicyPath){$PolicyPath=Join-Path $Root 'user-data\auto-ssd-policy.json'}
+  if([IO.Path]::GetPathRoot([IO.Path]::GetFullPath($PolicyPath)) -ine 'D:\'){throw 'Cache policy output must be on D:'}
   [IO.Directory]::CreateDirectory((Split-Path -Parent $PolicyPath))|Out-Null
   $policyParent=Get-Rdna2CachePath (Split-Path -Parent $PolicyPath);$PolicyPath=Join-Path $policyParent ([IO.Path]::GetFileName($PolicyPath))
   $locker=[IO.File]::Open(($PolicyPath+'.lock'),[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
