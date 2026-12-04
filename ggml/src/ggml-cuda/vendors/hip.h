@@ -371,20 +371,39 @@ static __device__ __forceinline__ uint32_t ggml_hip_perm(const uint32_t hi, cons
 // DS swizzle mask codes.
 #define GGML_HIP_SWIZZLE_SWAP16      0x401F // XOR16 within each 32-lane group
 
-template <int dpp_ctrl, typename T>
+template <int dpp_ctrl, bool bound_ctrl = true, typename T>
 static __device__ __forceinline__ T ggml_hip_dpp_update(T x) {
     static_assert(sizeof(T) == 4, "DPP updates require 32-bit values");
-    union { T t; int i; } value;
-    value.t = x;
-    value.i = __builtin_amdgcn_update_dpp(value.i, value.i, dpp_ctrl, 0xf, 0xf, true);
-    return value.t;
+    int i;
+    __builtin_memcpy(&i, &x, sizeof(i));
+    i = __builtin_amdgcn_update_dpp(i, i, dpp_ctrl, 0xf, 0xf, bound_ctrl);
+    T out;
+    __builtin_memcpy(&out, &i, sizeof(out));
+    return out;
 }
 
 template <int swizzle_mask, typename T>
 static __device__ __forceinline__ T ggml_hip_swizzle(T x) {
     static_assert(sizeof(T) == 4, "DS swizzle requires 32-bit values");
-    union { T t; int i; } value;
-    value.t = x;
-    value.i = __builtin_amdgcn_ds_swizzle(value.i, swizzle_mask);
-    return value.t;
+    int i;
+    __builtin_memcpy(&i, &x, sizeof(i));
+    i = __builtin_amdgcn_ds_swizzle(i, swizzle_mask);
+    T out;
+    __builtin_memcpy(&out, &i, sizeof(out));
+    return out;
 }
+
+#if defined(RDNA)
+template <bool only_lane0_is_used = false, bool bound_ctrl = true, typename T>
+static __device__ __forceinline__ T ggml_hip_permlanex16(T x) {
+    static_assert(sizeof(T) == 4, "permlanex16 requires 32-bit values");
+    int i;
+    __builtin_memcpy(&i, &x, sizeof(i));
+    constexpr unsigned int sel_lo = only_lane0_is_used ? 0u : 0x76543210u;
+    constexpr unsigned int sel_hi = only_lane0_is_used ? 0u : 0xfedcba98u;
+    i = __builtin_amdgcn_permlanex16(i, i, sel_lo, sel_hi, false, bound_ctrl);
+    T out;
+    __builtin_memcpy(&out, &i, sizeof(out));
+    return out;
+}
+#endif // defined(RDNA)
