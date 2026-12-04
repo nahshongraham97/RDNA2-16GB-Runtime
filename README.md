@@ -45,6 +45,25 @@ These are observations from a private Msty Studio 3.0.1 integration on Windows b
 
 Memory uses decimal **GB = 1,000,000,000 bytes**; hardware retains its conventional 16 GB label. VRAM is measured model-process dedicated memory, not the entire desktop's allocation. System RAM conservatively includes owned resident memory plus GPU allocations in system RAM. CPU usage is normalized across 16 logical processors; eight were allowed. Request windows exclude model-selection/loading time.
 
+| Model            | New tokens prefilled | Prefill | Generated tokens | Decode |
+| ---------------- | -------------------- | ------- | ---------------- | ------ |
+| Huihui Qwythos   | 500                  | 298.61  | 159              | 69.85  |
+| PINQWEN          | 466                  | 301.23  | 139              | 72.79  |
+| Qwen2.5 Instruct | 46                   | 287.84  | 14               | 30.04  |
+| Qwythos standard | 464                  | 301.43  | 83               | 69.58  |
+| Qwythos Heretic  | 503                  | 318.20  | 308              | 73.67  |
+| GLM Q4_K_S       | 39                   | 214.85  | 10               | 21.55  |
+
+
+| Model            | Tokens prefilled | Prefill | Generated tokens | Decode |
+| ---------------- | ---------------- | ------- | ---------------- | ------ |
+| Huihui Qwythos   | 29,161           | 429.29  | 94               | 69.83  |
+| PINQWEN          | 29,162           | 439.45  | 104              | 72.64  |
+| Qwen2.5 Instruct | 28,483           | 401.75  | 14               | 29.76  |
+| Qwythos standard | 29,187           | 423.72  | 98               | 69.96  |
+| Qwythos Heretic  | 29,237           | 455.60  | 117              | 73.40  |
+| GLM Q4_K_S       | 35,490           | 299.87  | 12               | 21.39  |
+
 ![Observed cache performance](benchmarks/rx6800xt/performance-chart.png)
 
 [Vector chart](benchmarks/rx6800xt/performance-chart.svg) · [Chart tables](benchmarks/rx6800xt/performance-chart.md) · [Measurement methods](docs/measurements.md) · [JSON observations](benchmarks/rx6800xt/observations.json) · [14 cache observation rows](benchmarks/rx6800xt/cache-phases.csv)
