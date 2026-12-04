@@ -3385,7 +3385,12 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
     const auto maybe_invalidate_q8_1_after_nodes = [&](const int first_idx, const int last_idx) {
         if (is_concurrent_event_active || cuda_ctx->curr_stream_no != 0) {
+            cuda_ctx->q8_1_cache_written_in_step = false;
             cuda_ctx->invalidate_all_q8_1_caches();
+            return;
+        }
+        if (cuda_ctx->q8_1_cache_written_in_step) {
+            cuda_ctx->q8_1_cache_written_in_step = false;
             return;
         }
         const int dev = cuda_ctx->device;
@@ -3566,6 +3571,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     continue;
                 }
 
+                cuda_ctx->q8_1_cache_written_in_step = false;
                 int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
 
                 if (nodes_to_skip != 0) {

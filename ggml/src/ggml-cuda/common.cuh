@@ -198,6 +198,10 @@ static int ggml_cuda_highest_compiled_arch(const int arch) {
 
 #define MATRIX_ROW_PADDING 512 // last row of quant. matrices is a multiple of this to avoid out-of-bounds memory accesses
 
+#ifndef GGML_RDNA2_MMVQ_Q8_CACHE
+#define GGML_RDNA2_MMVQ_Q8_CACHE 1
+#endif
+
 #define GGML_CUDA_MAX_STREAMS 8
 
 [[noreturn]]
@@ -1756,6 +1760,7 @@ struct ggml_backend_cuda_context {
     int64_t     q8_1_cache_strides[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS][3] = {};
     int64_t     q8_1_cache_ne10_padded[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
     bool        q8_1_cache_capturing = false;
+    bool        q8_1_cache_written_in_step = false;
 
     void invalidate_q8_1_cache(const int dev, const int s) {
         q8_1_cache_src1_begin[dev][s] = nullptr;
@@ -1768,6 +1773,58 @@ struct ggml_backend_cuda_context {
                 invalidate_q8_1_cache(d, s);
             }
         }
+    }
+
+    block_q8_1 * prepare_q8_1_cache_write(const ggml_tensor * src1) {
+#if defined(GGML_USE_HIP) && GGML_RDNA2_MMVQ_Q8_CACHE
+        if (curr_stream_no != 0 || src1 == nullptr || src1->data == nullptr ||
+            src1->type != GGML_TYPE_F32 || !ggml_is_contiguous(src1) ||
+            src1->ne[0] <= 0 || (src1->ne[0] % MATRIX_ROW_PADDING) != 0) {
+            return nullptr;
+        }
+        const int64_t ne10        = src1->ne[0];
+        const int64_t ne11        = src1->ne[1];
+        const int64_t ne12        = src1->ne[2];
+        const int64_t ne13        = src1->ne[3];
+        const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
+        const size_t  q8_1_bytes  = size_t(ne13) * ne12 * ne11 * ne10_padded * sizeof(block_q8_1) / QK8_1;
+        if (q8_1_bytes == 0 || q8_1_bytes > q8_1_cache_capacity[device][0]) {
+            if (q8_1_bytes == 0 || q8_1_cache_capturing) {
+                return nullptr;
+            }
+            ggml_cuda_set_device(device);
+            const size_t new_cap = std::max<size_t>(q8_1_bytes, 2ull * 1024 * 1024);
+            if (q8_1_cache_data[device][0] != nullptr) {
+                CUDA_CHECK(cudaFree(q8_1_cache_data[device][0]));
+                q8_1_cache_data[device][0] = nullptr;
+            }
+            CUDA_CHECK(cudaMalloc(&q8_1_cache_data[device][0], new_cap));
+            q8_1_cache_capacity[device][0] = new_cap;
+            invalidate_q8_1_cache(device, 0);
+        }
+        const char * src1_begin = (const char *) src1->data;
+        const size_t src1_span =
+            (ne13 > 1 ? size_t(ne13 - 1) * src1->nb[3] : 0) +
+            (ne12 > 1 ? size_t(ne12 - 1) * src1->nb[2] : 0) +
+            (ne11 > 1 ? size_t(ne11 - 1) * src1->nb[1] : 0) +
+            size_t(ne10) * sizeof(float);
+        q8_1_cache_src1_begin[device][0]  = src1_begin;
+        q8_1_cache_src1_end[device][0]    = src1_begin + src1_span;
+        q8_1_cache_src1_type[device][0]   = GGML_TYPE_F32;
+        q8_1_cache_ne[device][0][0]       = ne10;
+        q8_1_cache_ne[device][0][1]       = ne11;
+        q8_1_cache_ne[device][0][2]       = ne12;
+        q8_1_cache_ne[device][0][3]       = ne13;
+        q8_1_cache_strides[device][0][0]  = src1->nb[1] / sizeof(float);
+        q8_1_cache_strides[device][0][1]  = src1->nb[2] / sizeof(float);
+        q8_1_cache_strides[device][0][2]  = src1->nb[3] / sizeof(float);
+        q8_1_cache_ne10_padded[device][0] = ne10_padded;
+        q8_1_cache_written_in_step        = true;
+        return (block_q8_1 *) q8_1_cache_data[device][0];
+#else
+        GGML_UNUSED(src1);
+        return nullptr;
+#endif
     }
 };
 
