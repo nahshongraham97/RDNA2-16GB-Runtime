@@ -4,7 +4,7 @@ Windows HIP runtime and automatic SSD prefix caching for compatible 16 GB RDNA 2
 
 The current runtime/cache update completed all six bounded rolling sequences and all 30 timed responses. Msty proprietary app files, private prompts/tool schemas, model weights and cache payloads are excluded.
 
-Download the [v0.1.8 Windows HIP preview](https://github.com/nahshongraham97/RDNA2-16GB-Runtime/releases/tag/v0.1.8-windows-hip-preview) and run **Start-RDNA2.cmd**. Optional **Setup-Msty.cmd** combines supported Msty chat identity and MCP guard setup; Python 3.10+ is required only for that guard. [Release notes](docs/releases/v0.1.8-windows-hip-preview.md) · [App guides](docs/app-integration.md) · [Build instructions](docs/build-windows-hip.md).
+Download the [v0.1.8 Windows HIP preview](https://github.com/nahshongraham97/RDNA2-16GB-Runtime/releases/tag/v0.1.8-HIP-Runtime) and run **Start-RDNA2.cmd**. Optional **Setup-Msty.cmd** combines supported Msty chat identity and MCP guard setup; Python 3.10+ is required only for that guard. [Release notes](docs/releases/v0.1.8-windows-hip-preview.md) · [App guides](docs/app-integration.md) · [Build instructions](docs/build-windows-hip.md).
 
 [Bar chart PNG](benchmarks/rx6800xt/runtime-performance-report.png) | [Bar chart SVG](benchmarks/rx6800xt/runtime-performance-report.svg) | [PNG report](benchmarks/rx6800xt/rolling-response-ttft.png) · [SVG report](benchmarks/rx6800xt/rolling-response-ttft.svg) · [Measured JSON](benchmarks/rx6800xt/rolling-response-ttft.json)
 
