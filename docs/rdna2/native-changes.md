@@ -1,5 +1,28 @@
 # Reviewed RDNA2 native changes
 
+## Per-model SSD allowance — v0.1.8
+
+The current release has an **80 GB per-model allowance** and an **80 GB per-file ceiling** (each 80,000,000,000 bytes). There is **no aggregate quota shared between models**. Saved setup, history and checkpoint generations for one model count toward that model's allowance; another model does not consume its quota. Model identity and actual token-prefix checks still isolate restore compatibility.
+
+These limits are ceilings, not physical reservations. Admission also preserves **20 GB of free SSD space**. Six 80 GB allowances total 480 GB, so a host with about 297 GB currently free cannot promise that all six can simultaneously fill their allowances. A save can be refused when physical space is insufficient even if that model has unused quota. Existing cache data is not cleaned up or moved as part of this configuration change.
+
+Streaming remains bounded to **8 MiB transfers** with separate bounded metadata/workspace. Increasing the file ceiling does not require an 80 GB RAM buffer, add model context or guarantee an 80 GB snapshot. Eight CPU threads, the **6 GiB (6.44 GB) owned system-RAM allowance**, free-RAM supervision and model presets remain unchanged. No 80 GB snapshot stress test is claimed.
+
+The older 32 GiB (34.36 GB) directory budget and 12 GB file ceiling below are historical. The installed per-model implementation passed all six rolling-cache sequences and all 30 recorded responses. The separate complex-workflow results and limitations are documented under task adherence; cache success does not establish general agent accuracy.
+
+
+
+## 2026-12-04 current implementation addendum
+
+The historical export notes below are retained verbatim. Their D:-only path restriction and 768 MiB file ceiling describe the original measured export; those restrictions were superseded by v0.1.2 portable Windows paths and v0.1.4 bounded streaming, respectively. Current snapshots may be on any writable Windows drive selected by the launcher, with an **80 GB per-file ceiling** and an independent **80 GB per-model allowance** (no shared aggregate quota), plus a **20 GB physical free-SSD reserve**, bounded workspace and **2.68 GB available-RAM reserve**. The launcher retains eight threads and its **6 GiB (6.44 GB)** owned-system-RAM allowance. The native snapshot admission and application-wide guard are separate controls.
+
+This update adds q4_0 V support to the existing bounded standard adapter and separately compiled q4_0/q4_0 vector decode, plus independent per-model/conversation rolling snapshots through the last stable input prompt part, with input-minus-one fallback. The stable setup remains separate; a tiny different-schema title request cannot replace a valid larger working snapshot. Client namespace hints never replace causal token-prefix or identity/integrity checks. [New Q4 metrics, capture boundaries and validation status](../q4-and-rolling-cache.md).
+
+New standalone fixture sources are `test-q4-window-gpu.cpp` (32 independent FP64-golden kernel cases) and `test-rolling-cache.cpp` (67 small namespace/policy checks). The rolling fixture accepts a caller-selected scratch directory on any Windows drive. These tests do not imply full750k context quality or a measured 12 GB restore.
+
+## Historical export notes (retained)
+
+
 This export contains native C++/HIP changes based on
 [`Anbeeld/beellama.cpp` v0.5.1](https://github.com/Anbeeld/beellama.cpp/tree/6e10ebe3a87e712911b7c9e0f9f36d7abd2a3552),
 commit `6e10ebe3a87e712911b7c9e0f9f36d7abd2a3552`.

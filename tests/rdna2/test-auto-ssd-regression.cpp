@@ -32,7 +32,7 @@ int main(int argc,char **argv) {
   CHECK(admitted.enabled);CHECK(!allowed_model("Impish_QWEN_7B-1M.i1-Q4_K_S.gguf"));
   const std::string prefix(64,'a'),toolhash(64,'b');int called=0;
   CHECK(!admitted.publish(max_file_limit+1,prefix,27013,toolhash,[&](const fs::path&){++called;return size_t(0);},reason));CHECK(called==0);
-  {lock held(data/"auto-v3.lock");CHECK(bool(held));lock competing(data/"auto-v3.lock");CHECK(!bool(competing));CHECK(!admitted.publish(64,prefix,27013,toolhash,[&](const fs::path&){++called;return size_t(0);},reason));CHECK(called==0);}
+  {lock held(admitted.dir/"auto-v3.lock");CHECK(bool(held));lock competing(admitted.dir/"auto-v3.lock");CHECK(!bool(competing));CHECK(!admitted.publish(64,prefix,27013,toolhash,[&](const fs::path&){++called;return size_t(0);},reason));CHECK(called==0);}
   CHECK(admitted.publish(64,prefix,27013,toolhash,[&](const fs::path&p){bytes(p,std::string(64,'x'));return size_t(64);},reason));
   json meta;CHECK(admitted.cached_metadata(meta,reason));CHECK(meta.at("tokens")==27013);CHECK(meta.at("fingerprint")==admitted.fingerprint);
   const auto old_state=admitted.state,old_manifest=admitted.manifest;const auto old_hash=sha_file(old_state);const auto original_meta=read_json(old_manifest);
@@ -47,7 +47,7 @@ int main(int argc,char **argv) {
   CHECK(!admitted.publish(64,prefix,27013,toolhash,[&](const fs::path&p){bytes(p,std::string(64,'y'));return size_t(64);},reason));CHECK(fs::exists(old_state));CHECK(read_json(old_manifest)==original_meta);admitted.manifest=old_manifest;
   const auto manual=data/"manual-slot-cache-pilot.bin";bytes(manual,"preserve manual pilot");
   CHECK(admitted.publish(64,prefix,27013,toolhash,[&](const fs::path&p){bytes(p,std::string(64,'w'));return size_t(64);},reason));CHECK(!fs::exists(old_state));CHECK(fs::exists(admitted.state));CHECK(sha_file(manual)==digest("preserve manual pilot"));
-  admitted.max_total=1;called=0;CHECK(!admitted.publish(64,prefix,27013,toolhash,[&](const fs::path&){++called;return size_t(64);},reason));CHECK(called==0);
+  admitted.max_model=1;called=0;CHECK(!admitted.publish(64,prefix,27013,toolhash,[&](const fs::path&){++called;return size_t(64);},reason));CHECK(called==0);
   CHECK(should_split(true,27013,27013));CHECK(!should_split(true,27012,27013));
   CHECK(safe_lcp_keep(27013,40000,128,true)==27008);CHECK(safe_lcp_keep(27013,40000,1,true)==27013);
   CHECK(safe_lcp_keep(27013,40000,128,false)==0);CHECK(safe_lcp_keep(27013,40000,0,true)==0);
@@ -55,7 +55,7 @@ int main(int argc,char **argv) {
   CHECK(allowed_kind("setup"));CHECK(allowed_kind("turn"));CHECK(allowed_kind("tools_append"));
   int kinds=3;for(int k=4096;k<=9*4096;k+=4096){CHECK(allowed_kind("checkpoint_"+std::to_string(k)));++kinds;}CHECK(kinds==12);
   CHECK(!allowed_kind("checkpoint_0"));CHECK(!allowed_kind("checkpoint_128"));CHECK(!allowed_kind("checkpoint_40960"));CHECK(!allowed_kind("../setup"));
-  admitted.max_total=32ull*1024*1024*1024;CHECK(admitted.cached_metadata(meta,reason,std::string(64,'c')));
+  admitted.max_model=max_model_limit;CHECK(admitted.cached_metadata(meta,reason,std::string(64,'c')));
   CHECK(meta.at("tool_schema_sha256")==toolhash);CHECK(meta.at("prefix_mode")=="incremental_pre_prompt_v1");
   const auto saved_setup=admitted.state;admitted.select_kind("tools_append");
   CHECK(admitted.publish(64,prefix,26991,toolhash,[&](const fs::path&p){bytes(p,std::string(64,'q'));return size_t(64);},reason));

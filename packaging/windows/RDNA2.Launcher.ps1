@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 Set-StrictMode -Version 2
+. (Join-Path $PSScriptRoot 'RDNA2.Cache.ps1')
 
 function Get-Rdna2DataDirectory([string]$Root) {
  $full=[IO.Path]::GetFullPath($Root);$sha=[Security.Cryptography.SHA256]::Create()
@@ -98,12 +99,15 @@ function ConvertTo-Rdna2Argument([string]$Value) {
  if($Value -notmatch '[\s"]'){return $Value}
  $escaped=[regex]::Replace($Value,'(\\*)"','$1$1\"');$escaped=[regex]::Replace($escaped,'(\\+)$','$1$1');return '"'+$escaped+'"'
 }
-function New-Rdna2Arguments($Preset,$Paths,[int]$Port,[string]$WebRoot,[string]$UiConfig) {
+function New-Rdna2Arguments($Preset,$Paths,[int]$Port,[string]$WebRoot,[string]$UiConfig,[string]$DataDirectory='') {
  Test-Rdna2ModelPaths $Preset $Paths|Out-Null
+ $preserveReasoning=[bool](Get-Rdna2CacheValue $Preset 'preserve_historical_reasoning' $false)
+ if($preserveReasoning){$Paths.template=New-Rdna2ReasoningTemplate -Root $PSScriptRoot -Preset $Preset -Paths $Paths -DataDirectory $DataDirectory}
  if($Port -lt 1024 -or $Port -gt 65535){throw 'Invalid localhost port'}
  $aliases=@{c='ctx-size';b='batch-size';ub='ubatch-size';np='parallel';temp='temp'}
  $values=New-Object Collections.Generic.List[string]
  foreach($property in $Preset.ini.PSObject.Properties){$key=$property.Name;$value=[string]$property.Value;if($key -eq 'model'){$value=$Paths.model}elseif($key -eq 'mmproj'){$value=$Paths.projector}elseif($key -eq 'chat-template-file'){$value=$Paths.template};if($aliases.ContainsKey($key)){$key=$aliases[$key]};$values.Add('--'+$key);$values.Add($value)}
+ if($preserveReasoning -and !($Preset.ini.PSObject.Properties.Name -contains 'chat-template-file')){$values.Add('--chat-template-file');$values.Add([string]$Paths.template)}
  foreach($value in @('--host','127.0.0.1','--port',[string]$Port,'--alias',$Preset.model_id,'--jinja','--n-predict','32768','--image-max-tokens','512','--webui','--path',$WebRoot,'--ui-config-file',$UiConfig)){$values.Add([string]$value)}
  return ,$values.ToArray()
 }
@@ -127,7 +131,7 @@ function Start-Rdna2Runtime([string]$Root,$Preset,$Paths,$Settings,[switch]$NoBr
  $available=[double]$freeCounter.NextValue();$reason=Test-Rdna2Budget $available 0 $Settings.limits;if($reason){$freeCounter.Dispose();throw "$reason. Close memory-heavy applications before loading a model."}
  $port=Get-Rdna2FreePort ([int]$Settings.Port);$uri="http://127.0.0.1:$port/";$ui=New-Rdna2UiConfig $Preset;$uiFile=Join-Path $data 'ui-config.json';$ui|ConvertTo-Json|Set-Content -LiteralPath $uiFile -Encoding UTF8
  $public=@{model=$Preset.model_id;label=(Get-Rdna2DisplayName $Preset.model_id);vision=[bool]$Preset.vision;context=750000;max_tokens=32768;temperature=[double]$Preset.request.temperature;automaticSSD=$true;systemRamCapGB=[math]::Round([double]$Settings.limits.MaxSystemRamMiB*1MB/1e9,2);freeRamFloorGB=[math]::Round([double]$Settings.limits.MinFreeRamMiB*1MB/1e9,2)}
- $argumentsList=New-Rdna2Arguments $Preset $Paths $port $webRoot $uiFile
+ $argumentsList=New-Rdna2Arguments $Preset $Paths $port $webRoot $uiFile $data
  @{executable=$exe;workingDirectory=(Join-Path $Root 'bin');arguments=$argumentsList;apiBase=($uri+'v1');modelAlias=$Preset.model_id;automaticSSD=$true;systemRamCapGB=[math]::Round([double]$Settings.limits.MaxSystemRamMiB*1MB/1e9,2);freeRamFloorGB=[math]::Round([double]$Settings.limits.MinFreeRamMiB*1MB/1e9,2)}|ConvertTo-Json -Depth 8|Set-Content -LiteralPath (Join-Path $data 'last-launch-arguments.json') -Encoding UTF8
  $stamp=[DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ');$resourceFile=Join-Path $logs "$stamp-resources.csv";'Time,CPUPercentWholeMachine,NativeResidentMiB,GpuSystemRamMiB,SystemRamAggregateMiB,AvailableMiB,Action'|Set-Content -LiteralPath $resourceFile
  $saved=@{};$environment=Get-Content -LiteralPath (Join-Path $Root 'config\runtime-env.json') -Raw|ConvertFrom-Json

@@ -1,107 +1,246 @@
-# RDNA2 16GB Runtime
+# RDNA2 16 GB Runtime
 
-Windows HIP runtime improvements and custom automatic SSD prefix caching for **compatible 16 GB RDNA 2 GPUs**, **benchmarked on the AMD Radeon RX 6800 XT**. The current `gfx1030` package targets the architecture shared by the **RX 6800, RX 6800 XT, RX 6900 XT and RX 6950 XT**. The benchmark host had a Ryzen 7 7800X3D (8 cores / 16 logical processors), 16 GB DDR5 system RAM and an eight-thread allowance.
+Windows HIP runtime and automatic SSD prefix caching for compatible 16 GB RDNA 2 GPUs, benchmarked on the RX 6800 XT with a Ryzen 7 7800X3D and 16 GB DDR5 RAM.
 
-GPU compatibility and benchmark coverage are separate: the implementation has no RX 6800 XT model-name lock. Results below were measured on that card; other compatible cards can use the runtime, with their own performance and resource results. Other AMD architectures require matching kernel/library builds and supported cache paths; 16 GB capacity alone does not select a compatible binary.
+The current runtime/cache update completed all six bounded rolling sequences and all 30 timed responses. Msty proprietary app files, private prompts/tool schemas, model weights and cache payloads are excluded.
 
-Based on [Anbeeld's BeeLlama.cpp v0.5.1](https://github.com/Anbeeld/beellama.cpp/tree/6e10ebe3a87e712911b7c9e0f9f36d7abd2a3552). The original [upstream README](README.upstream.md), MIT license and author notices are preserved.
+Download the [v0.1.8 Windows HIP preview](https://github.com/nahshongraham97/RDNA2-16GB-Runtime/releases/tag/v0.1.8-windows-hip-preview) and run **Start-RDNA2.cmd**. Optional **Setup-Msty.cmd** combines supported Msty chat identity and MCP guard setup; Python 3.10+ is required only for that guard. [Release notes](docs/releases/v0.1.8-windows-hip-preview.md) · [App guides](docs/app-integration.md) · [Build instructions](docs/build-windows-hip.md).
 
-The native runtime follows the upstream MIT license; retain upstream notices and see `LICENSE`. I use Msty Studio, but, **Msty Studio is proprietary and is not distributed here.** Its application bundles, modified client code, local configuration/database, persona/skills contents and tool definitions are excluded. These runtime files and presets do not by themselves install the private integration or provide a one-click Msty setup.
+[Bar chart PNG](benchmarks/rx6800xt/runtime-performance-report.png) | [Bar chart SVG](benchmarks/rx6800xt/runtime-performance-report.svg) | [PNG report](benchmarks/rx6800xt/rolling-response-ttft.png) · [SVG report](benchmarks/rx6800xt/rolling-response-ttft.svg) · [Measured JSON](benchmarks/rx6800xt/rolling-response-ttft.json)
 
-## Prebuilt Windows HIP preview
+![Measured runtime performance](benchmarks/rx6800xt/runtime-performance-report.png)
 
-**v0.1.7 warm-slot SSD reuse, confirmed in the actual Msty UI:** after a background title request left a two-token live common prefix, the next GLM request restored **36,619 of 36,630 input tokens** and prefilled only **11 new tokens**. SSD import took **2.21 seconds**. The runtime now prefers a validated saved prefix when it reuses more tokens than the live state, rather than requiring an empty slot. [Exact UI lifecycle observations and timing boundaries](docs/ui-lifecycle-validation.md). This is GLM-specific UI evidence; the historical six-model benchmark table is unchanged.
+![All 30 measured response tables](benchmarks/rx6800xt/rolling-response-ttft.png)
 
-**v0.1.6 setup retention:** a smaller setup with a different tool schema (for example, a background title request with no tools) cannot replace a valid larger complete setup snapshot. Genuine same-schema edits and larger updated setups remain eligible. This is a native server fix; model presets are unchanged.
+## Rolling response TTFT and token results
 
-**The v0.1.5 policy fix is included.** It fixes a Windows PowerShell 5.1 file-replacement error when regenerating an existing automatic SSD cache policy. Policy creation and replacement were exercised under Windows PowerShell 5.1. All model presets remain unchanged.
+Live rolling-cache follow-up TTFT: Huihui Qwythos 2.026 s, PINQWEN 2.101 s, Qwen2.5 Instruct 5.321 s, Qwythos standard 2.049 s, Qwythos Heretic 1.907 s, GLM Q4_K_S 6.458 s.
 
-[Download the Windows gfx1030 release](https://github.com/nahshongraham97/RDNA2-16GB-Runtime/releases/tag/v0.1.7-windows-hip-preview) to run without compiling. Extract the whole ZIP to a folder on any Windows drive, install the Microsoft VC++ x64 runtime if missing, and double-click **Start-RDNA2.cmd**. Choose a preset and locate your exact model/projector files on any Windows drive; GLM also requires its external compatible Jinja adapter. Paths are remembered locally. The package includes six presets, HIP dependencies, a local text/vision chat interface and an eight-thread launcher with sampled RAM supervision.
+After reload, SSD rolling-cache follow-up TTFT: Huihui Qwythos 3.233 s, PINQWEN 3.305 s, Qwen2.5 Instruct 7.760 s, Qwythos standard 3.098 s, Qwythos Heretic 3.061 s, GLM Q4_K_S 11.130 s.
 
-**Automatic SSD save/restore is enabled for all six presets.** The launcher generates the selected model's local identity policy and chooses writable cache storage automatically, without a fixed drive. The native server derives eligible setup/history prefixes from ordinary OpenAI Chat Completions requests; client-specific cache fields and Msty files are not required. Version 0.1.4 adds bounded streaming file I/O in the core runtime and bounded-workspace admission in the server. HIP and common libraries remain unchanged. [Quick start](docs/prebuilt-windows.md) · [App guides](docs/app-integration.md) · [Streaming and long prompts](docs/ssd-streaming.md).
+Each row below is one measured response. TTFT is request-to-first client-observed generated delta; empty role and host-generated tool-ID-only events are excluded. Prefill includes synchronous snapshot I/O inside the native prompt-processing timer. Cache sources are listed below each table.
 
-**Version 0.1.4: 12 GB SSD snapshots with bounded RAM.** Serialized KV state is transferred in chunks of at most 8 MiB (0.0084 GB); it is not loaded into a 12 GB system-RAM buffer. Token/operation metadata and temporary staging have separate bounded costs. The launcher uses eight CPU threads, retains the existing **6 GiB** owned-system-RAM allowance (6144 MiB; 6.44 GB), and supervises a minimum **2 GiB** free-system-RAM reserve. The per-file ceiling is 12,000,000,000 bytes and the steady owned-cache budget is 34.36 GB. Snapshot size does not expand model context or raw-file ingestion. No full 12 GB snapshot stress test or new model benchmark is claimed.
+## Initial tool request
 
-## Achieved results with the custom SSD implementation
+| Model | New tokens prefilled | Prefill | Generated tokens | Decode | TTFT | Cached tokens |
+|---|---:|---:|---:|---:|---:|---:|
+| Huihui Qwythos | 55 | 282.63 t/s | 123 | 70.20 t/s | 1.616 s | 28,875 |
+| PINQWEN | 54 | 287.60 t/s | 101 | 73.44 t/s | 1.399 s | 28,875 |
+| Qwen2.5 Instruct | 50 | 72.72 t/s | 38 | 25.15 t/s | 4.700 s | 28,616 |
+| Qwythos standard | 52 | 285.26 t/s | 89 | 70.63 t/s | 1.502 s | 28,901 |
+| Qwythos Heretic | 54 | 302.58 t/s | 121 | 74.91 t/s | 1.403 s | 28,952 |
+| GLM Q4_K_S | 1,194 | 148.84 t/s | 27 | 19.27 t/s | 14.179 s | 34,480 |
 
-The custom server-side automatic SSD implementation successfully restored **28,445–35,459 cached tokens**, processed only **39–503 new prompt tokens**, and completed the six accepted restored requests in **4.04–7.78 seconds**. That reused **98.28–99.89%** of input. Initial cache creation is setup cost, rather than the ongoing restored-cache performance. The recorded initial-creation/restored-request time ratios were **8.54–23.65×**, with different suffix/output lengths; these are observed request comparisons rather than GPU-kernel ratios.
+Cache source: Huihui Qwythos — ssd; PINQWEN — ssd; Qwen2.5 Instruct — ssd; Qwythos standard — ssd; Qwythos Heretic — ssd; GLM Q4_K_S — ssd.
 
-[Achieved token metrics and request times](docs/achieved-results.md) · [Performance interpretation and resources](docs/performance-notes.md) · [Correct hardware facts](docs/hardware-facts.md) · [App-specific and universal guides](docs/app-integration.md)
+## Answer after the real tool result
 
-The measurements predate these packaging/runtime updates: v0.1.2 removed fixed-drive restrictions, v0.1.3 raised the disk ceiling while retaining whole-payload RAM admission, and v0.1.4 replaces that whole-payload requirement with bounded streaming. **The new core/server DLL identities require a one-time fresh cache build for each used prefix.** Existing identity checks remain enforced. Historical token speeds and accuracy results are unchanged; these updates do not constitute new inference or full-size snapshot qualification.
+| Model | New tokens prefilled | Prefill | Generated tokens | Decode | TTFT | Cached tokens |
+|---|---:|---:|---:|---:|---:|---:|
+| Huihui Qwythos | 55 | 57.22 t/s | 62 | 70.10 t/s | 1.230 s | 29,052 |
+| PINQWEN | 54 | 57.09 t/s | 80 | 73.64 t/s | 1.248 s | 29,029 |
+| Qwen2.5 Instruct | 53 | 20.77 t/s | 16 | 25.21 t/s | 2.847 s | 28,703 |
+| Qwythos standard | 52 | 45.01 t/s | 117 | 70.81 t/s | 1.404 s | 29,041 |
+| Qwythos Heretic | 54 | 59.75 t/s | 84 | 75.12 t/s | 1.157 s | 29,126 |
+| GLM Q4_K_S | 36 | 12.15 t/s | 17 | 19.26 t/s | 3.296 s | 35,700 |
 
-## What is measured
+Cache source: Huihui Qwythos — live; PINQWEN — live; Qwen2.5 Instruct — live; Qwythos standard — live; Qwythos Heretic — live; GLM Q4_K_S — live.
 
-- **750,000 requested / 750,080 allocated context**, with approximately 28,000–36,000 tokens actually populated. A fully populated 750,000-token prompt was not benchmarked.
-- **12 accepted cache probes:** six fresh enabled-cache misses and six fresh SSD restores. Each included an enabled persona, nine enabled skill catalogue entries and 123 tool definitions. Skill bodies are available for on-demand reads rather than embedded in the setup; these cache probes made no tool calls.
-- **Two supplemental nonce omissions** remain in the exported data. They restored the measured static prefix and recognized the current image but did not satisfy the fresh-nonce response check; they are not counted as accepted responses.
-- **Earlier tools-only accuracy:** six accepted challenges, four dependent real tool calls plus a final-answer turn per model. Those requests used 122 native tool schemas without the active persona/skills system prefix. They were **not rerun** under the corrected complete setup.
-- **SSD disabled: not measured for the current complete setup.** An enabled-cache miss includes cache construction and must not be substituted for a disabled-cache control.
+## Live rolling-cache follow-up
 
-These are observations from a private Msty Studio 3.0.1 integration on Windows build 26300, not a portable benchmark suite or a universal model-accuracy claim. The private full prefix is not published. The sanitized prompt templates test mechanics; they cannot reproduce the recorded token counts or rates bit for bit.
+| Model | New tokens prefilled | Prefill | Generated tokens | Decode | TTFT | Cached tokens |
+|---|---:|---:|---:|---:|---:|---:|
+| Huihui Qwythos | 26 | 15.52 t/s | 76 | 70.19 t/s | 2.026 s | 29,168 |
+| PINQWEN | 26 | 14.97 t/s | 110 | 73.19 t/s | 2.101 s | 29,162 |
+| Qwen2.5 Instruct | 24 | 4.83 t/s | 16 | 24.61 t/s | 5.321 s | 28,771 |
+| Qwythos standard | 26 | 15.32 t/s | 64 | 70.29 t/s | 2.049 s | 29,209 |
+| Qwythos Heretic | 26 | 16.24 t/s | 88 | 75.10 t/s | 1.907 s | 29,263 |
+| GLM Q4_K_S | 17 | 2.80 t/s | 15 | 19.33 t/s | 6.458 s | 35,752 |
 
-## Results
+Cache source: Huihui Qwythos — live; PINQWEN — live; Qwen2.5 Instruct — live; Qwythos standard — live; Qwythos Heretic — live; GLM Q4_K_S — live.
 
-| Model | Vision | Weight quantization | K / V cache | FP16 recent tail | Cold enabled miss, seconds | Fresh SSD restore, seconds | Restore cached / new / generated tokens | Restore VRAM / system RAM peak, GB |
-|---|---|---|---|---:|---:|---:|---|---|
-| Huihui Qwythos | Tested and passed | Q4_K | q4_0 / q3_1 | 0 | 69.94 | 5.97 | 28704 / 500 / 159 | 12.67 / 1.19 |
-| PINQWEN | Tested and passed | Q4_K_S | q4_0 / q3_1 | 0 | 68.44 | 5.44 | 28704 / 466 / 139 | 12.40 / 1.27 |
-| Qwen2.5 Instruct | Text model | Q4_K_S | kvarn4 / kvarn3 | 0 | 74.49 | 4.04 | 28445 / 46 / 14 | 14.96 / 1.08 |
-| Qwythos standard | Tested and passed | Q4_K_M | q4_0 / q3_1 | 0 | 70.90 | 4.71 | 28730 / 464 / 83 | 12.67 / 1.21 |
-| Qwythos Heretic | Tested and passed | Q4_K_S | q4_0 / q3_1 | 0 | 66.41 | 7.78 | 28781 / 503 / 308 | 12.40 / 1.20 |
-| GLM Q4_K_S | Text model | Q4_K_S | kvarn2 / kvarn2 | 2048 | 123.37 | 5.22 | 35459 / 39 / 10 | 15.12 / 1.55 |
+## Auxiliary chat-title response
 
-Memory uses decimal **GB = 1,000,000,000 bytes**; hardware retains its conventional 16 GB label. VRAM is measured model-process dedicated memory, not the entire desktop's allocation. System RAM conservatively includes owned resident memory plus GPU allocations in system RAM. CPU usage is normalized across 16 logical processors; eight were allowed. Request windows exclude model-selection/loading time.
+| Model | New tokens prefilled | Prefill | Generated tokens | Decode | TTFT | Cached tokens |
+|---|---:|---:|---:|---:|---:|---:|
+| Huihui Qwythos | 23 | 63.30 t/s | 130 | 77.30 t/s | 0.401 s | 0 |
+| PINQWEN | 23 | 55.29 t/s | 104 | 79.88 t/s | 0.420 s | 0 |
+| Qwen2.5 Instruct | 21 | 10.00 t/s | 3 | 71.97 t/s | 2.130 s | 0 |
+| Qwythos standard | 49 | 118.93 t/s | 231 | 76.54 t/s | 0.448 s | 0 |
+| Qwythos Heretic | 100 | 209.84 t/s | 435 | 81.91 t/s | 0.514 s | 0 |
+| GLM Q4_K_S | 15 | 6.37 t/s | 6 | 45.02 t/s | 2.376 s | 0 |
 
-| Model            | New tokens prefilled | Prefill | Generated tokens | Decode |
-| ---------------- | -------------------- | ------- | ---------------- | ------ |
-| Huihui Qwythos   | 500                  | 298.61  | 159              | 69.85  |
-| PINQWEN          | 466                  | 301.23  | 139              | 72.79  |
-| Qwen2.5 Instruct | 46                   | 287.84  | 14               | 30.04  |
-| Qwythos standard | 464                  | 301.43  | 83               | 69.58  |
-| Qwythos Heretic  | 503                  | 318.20  | 308              | 73.67  |
-| GLM Q4_K_S       | 39                   | 214.85  | 10               | 21.55  |
+Cache source: Huihui Qwythos — none; PINQWEN — none; Qwen2.5 Instruct — none; Qwythos standard — none; Qwythos Heretic — none; GLM Q4_K_S — none.
+
+## SSD rolling-cache follow-up after reload
+
+| Model | New tokens prefilled | Prefill | Generated tokens | Decode | TTFT | Cached tokens |
+|---|---:|---:|---:|---:|---:|---:|
+| Huihui Qwythos | 105 | 54.01 t/s | 72 | 70.49 t/s | 3.233 s | 29,187 |
+| PINQWEN | 139 | 66.71 t/s | 57 | 73.02 t/s | 3.305 s | 29,181 |
+| Qwen2.5 Instruct | 41 | 9.02 t/s | 16 | 25.39 t/s | 7.760 s | 28,790 |
+| Qwythos standard | 93 | 49.43 t/s | 66 | 70.38 t/s | 3.098 s | 29,228 |
+| Qwythos Heretic | 117 | 61.10 t/s | 59 | 74.30 t/s | 3.061 s | 29,282 |
+| GLM Q4_K_S | 29 | 4.29 t/s | 15 | 19.31 t/s | 11.130 s | 35,768 |
+
+Cache source: Huihui Qwythos — ssd; PINQWEN — ssd; Qwen2.5 Instruct — ssd; Qwythos standard — ssd; Qwythos Heretic — ssd; GLM Q4_K_S — ssd.
+
+## Original first request — no cached tokens
+
+These recorded historical first requests reused zero tokens while snapshot construction was enabled. They are **not SSD-disabled controls**. The four 9B models then used q4_0/q3_1 and Qwen2.5 KVarN4/3; current presets use q4_0/q4_0 and KVarN4/4. GLM remains KVarN2/2. These are different preset generations, not a controlled before/after kernel benchmark.
+
+| Model | New tokens prefilled | Prefill | Generated tokens | Decode |
+|---|---:|---:|---:|---:|
+| Huihui Qwythos | 29,161 | 429.29 t/s | 94 | 69.83 t/s |
+| PINQWEN | 29,162 | 439.45 t/s | 104 | 72.64 t/s |
+| Qwen2.5 Instruct | 28,483 | 401.75 t/s | 14 | 29.76 t/s |
+| Qwythos standard | 29,187 | 423.72 t/s | 98 | 69.96 t/s |
+| Qwythos Heretic | 29,237 | 455.60 t/s | 117 | 73.40 t/s |
+| GLM Q4_K_S | 35,490 | 299.87 t/s | 12 | 21.39 t/s |
+
+## Current presets
+
+All retain their downloaded weight quantization, full GPU offload, Flash Attention, batch 512, eight CPU/batch threads, 750k requested context and 32,768 maximum output. GLM retains its 2,048-token FP16 recent tail.
+
+| Model | Weight quantization | K / V | Micro-batch | Context | Threads |
+|---|---|---|---:|---:|---:|
+| Huihui Qwythos | Q4_K | q4_0 / q4_0 | 16 | 750,000 | 8 |
+| PINQWEN | Q4_K_S | q4_0 / q4_0 | 16 | 750,000 | 8 |
+| Qwen2.5 Instruct | Q4_K_S | kvarn4 / kvarn4 | 64 | 750,000 | 8 |
+| Qwythos standard | Q4_K_M | q4_0 / q4_0 | 16 | 750,000 | 8 |
+| Qwythos Heretic | Q4_K_S | q4_0 / q4_0 | 16 | 750,000 | 8 |
+| GLM Q4_K_S | Q4_K_S | kvarn2 / kvarn2 | 64 | 750,000 | 8 |
+
+## Recorded CPU, system RAM and model readiness
+
+CPU peaks below are sampled inside the measured response windows, normalized across all logical processors; eight threads were allowed. RAM uses decimal GB and the whole-sequence owned-process observations. Native preparation/reload durations are separate from HTTP-origin TTFT.
+
+| Model | CPU peak | Owned RAM peak | Free RAM minimum | Native prepare/load | Native reload |
+|---|---:|---:|---:|---:|---:|
+| Huihui Qwythos | 7.00% | 3.458 GB | 4.010 GB | 8.729 s | 6.603 s |
+| PINQWEN | 7.00% | 3.358 GB | 3.940 GB | 8.177 s | 6.336 s |
+| Qwen2.5 Instruct | 10.00% | 5.800 GB | 3.085 GB | 6.333 s | 5.797 s |
+| Qwythos standard | 7.00% | 3.350 GB | 3.971 GB | 9.487 s | 7.642 s |
+| Qwythos Heretic | 8.00% | 3.338 GB | 3.941 GB | 8.424 s | 6.333 s |
+| GLM Q4_K_S | 29.00% | 3.111 GB | 3.711 GB | 7.656 s | 9.238 s |
+
+## Recorded first-token timing
+
+First generated delta is the TTFT used above. First reasoning and first visible text are shown separately when emitted. Empty role events, HTTP headers and host-generated tool identifiers are not model tokens. This table includes only measured generated-output channels.
+
+| Model | Response | Recorded event | Time from HTTP request |
+|---|---|---|---:|
+| Huihui Qwythos | 1 — Initial tool request | First generated delta | 1.616 s |
+| Huihui Qwythos | 1 — Initial tool request | First reasoning | 1.616 s |
+| Huihui Qwythos | 2 — Answer after the real tool result | First generated delta | 1.230 s |
+| Huihui Qwythos | 2 — Answer after the real tool result | First reasoning | 1.230 s |
+| Huihui Qwythos | 2 — Answer after the real tool result | First visible text | 1.874 s |
+| Huihui Qwythos | 3 — Live rolling-cache follow-up | First generated delta | 2.026 s |
+| Huihui Qwythos | 3 — Live rolling-cache follow-up | First reasoning | 2.026 s |
+| Huihui Qwythos | 3 — Live rolling-cache follow-up | First visible text | 2.860 s |
+| Huihui Qwythos | 4 — Auxiliary chat-title response | First generated delta | 0.401 s |
+| Huihui Qwythos | 4 — Auxiliary chat-title response | First reasoning | 0.401 s |
+| Huihui Qwythos | 4 — Auxiliary chat-title response | First visible text | 2.043 s |
+| Huihui Qwythos | 5 — SSD rolling-cache follow-up after reload | First generated delta | 3.233 s |
+| Huihui Qwythos | 5 — SSD rolling-cache follow-up after reload | First reasoning | 3.233 s |
+| Huihui Qwythos | 5 — SSD rolling-cache follow-up after reload | First visible text | 4.014 s |
+| PINQWEN | 1 — Initial tool request | First generated delta | 1.399 s |
+| PINQWEN | 1 — Initial tool request | First reasoning | 1.399 s |
+| PINQWEN | 2 — Answer after the real tool result | First generated delta | 1.248 s |
+| PINQWEN | 2 — Answer after the real tool result | First reasoning | 1.248 s |
+| PINQWEN | 2 — Answer after the real tool result | First visible text | 2.156 s |
+| PINQWEN | 3 — Live rolling-cache follow-up | First generated delta | 2.101 s |
+| PINQWEN | 3 — Live rolling-cache follow-up | First reasoning | 2.101 s |
+| PINQWEN | 3 — Live rolling-cache follow-up | First visible text | 3.426 s |
+| PINQWEN | 4 — Auxiliary chat-title response | First generated delta | 0.420 s |
+| PINQWEN | 4 — Auxiliary chat-title response | First reasoning | 0.420 s |
+| PINQWEN | 4 — Auxiliary chat-title response | First visible text | 1.672 s |
+| PINQWEN | 5 — SSD rolling-cache follow-up after reload | First generated delta | 3.305 s |
+| PINQWEN | 5 — SSD rolling-cache follow-up after reload | First reasoning | 3.305 s |
+| PINQWEN | 5 — SSD rolling-cache follow-up after reload | First visible text | 3.908 s |
+| Qwen2.5 Instruct | 1 — Initial tool request | First generated delta | 4.700 s |
+| Qwen2.5 Instruct | 2 — Answer after the real tool result | First generated delta | 2.847 s |
+| Qwen2.5 Instruct | 2 — Answer after the real tool result | First visible text | 2.847 s |
+| Qwen2.5 Instruct | 3 — Live rolling-cache follow-up | First generated delta | 5.321 s |
+| Qwen2.5 Instruct | 3 — Live rolling-cache follow-up | First visible text | 5.321 s |
+| Qwen2.5 Instruct | 4 — Auxiliary chat-title response | First generated delta | 2.130 s |
+| Qwen2.5 Instruct | 4 — Auxiliary chat-title response | First visible text | 2.130 s |
+| Qwen2.5 Instruct | 5 — SSD rolling-cache follow-up after reload | First generated delta | 7.760 s |
+| Qwen2.5 Instruct | 5 — SSD rolling-cache follow-up after reload | First visible text | 7.760 s |
+| Qwythos standard | 1 — Initial tool request | First generated delta | 1.502 s |
+| Qwythos standard | 1 — Initial tool request | First reasoning | 1.502 s |
+| Qwythos standard | 2 — Answer after the real tool result | First generated delta | 1.404 s |
+| Qwythos standard | 2 — Answer after the real tool result | First reasoning | 1.404 s |
+| Qwythos standard | 2 — Answer after the real tool result | First visible text | 2.858 s |
+| Qwythos standard | 3 — Live rolling-cache follow-up | First generated delta | 2.049 s |
+| Qwythos standard | 3 — Live rolling-cache follow-up | First reasoning | 2.049 s |
+| Qwythos standard | 3 — Live rolling-cache follow-up | First visible text | 2.760 s |
+| Qwythos standard | 4 — Auxiliary chat-title response | First generated delta | 0.448 s |
+| Qwythos standard | 4 — Auxiliary chat-title response | First reasoning | 0.448 s |
+| Qwythos standard | 4 — Auxiliary chat-title response | First visible text | 2.882 s |
+| Qwythos standard | 5 — SSD rolling-cache follow-up after reload | First generated delta | 3.098 s |
+| Qwythos standard | 5 — SSD rolling-cache follow-up after reload | First reasoning | 3.098 s |
+| Qwythos standard | 5 — SSD rolling-cache follow-up after reload | First visible text | 3.839 s |
+| Qwythos Heretic | 1 — Initial tool request | First generated delta | 1.403 s |
+| Qwythos Heretic | 1 — Initial tool request | First reasoning | 1.403 s |
+| Qwythos Heretic | 2 — Answer after the real tool result | First generated delta | 1.157 s |
+| Qwythos Heretic | 2 — Answer after the real tool result | First reasoning | 1.157 s |
+| Qwythos Heretic | 2 — Answer after the real tool result | First visible text | 2.102 s |
+| Qwythos Heretic | 3 — Live rolling-cache follow-up | First generated delta | 1.907 s |
+| Qwythos Heretic | 3 — Live rolling-cache follow-up | First reasoning | 1.907 s |
+| Qwythos Heretic | 3 — Live rolling-cache follow-up | First visible text | 2.905 s |
+| Qwythos Heretic | 4 — Auxiliary chat-title response | First generated delta | 0.514 s |
+| Qwythos Heretic | 4 — Auxiliary chat-title response | First reasoning | 0.514 s |
+| Qwythos Heretic | 4 — Auxiliary chat-title response | First visible text | 5.788 s |
+| Qwythos Heretic | 5 — SSD rolling-cache follow-up after reload | First generated delta | 3.061 s |
+| Qwythos Heretic | 5 — SSD rolling-cache follow-up after reload | First reasoning | 3.061 s |
+| Qwythos Heretic | 5 — SSD rolling-cache follow-up after reload | First visible text | 3.682 s |
+| GLM Q4_K_S | 1 — Initial tool request | First generated delta | 14.179 s |
+| GLM Q4_K_S | 2 — Answer after the real tool result | First generated delta | 3.296 s |
+| GLM Q4_K_S | 2 — Answer after the real tool result | First visible text | 3.296 s |
+| GLM Q4_K_S | 3 — Live rolling-cache follow-up | First generated delta | 6.458 s |
+| GLM Q4_K_S | 3 — Live rolling-cache follow-up | First visible text | 6.458 s |
+| GLM Q4_K_S | 4 — Auxiliary chat-title response | First generated delta | 2.376 s |
+| GLM Q4_K_S | 4 — Auxiliary chat-title response | First visible text | 2.376 s |
+| GLM Q4_K_S | 5 — SSD rolling-cache follow-up after reload | First generated delta | 11.130 s |
+| GLM Q4_K_S | 5 — SSD rolling-cache follow-up after reload | First visible text | 11.130 s |
+
+## Task adherence and accuracy
+
+### Passed cache-function workload
+
+All six models completed the bounded rolling-cache sequence: **three user prompts and five actual API responses per model, 30 responses total**. The initial prompt requested one real filesystem read. The model received the real tool result and answered; a later user prompt checked the remembered fact in the live slot. An auxiliary chat-title request then ran. After the model worker was unloaded/reloaded, a third user prompt checked the saved fact again through SSD restore. The tested saved facts were correct and the cache survived that lifecycle.
+
+The main requests included the active persona, nine enabled skill catalogue entries and 123 offered tool definitions. **Offered definitions are not executed tool calls**: this sequence executed one filesystem read per model, rather than exercising every tool. The title response intentionally used its smaller auxiliary setup. Context was 750,000 requested / 750,080 allocated, with roughly 29k–36k input tokens populated, not a filled 750k prompt.
+
+Earlier four-model q4_0/q4_0 checks separately passed two dependent filesystem reads, image recognition and title/follow-up lifecycle checks for the four 9B vision models. The original six-model rolling fact checks and those vision checks remain narrower evidence than a general autonomous-agent benchmark.
+
+### Failed complex agent workload
+
+The separate planned challenge used 24 CSV task rows, followed by a planned six-row delta. The first stage required seven eligibility conditions involving status, group, owner, cost, minutes, due date and blocked state; selected IDs, group aggregates, numeric sorting and the highest-cost task then had to be written as nested JSON and read back. **Every model failed that first baseline stage**, so delta and restart-continuation stages 2 and 3 were not performed.
+
+Huihui, Qwen2.5 and Heretic reached the 12-request loop limit without a final answer. PINQWEN's preserved reply met 6/13 strict fields and its saved report 4/13, with wrong group/top-cost results and format issues. Qwythos standard met 5/13 in both reply and saved report, with incorrect required nesting/types and report structure. GLM did not supply the required structured final answer (0/13 reply fields, 1/13 saved-report fields). These are strict required-schema/key/type/value checks, not a pure arithmetic score; formatting and answer-content problems were distinguished in the detailed audit.
+
+Some HTTP error bodies were lost in the first complex harness, a diagnostic limitation. An improved diagnostic was prepared but not run as a new qualification. These failures do **not** establish that the models are universally unusable, nor do they establish cache corruption as their cause. A separate two-response cached/cold control generated different outputs, executed no tools and did not assess answer quality; it proved neither numerical equivalence nor a universal quality benefit/loss. The successful cache sequence is not relabelled as a successful complex CSV task.
 
 
-| Model            | Tokens prefilled | Prefill | Generated tokens | Decode |
-| ---------------- | ---------------- | ------- | ---------------- | ------ |
-| Huihui Qwythos   | 29,161           | 429.29  | 94               | 69.83  |
-| PINQWEN          | 29,162           | 439.45  | 104              | 72.64  |
-| Qwen2.5 Instruct | 28,483           | 401.75  | 14               | 29.76  |
-| Qwythos standard | 29,187           | 423.72  | 98               | 69.96  |
-| Qwythos Heretic  | 29,237           | 455.60  | 117              | 73.40  |
-| GLM Q4_K_S       | 35,490           | 299.87  | 12               | 21.39  |
+### Recorded complex stage-1 metrics
 
-![Observed cache performance](benchmarks/rx6800xt/performance-chart.png)
+Totals below sum the recorded completed requests for the failed first stage; they are not completed-task throughput. Reused prefixes are counted again on every request. All models failed qualification before the planned delta and restart stages.
 
-[Vector chart](benchmarks/rx6800xt/performance-chart.svg) · [Chart tables](benchmarks/rx6800xt/performance-chart.md) · [Measurement methods](docs/measurements.md) · [JSON observations](benchmarks/rx6800xt/observations.json) · [14 cache observation rows](benchmarks/rx6800xt/cache-phases.csv)
+| Model | New tokens prefilled | Prefill | Generated tokens | Decode | Cached tokens, summed | Tool attempts | Reply / saved strict fields | Failure |
+|---|---:|---:|---:|---:|---:|---:|---|---|
+| Huihui Qwythos | 20,635 | 348.17 t/s | 8,995 | 69.68 t/s | 394,910 | 12 | No final answer / No final answer | request loop limit; no final answer |
+| PINQWEN | 18,953 | 384.87 t/s | 5,280 | 73.20 t/s | 203,765 | 6 | 6/13 / 4/13 | format adherence and strict structured-result accuracy failed |
+| Qwen2.5 Instruct | 16,285 | 189.90 t/s | 1,909 | 24.12 t/s | 354,508 | 12 | No final answer / No final answer | request loop limit; no final answer |
+| Qwythos standard | 19,150 | 415.23 t/s | 2,516 | 70.68 t/s | 198,718 | 6 | 5/13 / 5/13 | format adherence and strict structured-result accuracy failed |
+| Qwythos Heretic | 21,141 | 434.60 t/s | 6,463 | 73.73 t/s | 381,673 | 12 | No final answer / No final answer | request loop limit; no final answer |
+| GLM Q4_K_S | 18,655 | 267.45 t/s | 211 | 21.00 t/s | 89,951 | 2 | 0/13 / 1/13 | required structured final answer absent |
 
-## Native changes represented by the observations
+## SSD and resource limits
 
-| Area | Scope |
-|---|---|
-| RDNA2 HIP attention | Bounded temporary dequantization windows and numerically checked attention-result merging for selected cache routes; context is not shortened |
-| Dense KVarN paths | Selected low-bit cache formats with a bounded prefill route on this GPU |
-| SSD prefix state | Actual formatted/tokenized causal prefixes; model/runtime/cache identity checks, streamed state files, integrity checks and atomic publication |
-| Incremental prefix reuse | Tool/template changes are checked against actual matching prefixes; recurrent/hybrid state requires a valid saved checkpoint |
-| Cold loader readiness | A native two-second readiness window when retiring cold-load work; warm requests avoid an unconditional delay |
-| RAM admission | Payload plus operating reserve before cache operations; avoid charging the same resident saved payload twice |
-| GLM compatibility | Observation-end token and native output parsing; the measured setup also used a model-specific external chat adapter |
+Each model has an independent **80 GB** allowance and an **80 GB** per-file ceiling, without a global cache quota. Admission preserves **20 GB free SSD space**; these are ceilings, not reservations. Six full allowances require 480 GB, so available disk space can still refuse a save. Bounded 8 MiB transfers and metadata limits remain; no 80 GB RAM allocation or snapshot stress test is implied. The existing eight-thread and 6 GiB (6.44 GB) owned-system-RAM limits remain unchanged.
 
-The measured native base was `6e10ebe3a87e712911b7c9e0f9f36d7abd2a3552` with local patches. Recorded native binary identities are included in the JSON export. Measurements predate public publication and are not claims about an unmodified base commit or a branch containing only release-CI changes. Use the repository's final source/tag receipt for the published patch revision.
+The export excludes prompts, persona/skill bodies, tool schemas, arguments, tool results and generated answers. Original benchmark files and detailed diagnostics are retained separately.
 
-## Configuration and reproduction boundary
-
-Model weight quantization and K/V cache quantization are separate. Original weight quants are retained. The complete per-model settings and native build instructions are in [presets](docs/presets.md), [Windows HIP build notes](docs/build-windows-hip.md) and [SSD integration limitations](docs/auto-ssd-limitations.md).
-
-The recorded common settings were batch 512, one parallel slot, eight CPU and batch threads, Flash Attention on, direct I/O loading, maximum output 32,768, top-p 0.95, top-k 20, min-p 0, repeat penalty 1 and presence/frequency penalties 0. Per-model cache/micro-batch/temperature/tail choices appear above. Four vision models used matching Q8 projectors with an image-token limit of 512. Weights and projectors are not included.
-
-For a synthetic mechanics check use [the cache-probe template](prompts/cache-probe-template.txt) or [the dependent-tool template](prompts/workflow-template.txt). Replace the fixture placeholders and supply your own permitted tool set. A full replay of the reported rates requires the original private prefix, exact schemas, model files, runtime and host conditions; these private inputs are not redistributed.
-
-The observed safety envelope allowed at most 6.44 GB concurrent owned system RAM, kept at least 2.15 GB globally free, and used a 2.42 GB early-stop margin. The private client's process guard is not part of this native runtime distribution. Do not assume the repository alone enforces those application-level limits.
-
-## Publication checks
-
-The exported CPU codec/online-softmax fixture passed **460 assertions** against the measured runtime's `ggml-base.dll`, without loading a model or running a GPU test. [Validation receipt](docs/rdna2/publication-validation.json). The clean source patch, source provenance, JSON/CSV exports, image metadata and private-file exclusions were checked before publication. A clean unified native build and the sanitized GPU fixtures were not rerun for this upload.
-
-See [native source and test scope](docs/rdna2/native-changes.md) and the [source manifest](docs/rdna2/native-source-manifest.json) for the exact reviewed runtime files and retained compatibility restrictions.
+[Original README and all historical results](docs/history/README-v0.1.7.md) · [Detailed earlier diagnostics](docs/history/v0.1.8-development-diagnostics.md).

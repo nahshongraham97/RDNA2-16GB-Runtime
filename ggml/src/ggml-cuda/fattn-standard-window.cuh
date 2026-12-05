@@ -1,5 +1,5 @@
 #pragma once
-// Opt-in bounded scratch for standard Q4_0 K / Q3_0 or Q3_1 V on RDNA2.
+// Opt-in bounded scratch for standard Q4_0 K / Q3_0, Q3_1 or Q4_0 V on RDNA2.
 // Every KV row is visited; chunks change temporary storage, not attention span.
 // Included after fattn.cuh/fattn-tile.cuh by its single owning TU.
 #include "dequantize.cuh"
@@ -13,13 +13,13 @@ static bool ggml_cuda_fattn_standard_window_requested(int device, const ggml_ten
     // Keep the existing direct-quantized one/two-query decode route unchanged.
     if (amd_wmma_available(info.cc) || amd_mfma_available(info.cc) || info.warp_size != 32 ||
         q->type != GGML_TYPE_F32 || k->type != GGML_TYPE_Q4_0 ||
-        (v->type != GGML_TYPE_Q3_0 && v->type != GGML_TYPE_Q3_1) ||
+        (v->type != GGML_TYPE_Q3_0 && v->type != GGML_TYPE_Q3_1 && v->type != GGML_TYPE_Q4_0) ||
         q->ne[0] != 256 || k->ne[0] != 256 || v->ne[0] != 256 ||
         q->ne[1] <= 2 || q->ne[1] > 16 || q->ne[3] != 1 ||
         k->ne[1] <= 0 || k->ne[1] != v->ne[1] || k->ne[2] != 4 || v->ne[2] != 4 ||
         q->ne[2] != 16 || k->ne[3] != 1 || v->ne[3] != 1 ||
         k->nb[0] != sizeof(block_q4_0) ||
-        v->nb[0] != (v->type == GGML_TYPE_Q3_0 ? sizeof(block_q3_0) : sizeof(block_q3_1)) ||
+        v->nb[0] != ggml_type_size(v->type) ||
         !m || m->type != GGML_TYPE_F16 || m->ne[0] < k->ne[1] || m->ne[1] < q->ne[1] ||
         m->ne[2] != 1 || m->ne[3] != 1 || ggml_flash_attn_ext_has_indexed_bias(dst)) return false;
     for (int i=4;i<GGML_MAX_SRC;++i) if (dst->src[i]) return false;
@@ -39,7 +39,7 @@ static __global__ void ggml_cuda_fattn_standard_dequant_padded(
     if (token < true_length) {
         const char * row = side == 0 ? source_k + size_t(begin+token)*kn1 + size_t(head)*kn2 :
                                       source_v + size_t(begin+token)*vn1 + size_t(head)*vn2;
-        if (side == 0) dequantize_q4_0(row,ib,iqs,value);
+        if (side == 0 || value_type == GGML_TYPE_Q4_0) dequantize_q4_0(row,ib,iqs,value);
         else if (value_type == GGML_TYPE_Q3_0) dequantize_q3_0(row,ib,iqs,value);
         else dequantize_q3_1(row,ib,iqs,value);
     }

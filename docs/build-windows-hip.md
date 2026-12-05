@@ -1,14 +1,43 @@
 # Windows HIP build provenance
 
+## Per-model SSD allowance — v0.1.8
+
+The current release has an **80 GB per-model allowance** and an **80 GB per-file ceiling** (each 80,000,000,000 bytes). There is **no aggregate quota shared between models**. Saved setup, history and checkpoint generations for one model count toward that model's allowance; another model does not consume its quota. Model identity and actual token-prefix checks still isolate restore compatibility.
+
+These limits are ceilings, not physical reservations. Admission also preserves **20 GB of free SSD space**. Six 80 GB allowances total 480 GB, so a host with about 297 GB currently free cannot promise that all six can simultaneously fill their allowances. A save can be refused when physical space is insufficient even if that model has unused quota. Existing cache data is not cleaned up or moved as part of this configuration change.
+
+Streaming remains bounded to **8 MiB transfers** with separate bounded metadata/workspace. Increasing the file ceiling does not require an 80 GB RAM buffer, add model context or guarantee an 80 GB snapshot. Eight CPU threads, the **6 GiB (6.44 GB) owned system-RAM allowance**, free-RAM supervision and model presets remain unchanged. No 80 GB snapshot stress test is claimed.
+
+The older 32 GiB (34.36 GB) directory budget and 12 GB file ceiling below are historical. The installed per-model implementation passed all six rolling-cache sequences and all 30 recorded responses. The separate complex-workflow results and limitations are documented under task adherence; cache success does not establish general agent accuracy.
+
+
+
+## 2026-12-04 Q4 pair and rolling snapshot source
+
+The complete historical build records and configure matrix below are preserved. For the current Q4 candidate, append **q4_0-q4_0** to the original explicit Flash Attention matrix:
+
+```text
+GGML_CUDA_FA_QUANTS=f16-f16,q4_0-q3_0,q4_0-q3_1,q4_0-q2_0s,q3_1-q2_1,q3_1-q2_0s,q4_0-q4_0
+```
+
+Recompile the affected attention translation unit and newly enabled vector-pair object, then relink the compatible HIP backend. The qualified bounded prefill adapter now accepts q4_0 values with the same 1,024-row chunks and unchanged one/two-query decode selection. This change does not enable unsafe math, alter WMMA eligibility, reduce context or change model weights. [New model results and scope](q4-and-rolling-cache.md).
+
+Rolling-history support rebuilds server context against the updated `server-auto-ssd.h`. A clean unified reproducible build is not claimed by these targeted records. Runtime identity, state integrity and actual causal token-prefix matching remain required.
+
+The standalone Windows fixtures `tests/rdna2/test-q4-window-gpu.cpp` and `tests/rdna2/test-rolling-cache.cpp` cover independent FP64 attention comparison and small policy/atomic-publication checks. Build them against this checkout's compatible ggml/HIP and vendor hash libraries. The rolling fixture requires one explicit writable scratch-directory argument on any Windows drive, not a model or private request. The GPU fixture loads no model and checks free-RAM/GPU-memory admission. Neither fixture measures long-context model quality.
+
+
+The final server additionally uses exact Windows CNG SHA-256 with portable fallback, skips redundant prior-generation hashing when the retention decision cannot use it, and captures formatter-marked stable input boundaries. The checked standalone sources `tests/rdna2/test-cng-sha.cpp` and `tests/rdna2/test-rolling-common-json.cpp` accompany the policy and GPU fixtures. The public synthetic actual-wrapper fixture was compiled and passed 23 checks without private requests or model calls.
+
 ## v0.1.7 warm-slot restore selection
 
 Only the server implementation was rebuilt for the warm-slot SSD selection fix; the core, HIP and common modules are unchanged. The isolated build recompiled `server-context.cpp` and `server-models.cpp` and relinked the existing server libraries. Twenty-seven small CPU eligibility/preference checks passed. The actual GLM Msty UI sequence then confirmed setup restore, title-request retention and a follow-up restore of 36,619 tokens despite a two-token live common prefix. [UI observations and timing scope](ui-lifecycle-validation.md). This does not extend the historical six-model benchmark qualification or establish a full-size snapshot result.
 
-## v0.1.4 bounded streaming SSD state
+## Historical v0.1.4 bounded streaming SSD state
 
-The core file-state reader/writer now uses at most 8 MiB transfer chunks instead of retaining the serialized snapshot payload in RAM. The reader retains bounded operation/token metadata and stages required additional payload on disk; preparation validates state structure before commit. Server admission accounts for bounded workspace and operating reserve instead of requiring free RAM equal to the file length. The 12 GB per-file ceiling, atomic publication, payload hashing and causal-prefix checks remain enforced.
+The core file-state reader/writer now uses at most 8 MiB transfer chunks instead of retaining the serialized snapshot payload in RAM. The reader retains bounded operation/token metadata and stages required additional payload on disk; preparation validates state structure before commit. Server admission accounts for bounded workspace and operating reserve instead of requiring free RAM equal to the file length. That version retained its 12 GB per-file ceiling, atomic publication, payload hashing and causal-prefix checks. The current v0.1.8 quotas are described above.
 
-This change requires rebuilding core state-I/O translation units plus the server context/models translation units. The isolated build retains the qualified HIP/common modules and other existing objects. Build output and receipts identify the current DLLs; a clean unified reproducible build is not claimed. The launcher uses eight threads, the existing 6144 MiB owned-RAM limit (6 GiB; 6.44 GB) and a 2 GiB free-system-RAM target. **New core/server module identities require a one-time cache rebuild.** No full 12 GB snapshot stress test, model rerun or new performance benchmark is claimed. See [long-prompt and fallback behavior](ssd-streaming.md).
+This change requires rebuilding core state-I/O translation units plus the server context/models translation units. The isolated build retains the qualified HIP/common modules and other existing objects. Build output and receipts identify the current DLLs; a clean unified reproducible build is not claimed. The launcher uses eight threads, the existing 6144 MiB owned-RAM limit (6 GiB; 6.44 GB) and a 2 GiB free-system-RAM target. **New core/server module identities require a one-time cache rebuild.** No full 12 GB snapshot stress test, model rerun or new performance benchmark was claimed for v0.1.4; current v0.1.8 response measurements are reported separately. See [long-prompt and fallback behavior](ssd-streaming.md).
 
 ## Historical v0.1.3 SSD snapshot ceiling
 

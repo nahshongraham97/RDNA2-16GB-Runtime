@@ -145,6 +145,25 @@ public static class RDNA2CacheNativeV1 {
    if(length<24||length>limit)throw new InvalidDataException("GGUF aligned header limit");return length;
   }
  }
+ public static string ChatTemplate(string path) {
+  using(var f=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read))using(var r=new BinaryReader(f)) {
+   long limit=Math.Min(f.Length,64L*1024*1024);Bound(r,limit,24);
+   if(Encoding.ASCII.GetString(r.ReadBytes(4))!="GGUF")throw new InvalidDataException("Missing GGUF magic");
+   uint version=U32(r,limit);if(version!=2&&version!=3)throw new InvalidDataException("Unsupported GGUF version");
+   ulong tensors=U64(r,limit),metadata=U64(r,limit);if(tensors>1000000||metadata>1000000)throw new InvalidDataException("GGUF item count");
+   string found=null;
+   for(ulong i=0;i<metadata;i++) {
+    string key=Text(r,limit,true);uint type=U32(r,limit);
+    if(key=="tokenizer.chat_template") {
+     if(found!=null||type!=8)throw new InvalidDataException("Missing or ambiguous string chat template");
+     ulong size=U64(r,limit);if(size>1024*1024)throw new InvalidDataException("Chat template exceeds1MiB");Bound(r,limit,(long)size);
+     found=new UTF8Encoding(false,true).GetString(r.ReadBytes((int)size));
+    } else Value(r,limit,type,0);
+   }
+   if(found==null)throw new InvalidDataException("GGUF has no tokenizer.chat_template string");
+   return found;
+  }
+ }
 }
 '@ -ErrorAction Stop|Out-Null
  } finally {$env:TEMP=$oldTemp;$env:TMP=$oldTmp}
@@ -187,6 +206,34 @@ function Get-Rdna2CacheConfig($Preset) {
  if($ctx -ne 750000 -or $config.n_parallel -ne 1 -or $config.n_threads -ne 8 -or $config.n_threads_batch -ne 8 -or $config.n_gpu_layers -ne 99 -or !$config.cache_type_k -or !$config.cache_type_v){throw 'Automatic caching requires the reviewed750k/eight-thread/full-GPU preset'}
  return $config
 }
+function ConvertTo-Rdna2PreservedReasoningTemplate([string]$Template) {
+ $original='{%- if loop.index0 > ns.last_query_index %}'
+ $replacement='{%- if preserve_reasoning|default(true) or loop.index0 > ns.last_query_index %}'
+ $oldCount=[regex]::Matches($Template,[regex]::Escape($original)).Count
+ $newCount=[regex]::Matches($Template,[regex]::Escape($replacement)).Count
+ if($oldCount -eq 0 -and $newCount -eq 1){return $Template}
+ if($oldCount -ne 1 -or $newCount -ne 0){throw 'Unsupported reasoning-history template: expected exactly one reviewed condition; no template was written.'}
+ return $Template.Replace($original,$replacement)
+}
+function New-Rdna2ReasoningTemplate([string]$Root,$Preset,$Paths,[string]$DataDirectory='') {
+ if(!(Get-Rdna2CacheValue $Preset 'preserve_historical_reasoning' $false)){return [string](Get-Rdna2CacheValue $Paths 'template' '')}
+ $id=[string](Get-Rdna2CacheValue $Preset 'model_id')
+ if($id -cnotin @('Huihui-Qwythos-9B-Claude-Mythos-5-1M-abliterated-Q4_K.gguf','PINQWEN-3.5-9B-1M-BF16.i1-Q4_K_S.gguf')){throw 'Reasoning-history template adaptation is reviewed for Huihui and PINQWEN only.'}
+ $data=Get-Rdna2CacheDataDirectory $Root $DataDirectory
+ Initialize-Rdna2CacheNative -Root $Root -DataDirectory $data
+ $model=[string](Get-Rdna2CacheValue $Paths 'model');$facts=Get-Rdna2CacheFileFacts $model -Gguf
+ $original=[RDNA2CacheNativeV1]::ChatTemplate($model)
+ $patched=ConvertTo-Rdna2PreservedReasoningTemplate $original
+ $after=Get-Rdna2CacheFileFacts $model -Gguf
+ if((ConvertTo-Rdna2CacheJson $facts) -cne (ConvertTo-Rdna2CacheJson $after)){throw 'Model metadata changed during template extraction; no template was written.'}
+ $directory=Get-Rdna2CacheWritableDirectory (Join-Path (Join-Path $data 'ssd-cache') 'templates')
+ $target=Join-Path $directory ($facts.header_sha256+'.jinja');$backup=Join-Path $directory ($facts.header_sha256+'.original.jinja')
+ foreach($item in @(@{path=$backup;text=$original},@{path=$target;text=$patched})){
+  if(Test-Path -LiteralPath $item.path){if([IO.File]::ReadAllText($item.path) -cne $item.text){throw 'An existing generated template or original backup differs; refusing to overwrite it.'}}
+  else{Write-Rdna2CacheAtomic $item.path $item.text}
+ }
+ return $target
+}
 function Write-Rdna2CacheAtomic([string]$Path,[string]$Json) {
  $parent=Split-Path -Parent $Path;[IO.Directory]::CreateDirectory($parent)|Out-Null
  $temp=Join-Path $parent ([IO.Path]::GetFileName($Path)+'.'+[Guid]::NewGuid().ToString('N')+'.tmp')
@@ -227,12 +274,15 @@ function New-Rdna2CachePolicy {
   $entries=@();foreach($known in $ids){
    if($known -ceq $id){$item=$identity;$entry=@{model_id=$known;identity=$item;fingerprint=(Get-Rdna2CacheTextHash (ConvertTo-Rdna2CacheJson $item));soft=$soft}}
    else{$item=@{model_id=$known;prefix_mode='incremental_pre_prompt_v1';model=@{path=''}};$entry=@{model_id=$known;identity=$item;fingerprint=(Get-Rdna2CacheTextHash (ConvertTo-Rdna2CacheJson $item));inactive=$true}}
+   $entry.max_model_bytes=[int64]80000000000
+   $entry.cache_dir=Join-Path (Join-Path $cache 'models') (Get-Rdna2CacheTextHash $known)
+   [void][IO.Directory]::CreateDirectory($entry.cache_dir)
    $entries+=,$entry
   }
   # The native exact-six admission guard reads all IDs but verifies file/config
   # facts only for the selected matching model path. Empty-path placeholders can
   # never match a canonical model path and never authorize another local file.
-  $policy=@{schema=[int64]3;prefix_mode='incremental_pre_prompt_v1';cache_dir=$cache;max_file_bytes=[int64]12000000000;reserve_ram_bytes=[int64]2684354560;max_total_bytes=[int64]34359738368;entries=$entries}
+  $policy=@{schema=[int64]3;prefix_mode='incremental_pre_prompt_v1';cache_dir=$cache;max_file_bytes=[int64]80000000000;max_model_bytes=[int64]80000000000;reserve_ram_bytes=[int64]2684354560;entries=$entries}
   Write-Rdna2CacheAtomic $PolicyPath (ConvertTo-Rdna2CacheJson $policy)
   $selected=@($entries|Where-Object{$_.model_id -ceq $id})[0]
   return [pscustomobject]@{Enabled=$true;PolicyPath=$PolicyPath;CacheDirectory=$cache;Fingerprint=$selected.fingerprint;Environment=@{MSTY_AUTO_SSD_CACHE_DISABLED='0';MSTY_AUTO_SSD_CACHE_POLICY=$PolicyPath};Reason='Native incremental SSD prefix caching enabled; resource/identity/prefix refusals use normal prefill';Schema=3;SelectedModelId=$id;InactiveModelEntries=5}

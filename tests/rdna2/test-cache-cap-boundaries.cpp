@@ -4,7 +4,7 @@ int main() {
  using namespace server_auto_ssd;
  unsigned count=0;
  auto check=[&](bool pass){++count;if(!pass)throw std::runtime_error("cap boundary failure");};
- check(max_file_limit==12000000000ull);
+ check(max_file_limit==80000000000ull);
  check(max_file_limit>0xffffffffull);
  check(!admit(0,UINT64_MAX));
  check(admit(max_file_limit,stream_workspace+ram_reserve));

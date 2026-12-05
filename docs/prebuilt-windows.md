@@ -1,8 +1,31 @@
 # Prebuilt Windows HIP preview
 
+## Per-model SSD allowance — v0.1.8
+
+The current release has an **80 GB per-model allowance** and an **80 GB per-file ceiling** (each 80,000,000,000 bytes). There is **no aggregate quota shared between models**. Saved setup, history and checkpoint generations for one model count toward that model's allowance; another model does not consume its quota. Model identity and actual token-prefix checks still isolate restore compatibility.
+
+These limits are ceilings, not physical reservations. Admission also preserves **20 GB of free SSD space**. Six 80 GB allowances total 480 GB, so a host with about 297 GB currently free cannot promise that all six can simultaneously fill their allowances. A save can be refused when physical space is insufficient even if that model has unused quota. Existing cache data is not cleaned up or moved as part of this configuration change.
+
+Streaming remains bounded to **8 MiB transfers** with separate bounded metadata/workspace. Increasing the file ceiling does not require an 80 GB RAM buffer, add model context or guarantee an 80 GB snapshot. Eight CPU threads, the **6 GiB (6.44 GB) owned system-RAM allowance**, free-RAM supervision and model presets remain unchanged. No 80 GB snapshot stress test is claimed.
+
+The older 32 GiB (34.36 GB) directory budget and 12 GB file ceiling below are historical. The installed per-model implementation passed all six rolling-cache sequences and all 30 recorded responses. The separate complex-workflow results and limitations are documented under task adherence; cache success does not establish general agent accuracy.
+
+
+
+## v0.1.8 package
+
+[Download the v0.1.8 Windows HIP ZIP and checksum](https://github.com/nahshongraham97/RDNA2-16GB-Runtime/releases/tag/v0.1.8-windows-hip-preview). Extract it completely, then double-click **Start-RDNA2.cmd**.
+
+The v0.1.8 source/package updates the HIP attention and server implementation for symmetric Q4 and stable per-conversation working snapshots. The four 9B presets use q4_0/q4_0, Qwen2.5 uses KVarN4/4, and GLM's numeric preset is unchanged. For Huihui/PINQWEN, the launcher automatically derives a reasoning-preserving sidecar from the user's own GGUF template; no model template is bundled. **Start-RDNA2.cmd** remains the native entry point. [New measurements and exact provenance](q4-and-rolling-cache.md).
+
+The native ZIP also includes independently authored optional Msty integration utilities under `scripts/msty`, with their own installer/readme; it contains no Msty application archive or private configuration. Those utilities are separate from the native launcher and do not reproduce the private persona/skills installation used in the benchmarks. Runtime/model/template identity changes can require a one-time fresh prefix build; the package never bypasses compatibility checks to reinterpret an old cache.
+
+The v0.1.7 description below is retained as historical package provenance. Its statements that HIP was unchanged and no new inference tests were run belong to that earlier artifact, not to the new Q4/rolling measurements. A release tag/checksum must identify the final validated v0.1.8 archive before downloading it.
+
+
 **For compatible 16 GB RDNA 2 GPUs; benchmarked on the RX 6800 XT.** The current Windows HIP package targets `gfx1030`, shared by the RX 6800, RX 6800 XT, RX 6900 XT and RX 6950 XT. Those cards are the intended audience, rather than hardware that becomes compatible only after a benchmark is published.
 
-Download the ZIP and `SHA256SUMS.txt` from [the v0.1.7 Windows HIP preview](https://github.com/nahshongraham97/RDNA2-16GB-Runtime/releases/tag/v0.1.7-windows-hip-preview). The package contains the Windows x64 **gfx1030** server/CLI, matching native libraries, TheRock HIP/BLAS dependencies, six presets, a PowerShell launcher and an independently authored chat interface. This version rebuilds the core and server implementation for bounded streaming SSD state I/O and workspace admission. HIP/common modules remain unchanged. No new model benchmark or full 12 GB snapshot stress test is claimed.
+Historical package provenance: [v0.1.7 Windows HIP preview](https://github.com/nahshongraham97/RDNA2-16GB-Runtime/releases/tag/v0.1.7-windows-hip-preview) contained the Windows x64 **gfx1030** server/CLI, matching native libraries, TheRock HIP/BLAS dependencies, six presets, a PowerShell launcher and an independently authored chat interface. That release retained its prior HIP/common modules and did not add model benchmarks or a full 12 GB snapshot stress test. Those statements describe v0.1.7 only; use the v0.1.8 download above for the current HIP/server and 80 GB per-model update.
 
 No compilation, Python installation or separate ROCm SDK is needed. Install the [Microsoft Visual C++ x64 runtime](https://aka.ms/vs/17/release/vc_redist.x64.exe) if it is absent. Microsoft system DLLs are not copied into the ZIP. An AMD driver capable of running the included HIP runtime is required. Published speeds and resource measurements belong to the RX 6800 XT benchmark host; performance on other compatible cards can differ. Other GPU architectures, including gfx1031/gfx1032, RDNA 3 and RDNA 4, need their matching runtime/kernel/library package and supported cache paths.
 
@@ -24,14 +47,14 @@ The launcher uses an owned Windows job with eight logical processors, BelowNorma
 
 - The browser interface is new MIT-licensed client code. It does not contain Msty application assets or implement Msty personas, Skills Studio or MCP execution.
 - External tool-capable clients can send Chat Completions tool schemas to the native API and execute returned calls themselves. The client owns tool authorization, execution and continuation.
-- **Snapshot capacity:** 12 GB per serialized KV-state file, with 8 MiB transfer chunks and separate bounded metadata/staging costs, within the 34.36 GB steady owned-cache budget. RAM, context and GPU workspace safeguards remain enforced. Full 12 GB snapshots have not been stress-tested. [Details](ssd-streaming.md).
+- **Snapshot capacity:** 80 GB per serialized KV-state file and 80 GB aggregate independently for each model, with no shared quota. Bounded 8 MiB transfers and metadata/staging costs remain, and publication preserves 20 GB physically free on the SSD. These are ceilings, not reservations. RAM, context and GPU workspace safeguards remain enforced; no 80 GB snapshot stress test is claimed. [Details](ssd-streaming.md).
 - **Automatic SSD save/restore is enabled for all six presets.** Before starting the selected model, the launcher generates a local identity policy from its GGUF/projector, native modules, preset and scoped environment. Cache storage is selected automatically inside writable user data beside the installation, with a per-user LocalAppData fallback when needed. There is no fixed-drive requirement or manual cache setup. Nothing is imported from Msty. Setup/history boundaries and matching token prefixes are derived inside the native server for ordinary OpenAI Chat Completions requests, so compatible apps need no custom cache fields. The first eligible request creates a snapshot; later requests/processes automatically restore matching prefixes when resource admission permits.
-- Published timing charts are the earlier private integration's twelve accepted ordinary-API cache probes. They remain historical evidence, rather than new v0.1.4 inference results or full-size snapshot qualification. These observations do not establish tool-workload passes in every external client.
+- Current timing charts record all six bounded v0.1.8 cache sequences and 30 responses. The earlier private integration's twelve accepted ordinary-API cases remain historical evidence. Neither set establishes fully populated context quality, every offered tool, or every external client.
 - The UI opens after readiness; on first use the selected model must load. This ZIP is not a Msty installer or application patch.
 
 ## Provenance
 
-The release combines qualified prebuilt dependencies with rebuilt core/server DLLs for bounded streaming SSD state I/O. HIP and common DLL identities remain unchanged. The qualified production base was source commit `4ab9ad24796c005d1084deacce53517699c8edaa`, based on BeeLlama v0.5.1 commit `6e10ebe3a87e712911b7c9e0f9f36d7abd2a3552`. Historical v0.1.2/v0.1.3 receipts retain their original scope; the current package manifest identifies the new DLLs. **Their changed identities require a one-time fresh prefix-cache build.** No new model benchmarks or full 12 GB snapshot stress test were run. See [build provenance](build-windows-hip.md) and [long-prompt behavior](ssd-streaming.md).
+The v0.1.8 release combines qualified prebuilt dependencies, the bounded-streaming core, the current server implementation and the updated Q4-capable HIP backend. Common-module identity is retained. The earlier qualified production base was source commit `4ab9ad24796c005d1084deacce53517699c8edaa`, based on BeeLlama v0.5.1 commit `6e10ebe3a87e712911b7c9e0f9f36d7abd2a3552`. Historical receipts retain their original scope; the current package manifest identifies the exact DLLs and source commit. A changed runtime/model/template identity can require a one-time prefix rebuild. The current six-sequence/30-response cache validation is reported separately from earlier observations and failed complex-task qualification; no 80 GB stress test is claimed. See [build provenance](build-windows-hip.md) and [long-prompt behavior](ssd-streaming.md).
 
 `package-manifest.json` records paths, sizes and SHA-256 hashes; `runtime-copy-manifest.json` identifies copied native components. Component licenses and notices accompany the binary package. See [build provenance](build-windows-hip.md) for the mixed build history and clean-build limitations. The package is unsigned; checksums verify download integrity, not an independent publisher signature.
 

@@ -9,6 +9,16 @@ $env:TEMP=$work;$env:TMP=$work
 $script:checks=0
 function Check($value,[string]$label){$script:checks++;if(!$value){throw "FAILED:$label"}}
 function Reject([scriptblock]$action,[string]$label){$rejected=$false;try{&$action|Out-Null}catch{$rejected=$true};Check $rejected $label}
+function Write-ModelFixture([string]$File,[bool]$NeedsTemplate) {
+ if(!$NeedsTemplate){[IO.File]::WriteAllBytes($File,[Text.Encoding]::ASCII.GetBytes('GGUF'+('x'*20)));return}
+ $stream=[IO.File]::Open($File,[IO.FileMode]::Create,[IO.FileAccess]::Write,[IO.FileShare]::None);$writer=New-Object IO.BinaryWriter($stream)
+ try{
+  $writer.Write([Text.Encoding]::ASCII.GetBytes('GGUF'));$writer.Write([uint32]3);$writer.Write([uint64]0);$writer.Write([uint64]1)
+  $key=[Text.Encoding]::UTF8.GetBytes('tokenizer.chat_template');$writer.Write([uint64]$key.Length);$writer.Write($key);$writer.Write([uint32]8)
+  $text=[Text.Encoding]::UTF8.GetBytes('synthetic fixture {%- if loop.index0 > ns.last_query_index %}');$writer.Write([uint64]$text.Length);$writer.Write($text)
+  while($stream.Position%32){$writer.Write([byte]0)}
+ }finally{$writer.Dispose()}
+}
 foreach($file in @('Start-RDNA2.ps1','RDNA2.Launcher.ps1','tests\Test-Launcher.ps1')){$tokens=$null;$errors=$null;[Management.Automation.Language.Parser]::ParseFile((Join-Path $root $file),[ref]$tokens,[ref]$errors)|Out-Null;Check ($errors.Count -eq 0) "syntax:$file"}
 Add-Type -Path (Join-Path $root 'RDNA2.Job.cs');Check ($null -ne ('RDNA2Portable.OwnedJob' -as [type])) 'owned job helper compiles without creating a job'
 $presets=@(Get-Rdna2Presets $root);Check ($presets.Count -eq 6) 'six presets';Check (@($presets|Where-Object vision).Count -eq 4) 'four vision presets'
@@ -22,12 +32,12 @@ Reject {Test-Rdna2Limits @{MaxSystemRamMiB=6145;MinFreeRamMiB=2048}} 'cannot loo
 Reject {Test-Rdna2Limits @{MaxSystemRamMiB=6144;MinFreeRamMiB=2047}} 'cannot lower free reserve'
 foreach($preset in $presets){
  $dir=Join-Path $work ([string][array]::IndexOf($presets,$preset));New-Item -ItemType Directory -Force -Path $dir|Out-Null
- $model=Join-Path $dir $preset.model_id;[IO.File]::WriteAllBytes($model,[Text.Encoding]::ASCII.GetBytes('GGUF'+('x'*20)))
+ $model=Join-Path $dir $preset.model_id;Write-ModelFixture $model ([bool](Get-Rdna2CacheValue $preset 'preserve_historical_reasoning' $false))
  $paths=@{model=$model;projector='';template=''}
  if($preset.vision){$name=[IO.Path]::GetFileName(([string]$preset.ini.mmproj).Replace('/','\'));$paths.projector=Join-Path $dir $name;[IO.File]::WriteAllBytes($paths.projector,[Text.Encoding]::ASCII.GetBytes('GGUF'+('p'*20)))}
  if($preset.model_id -like 'glm-*'){$paths.template=Join-Path $dir 'glm4-openai-tools.jinja';[IO.File]::WriteAllText($paths.template,'{{ messages }}')}
  Check (Test-Rdna2ModelPaths $preset $paths) 'complete model requirements'
- $argumentsList=New-Rdna2Arguments $preset $paths 8080 'relative webui' 'relative ui.json'
+ $argumentsList=New-Rdna2Arguments $preset $paths 8080 'relative webui' 'relative ui.json' $dir
  foreach($pair in @(@('--ctx-size','750000'),@('--threads','8'),@('--threads-batch','8'),@('--n-predict','32768'),@('--host','127.0.0.1'),@('--alias',$preset.model_id))){$at=[array]::IndexOf($argumentsList,$pair[0]);Check ($at -ge 0 -and $argumentsList[$at+1] -eq $pair[1]) "argument:$($pair[0])"}
  Check ($argumentsList -contains '--path') 'external UI path';Check ($argumentsList -contains '--jinja') 'native Jinja';Check ($argumentsList -notcontains '--no-webui') 'UI available'
  $ui=New-Rdna2UiConfig $preset;Check ($ui.max_tokens -eq 32768) 'UI max';Check (($ui.customJson|ConvertFrom-Json).parallel_tool_calls -eq $false) 'nonparallel request'

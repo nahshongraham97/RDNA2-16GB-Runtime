@@ -1,8 +1,23 @@
 # SSD streaming, RAM limits and long prompts
 
+## Per-model SSD allowance — v0.1.8
+
+The current release has an **80 GB per-model allowance** and an **80 GB per-file ceiling** (each 80,000,000,000 bytes). There is **no aggregate quota shared between models**. Saved setup, history and checkpoint generations for one model count toward that model's allowance; another model does not consume its quota. Model identity and actual token-prefix checks still isolate restore compatibility.
+
+These limits are ceilings, not physical reservations. Admission also preserves **20 GB of free SSD space**. Six 80 GB allowances total 480 GB, so a host with about 297 GB currently free cannot promise that all six can simultaneously fill their allowances. A save can be refused when physical space is insufficient even if that model has unused quota. Existing cache data is not cleaned up or moved as part of this configuration change.
+
+Streaming remains bounded to **8 MiB transfers** with separate bounded metadata/workspace. Increasing the file ceiling does not require an 80 GB RAM buffer, add model context or guarantee an 80 GB snapshot. Eight CPU threads, the **6 GiB (6.44 GB) owned system-RAM allowance**, free-RAM supervision and model presets remain unchanged. No 80 GB snapshot stress test is claimed.
+
+The older 32 GiB (34.36 GB) directory budget and 12 GB file ceiling below are historical. The installed per-model implementation passed all six rolling-cache sequences and all 30 recorded responses. The separate complex-workflow results and limitations are documented under task adherence; cache success does not establish general agent accuracy.
+
+
+
+## Earlier quota descriptions (historical; retained)
+
+
 Version 0.1.4 saves and restores serialized KV-state files through transfer chunks of at most **8 MiB** (0.0084 GB). The whole snapshot is not retained in a system-RAM payload vector. Token lists, operation descriptors and other staging have separate bounded costs; required additional staging uses SSD space. Temporary staging can require disk space beyond the steady published generations.
 
-The file ceiling is **12 GB** (12,000,000,000 bytes). The steady owned-cache budget is **34.36 GB**. These are serialized KV-state sizes, rather than raw document/upload allowances or additional model context. Save/restore still checks model/runtime/configuration identity, file integrity, workspace, operating RAM reserve and valid causal token prefixes.
+Historically, v0.1.4 used a **12 GB** file ceiling (12,000,000,000 bytes) and a shared **34.36 GB** steady owned-cache budget. These were serialized KV-state sizes, rather than raw document/upload allowances or additional model context. Current v0.1.8 limits are the independent 80 GB per-model/per-file ceilings above. Save/restore still checks model/runtime/configuration identity, file integrity, workspace, operating RAM reserve and valid causal token prefixes.
 
 Admission reserves **192 MiB** (0.20 GB) for transfer buffers, bounded descriptors and token envelopes, plus the existing **2.68 GB** free-RAM reserve. It does not require free RAM equal to the snapshot's file size. Deferred transfer descriptors are capped at 32 MiB and token envelopes at 16 MiB; exceeding a metadata limit safely refuses that snapshot. Windows output is flushed periodically, and owned staging uses write-through disk storage with a bounded 1 MiB stream buffer.
 
@@ -12,15 +27,17 @@ The launcher keeps **eight CPU threads** and the existing **6 GiB** owned-system
 
 ## Behavior & Limits
 
+- **Separate working history:** the setup snapshot remains independent of a per-model/conversation rolling snapshot captured through the last stable input prompt part, with input-minus-one fallback, including completed tool results. Stable `X-Conversation-Id` or optional metadata IDs provide reliable chat namespaces; identical first-message fallback keys can compete. [Capture boundaries, restarts, compaction and new Q4 results](q4-and-rolling-cache.md).
+
 - **Warm-slot SSD reuse (v0.1.7):** a short live auxiliary prefix no longer prevents a better validated SSD prefix from being considered before decoding the next request. The runtime retains live reuse when it is already as good or better. In the actual GLM UI sequence, a follow-up after title generation restored 36,619 input tokens and prefilled only 11 new tokens. [Exact observations and scope](ui-lifecycle-validation.md).
 
 - **Auxiliary-request retention (v0.1.6):** a smaller setup with a different tool schema cannot overwrite a valid larger committed setup. Its save callback is skipped and the original manifest/payload stay intact. This protects full-tool setup snapshots from small no-tools title requests. It is a retention rule, not independent storage for every possible setup variant; same-schema edits and larger changed-schema setups can still replace the current setup.
 
 - **100k/200k prompt growth:** reuse only a valid matching setup/history prefix; prefill every remaining token. A changed earlier prefix or an unavailable snapshot can require more recomputation than only the latest message.
-- **File or workspace limit:** skip the refused snapshot, try a smaller eligible prefix or use standard prefill. The complete incoming prompt remains unchanged; the 12 GB file cap never silently drops user tokens.
+- **File, per-model quota, physical-space or workspace limit:** skip the refused snapshot, try a smaller eligible prefix or use standard prefill. The complete incoming prompt remains unchanged; the current 80 GB file/model ceilings never silently drop user tokens.
 - **Context overflow:** the configured 750k context remains a separate limit. Input/output that cannot fit needs the existing context-limit handling; SSD caching does not expand context or introduce cache-driven prompt trimming.
 - **Version distinction:** v0.1.3 raised the disk ceiling but still admitted RAM for the whole payload. v0.1.4 bounds file-backed transfers, including secondary payload/staging reads, without retaining a whole-snapshot RAM buffer. Other in-memory restore paths are separate.
-- **Evidence:** bounded transfer sizes and source/build records describe implementation limits. They are not a measured 12 GB restore, a measured peak-memory claim or proof of coherence at 100k/200k tokens. Historical benchmarks remain unchanged.
+- **Evidence:** bounded transfer sizes and source/build records describe implementation limits. They do not establish an 80 GB restore or coherence at 100k/200k tokens. Historical measurements remain unchanged; current measured cache behavior is reported in the 30-response results.
 
 ## What happens at 100k or 200k prompt tokens
 
@@ -34,7 +51,7 @@ For a text-only example with a 28k-token matching setup, a **100k-token total in
 | Matching cached setup, followed by a new 200k-token user prompt | Restore the eligible matching setup, then prefill all 200k new user tokens. |
 | A later request includes unchanged history previously saved as a valid prefix | The matching history may be restored; only its changed/new suffix requires prefill. |
 | The best candidate is too large, corrupt, incompatible or lacks workspace | Try another eligible smaller matching snapshot, or process the complete prompt by normal prefill. |
-| A newly computed history snapshot would exceed 12 GB | Skip that snapshot publication. Keep the valid prior generation and continue the request. |
+| A newly computed history snapshot would exceed 80 GB, its model's remaining allowance, or the physical-space reserve | Skip that snapshot publication. Keep the valid prior generation and continue the request. |
 
 The file cap does **not** silently truncate the current prompt or shorten a snapshot into an invalid state. Dense-model causal-prefix reuse may deliberately retain only an aligned matching prefix and recompute the remaining dependent tokens. Recurrent/hybrid models require a valid whole saved checkpoint. Both preserve the full incoming prompt's computation.
 
@@ -48,6 +65,6 @@ Prompt evaluation runs through the preset's batches and micro-batches; a 100k-to
 
 ## Validation scope
 
-No full 12 GB snapshot stress test, model rerun, new speed measurement or new 100k/200k coherence result is claimed for this update. The published six-model metrics remain the earlier measured observations. The current source/build receipts describe the implementation and binaries, rather than extending those historical measurements.
+The installed v0.1.8 per-model implementation passed six cache lifecycle sequences and all 30 timed responses. These are bounded populated-context measurements, not an 80 GB snapshot stress test, fully populated 750k benchmark or new 100k/200k coherence result. Earlier measurements retain their original scope.
 
-The implementation passed **24 small admission checks** and **13 actual streaming reader/writer CPU checks** using an 8,388,645-byte file. The latter verified an 8,388,608-byte maximum transfer, deferred preparation, owned disk staging, cancellation, range rejection, write-denied source pinning and temporary-file cleanup. This is small implementation validation, not a 12 GB or model-inference benchmark.
+Historical v0.1.4 implementation validation passed **24 small admission checks** and **13 streaming reader/writer CPU checks** using an 8,388,645-byte file. The latter verified an 8,388,608-byte maximum transfer, deferred preparation, owned disk staging, cancellation, range rejection, write-denied source pinning and temporary-file cleanup. Those were small implementation checks, not a 12 GB or model-inference benchmark. Current per-model quota/path checks and native response evidence are recorded in the v0.1.8 verification notes.

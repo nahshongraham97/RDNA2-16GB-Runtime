@@ -8,7 +8,7 @@ int main(int argc,char **argv) {
  try {
   if(argc!=2)throw std::runtime_error("expected isolated scratch directory");
   fs::create_directories(fs::u8path(argv[1]));
-  policy cache;cache.enabled=true;cache.dir=fs::u8path(canonical(argv[1]));cache.model_id="glm-4-9b-chat-1m.i1-Q4_K_S.gguf";cache.fingerprint=std::string(64,'f');cache.max_total=32ull*1024*1024*1024;cache.select_kind("setup");
+  policy cache;cache.enabled=true;cache.dir=fs::u8path(canonical(argv[1]));cache.model_id="glm-4-9b-chat-1m.i1-Q4_K_S.gguf";cache.fingerprint=std::string(64,'f');cache.max_model=max_model_limit;cache.select_kind("setup");
   const auto tools=digest("full tools"),auxiliary_tools=digest("[]");std::string reason;int saved=0;
   const bool initial=cache.publish(128,digest("full setup"),36604,tools,[&](const fs::path&p){++saved;bytes(p,'a',128);return size_t(128);},reason);
   if(!initial)throw std::runtime_error("initial fixture save refused: "+reason);

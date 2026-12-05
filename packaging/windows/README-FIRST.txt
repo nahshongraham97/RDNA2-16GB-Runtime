@@ -13,11 +13,11 @@ The native server handles ordinary OpenAI Chat Completions requests from
 compatible apps. No app-specific client annotations or Msty files are needed.
 This standalone package does not include Msty, its MCP execution, persona
 or Skills Studio. Your client supplies its own active instructions and tools.
-The twelve accepted six-model cache cases are reused evidence. Version 0.1.2
-rebuilds the server DLL to remove the fixed-drive restriction; HIP, common and
-core modules are unchanged. The full binary set is therefore not identical
-to the measured set. No new model runs, tests or checks were performed for
-this server change or portable wiring, at the user's request.
+Version 0.1.8 passed all six bounded cache sequences and all 30 timed responses,
+including a real MCP read, live follow-ups, title retention and fresh-worker
+SSD restore. Earlier twelve-case measurements and no-rerun statements belong
+to their historical releases, not this update. Cache qualification does not
+establish general complex-agent accuracy or fully populated 750k coherence.
 No model weights or projectors are bundled.
 
 1. Install Microsoft's official Visual C++2015-2022 x64 Redistributable and
@@ -59,16 +59,19 @@ Stable system/persona/skill/tool prefixes are computed and saved automatically
 on the first eligible request. Later processes restore matching prefixes;
 changed user suffix tokens still need processing. The chat UI distinguishes
 cache enabled from an actual reported SSD hit. See docs/app-integration.md.
-Version 0.1.4 streams serialized KV state in chunks of at most 8 MiB, with
-separate bounded metadata/staging costs. Up to 12 GB (12000000000 bytes) per
-snapshot is permitted within the 34.36 GB steady owned-cache budget. A 12 GB
-snapshot does not require a 12 GB RAM payload buffer. Workspace and resource
+Serialized KV state streams in chunks of at most 8 MiB, with separate bounded
+metadata/staging costs. Each model has an independent 80 GB (80000000000 bytes)
+aggregate allowance and an 80 GB per-snapshot ceiling, with no shared quota.
+Physical-space admission preserves 20 GB free on the SSD. These ceilings are
+not reserved capacity; insufficient physical space can still refuse a save.
+An 80 GB file ceiling does not require an 80 GB RAM payload buffer. Workspace and resource
 admission still apply. A fresh 100k/200k user prompt still prefills all new
 tokens after the matching cached setup. Oversized/refused cache operations
 fall back to a smaller valid prefix or normal prefill without dropping prompt
-tokens. Context/GPU allocation failures remain separate. The new core/server
-identities require a ONE-TIME FRESH PREFIX CACHE BUILD. No full 12 GB stress
-test or new model benchmark is claimed. See docs/ssd-streaming.md.
+tokens. Context/GPU allocation failures remain separate. Changed module/model/
+template identities can require a ONE-TIME FRESH PREFIX CACHE BUILD; checks
+are never bypassed. No 80 GB snapshot stress test is claimed. The old 12 GB
+file and shared 34.36 GB limits are historical. See docs/ssd-streaming.md.
 The exact command is saved in user-data/last-launch-arguments.json. A scoped
 runtime-only environment snapshot is in last-launch-environment.json. These
 contain no API tokens; paths remain private to this local installation.
