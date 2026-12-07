@@ -6,7 +6,7 @@ The current release has an **80 GB per-model allowance** and an **80 GB per-file
 
 These limits are ceilings, not physical reservations. Admission also preserves **20 GB of free SSD space**. Six 80 GB allowances total 480 GB, so a host with about 297 GB currently free cannot promise that all six can simultaneously fill their allowances. A save can be refused when physical space is insufficient even if that model has unused quota. Existing cache data is not cleaned up or moved as part of this configuration change.
 
-Streaming remains bounded to **8 MiB transfers** with separate bounded metadata/workspace. Increasing the file ceiling does not require an 80 GB RAM buffer, add model context or guarantee an 80 GB snapshot. Eight CPU threads, the **6 GiB (6.44 GB) owned system-RAM allowance**, free-RAM supervision and model presets remain unchanged. No 80 GB snapshot stress test is claimed.
+Streaming uses transfers of at most **8 MiB** and budgets up to **192 MiB** for bounded snapshot I/O workspace. An 80 GB file does not require an 80 GB RAM buffer, add model context or guarantee an 80 GB snapshot. The current launcher source allows up to **10 GB decimal** across runtime-owned processes, preserves a **2,048 MiB** free-RAM floor and stops new model loads at **2,304 MiB** available. Snapshot admission separately requires 704 MiB free before an operation and 512 MiB after a write. These are shared limits, not memory reservations. Eight CPU threads and the model presets remain unchanged. No 80 GB snapshot stress test is claimed.
 
 The older 32 GiB (34.36 GB) directory budget and 12 GB file ceiling below are historical. The installed per-model implementation passed all six rolling-cache sequences and all 30 recorded responses. The separate complex-workflow results and limitations are documented under task adherence; cache success does not establish general agent accuracy.
 
@@ -41,7 +41,7 @@ The six presets preserve the original GGUF weight quantization and their individ
 
 ## Resource supervision
 
-The launcher uses an owned Windows job with eight logical processors, BelowNormal priority and eight native CPU/batch/OpenMP threads. The owned system-RAM allowance is the existing **6 GiB** (6144 MiB; 6.44 GB). It samples process resident RAM plus GPU allocations in system RAM and uses an early threshold to preserve at least **2 GiB** (2.15 GB) globally free. These are supervised limits, not a guarantee against every instantaneous spike or unrelated application. Native manual starts and other applications managing the process bypass this launcher guard.
+The launcher uses an owned Windows job with eight logical processors, BelowNormal priority and eight native CPU/batch/OpenMP threads. The current launcher source caps runtime-owned system RAM at **10,000,000,000 bytes (10 GB decimal)**. It samples process resident RAM plus GPU allocations in system RAM, preserves a **2,048 MiB** global free-RAM floor and stops new model loads at **2,304 MiB** available. These are shared, supervised limits rather than RAM reserved in advance; sampled monitoring cannot prevent every instantaneous spike or unrelated application from consuming memory. Native manual starts and other applications managing the process bypass this launcher guard.
 
 ## Included features and boundaries
 

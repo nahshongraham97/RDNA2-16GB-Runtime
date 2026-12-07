@@ -54,7 +54,7 @@ int main(int argc,char **argv){
   CHECK(!disk_admit(80000000000ull,disk_reserve+disk_commit_margin+80000000000ull-1));
   CHECK(disk_admit(80000000000ull,disk_reserve+disk_commit_margin+80000000000ull));
   CHECK(!disk_admit(1,disk_reserve));CHECK(disk_reserve==20000000000ull);
-  CHECK(process_ram_limit==6ull*1024*1024*1024);CHECK(ram_reserve==2560ull*1024*1024);
+  CHECK(process_ram_limit==10000000000ull);CHECK(ram_reserve==512ull*1024*1024);
   std::cout<<checked<<" per-model quota checks passed; 80GB boundaries use arithmetic, small fixtures only, no model/server loads\n";
   return 0;
  }catch(const std::exception&e){std::cerr<<"FAIL after "<<checked<<": "<<e.what()<<"\n";return 1;}

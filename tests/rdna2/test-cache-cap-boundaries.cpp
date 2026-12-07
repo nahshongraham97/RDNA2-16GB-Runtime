@@ -9,6 +9,7 @@ int main() {
  check(!admit(0,UINT64_MAX));
  check(admit(max_file_limit,stream_workspace+ram_reserve));
  check(!admit(max_file_limit,stream_workspace+ram_reserve-1));
+ check(admit(max_file_limit,2304ull*1024*1024)); // 2.25 GiB free RAM: cache remains eligible.
  check(!admit(max_file_limit+1,UINT64_MAX));
  check(admit(805306368ull,stream_workspace+ram_reserve));
  check(admit(5000000000ull,stream_workspace+ram_reserve));

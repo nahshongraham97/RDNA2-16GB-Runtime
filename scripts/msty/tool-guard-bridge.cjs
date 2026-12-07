@@ -21,6 +21,21 @@ function decorateTools(serverId, tools) {
 function shortText(value, limit = 500) {
   return String(value || '').replace(/\s+/g, ' ').trim().slice(0, limit);
 }
+function stableScope(config, nativeSessionId, conversationId, branchId) {
+  const profile = typeof config.namespace === 'string' && config.namespace
+    ? config.namespace : 'msty-native-tools-v2';
+  const conversation = typeof conversationId === 'string' && conversationId
+    ? conversationId : nativeSessionId;
+  const branch = typeof branchId === 'string' && branchId ? branchId : '';
+  const key = crypto.createHash('sha256')
+    .update(JSON.stringify([profile, conversation, branch]))
+    .digest('hex');
+  return { sessionId: profile + ':' + key, key };
+}
+function stableTurnId(turnId) {
+  if (typeof turnId !== 'string' || !turnId) return null;
+  return crypto.createHash('sha256').update(turnId).digest('hex');
+}
 function toolNotice(label, functionName, reason, guidance) {
   const error = shortText(reason || 'The tool call could not be verified', 300).replace(/[.\s]+$/, '');
   let lesson = shortText(guidance)
@@ -30,6 +45,51 @@ function toolNotice(label, functionName, reason, guidance) {
   lesson = lesson.replace(/\s*No (?:new )?tool execution occurred\.?\s*$/i, '').trim();
   if (!lesson) lesson = 'Check the actual error and change the arguments, scope, or tool before retrying.';
   return '[Tool ' + label + ': ' + shortText(functionName || 'unknown', 120) + '] Error: ' + error + '. Lesson: ' + lesson;
+}
+
+function rejectedToolResult(label, functionName, reason, guidance) {
+  const text = toolNotice(label, functionName, reason, guidance);
+  return {
+    isError: true,
+    content: [{ type: 'text', text }],
+    _meta: { rdna2: { failure_kind: 'protocol_error', message: text, blocked_before_execution: true } }
+  };
+}
+
+function nativeExceptionResult(error) {
+  const value = error && typeof error === 'object' ? error : { message: String(error) };
+  const response = value.response && typeof value.response === 'object' ? value.response : {};
+  const status = value.status ?? value.statusCode ?? value.httpStatus ?? response.status ?? response.statusCode;
+  const code = value.code ?? response.code;
+  const body = value.body ?? value.responseBody ?? response.body ?? response.data ?? value.data;
+  const message = String(value.message || error || 'Native MCP tool call failed');
+  const bodyText = body === undefined || body === null
+    ? ''
+    : (typeof body === 'string' ? body : Buffer.isBuffer(body) ? body.toString('utf8') : JSON.stringify(body));
+  const numericStatus = Number(status);
+  const codeText = String(code || value.type || value.name || '');
+  const isTransport = /^(?:ECONN|ETIMEDOUT|ENOTFOUND|EPIPE)/i.test(codeText) ||
+    (Number.isFinite(numericStatus) && numericStatus >= 500);
+  const isProtocol = /(?:ProtocolError|InvalidRequest|INVALID_PARAMS|INVALID_REQUEST|-32600|-32602)/i.test(codeText) ||
+    (Number.isFinite(numericStatus) && numericStatus >= 400 && numericStatus < 500);
+  const failureKind = isTransport ? 'transport_error' : isProtocol ? 'protocol_error' : 'execution_error';
+  let text = status !== undefined ? 'HTTP ' + String(status) + ' tool response' : 'MCP tool ' + failureKind;
+  if (code !== undefined) text += ' (' + String(code) + ')';
+  text += '\n' + (bodyText || message);
+  if (bodyText && message && !bodyText.includes(message)) {
+    const detailLabel = failureKind === 'transport_error' ? 'Transport detail'
+      : failureKind === 'protocol_error' ? 'Request detail' : 'Execution detail';
+    text += '\n' + detailLabel + ': ' + message;
+  }
+  const metadata = { failure_kind: failureKind, message };
+  if (status !== undefined) metadata.http_status = status;
+  if (code !== undefined) metadata.error_code = String(code);
+  if (body !== undefined && body !== null) metadata.body = bodyText;
+  return {
+    isError: true,
+    content: [{ type: 'text', text }],
+    _meta: { rdna2: metadata }
+  };
 }
 
 class GuardSession {
@@ -42,7 +102,9 @@ class GuardSession {
     this.tail = Promise.resolve();
     this.child = cp.spawn(config.python, [
       '-B', '-u', config.guardScript, '--state-dir', config.stateDirectory,
-      '--session-id', sessionId
+      '--session-id', sessionId,
+      '--stall-lesson-repeats', String(config.stallLessonRepeats || 2),
+      '--max-stalled-repeats', String(config.maxStalledRepeats || 4)
     ], {
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -99,40 +161,75 @@ function createBridge(config) {
     if (!config || typeof config[field] !== 'string' || !path.isAbsolute(config[field])) throw Error('Invalid tool guard configuration: ' + field);
   }
   const sessions = new Map();
-  function getSession(nativeId) {
+  function getSession(nativeId, conversationId, branchId) {
     if (typeof nativeId !== 'string' || !nativeId) throw Error('Tool guard requires the native tool session ID');
-    // Msty can recreate MCP sessions. This durable namespace intentionally spans native sessions/chats.
-    const sessionId = config.namespace || 'msty-native-tools-v1';
+    // Prefer explicit app conversation/branch identity. The Msty installer can
+    // require those IDs and reject their absence; this isolated session fallback
+    // remains for adapters that deliberately allow identity-less operation.
+    const { sessionId } = stableScope(config, nativeId, conversationId, branchId);
     if (!sessions.has(sessionId)) sessions.set(sessionId, new GuardSession(config, sessionId));
     return sessions.get(sessionId);
   }
   return {
-    async invoke({ sessionId, toolId, functionName, toolArgs, tool, call }) {
-      if (typeof call !== 'function') throw Error(toolNotice('Rejected', functionName, 'Missing native tool invocation', 'Prepare the native tool connection again.'));
-      if (!tool || tool.name !== functionName || !tool.inputSchema) throw Error(toolNotice('Rejected', functionName, 'The exact advertised MCP schema is unavailable', 'Prepare the tools again before invoking this function.'));
-      const session = getSession(sessionId);
-      // MCP tool names are server scoped. The qualified name is trace metadata only.
+    async invoke({ sessionId, conversationId, branchId, turnId, callId, toolId, functionName, toolArgs, tool, call }) {
+      if (typeof call !== 'function') return rejectedToolResult('Rejected', functionName, 'Missing native tool invocation', 'Prepare the native tool connection again.');
+      if (!tool || tool.name !== functionName || !tool.inputSchema) return rejectedToolResult('Rejected', functionName, 'The exact advertised MCP schema is unavailable', 'Prepare the tools again before invoking this function.');
+      if (config.requireConversationBranchTurnIdentity === true &&
+          (typeof conversationId !== 'string' || !conversationId.trim() || typeof branchId !== 'string' ||
+           typeof turnId !== 'string' || !turnId.trim())) {
+        return rejectedToolResult('Rejected', functionName,
+          'Stable conversation, branch, or current-turn identity is unavailable',
+          'The tool was not executed. Update the Msty adapter and prepare tools again so it supplies the saved chat, split, and active assistant-turn IDs.');
+      }
+      const scoped = stableScope(config, sessionId, conversationId, branchId);
       const name = JSON.stringify([toolId, functionName]);
-      const registration = await session.event({ event: 'register', tools: [{ ...tool, name }] });
-      if (registration.ok !== true) throw Error(toolNotice('Rejected', functionName, registration.error || 'The advertised schema could not be registered', 'Correct the advertised tool schema before retrying.'));
-      // Native useTool does not receive the model's call ID. This UUID identifies this host invocation.
-      const id = crypto.randomUUID();
-      const prepared = await session.event({ event: 'prepare', call: {
-        id, type: 'function', function: { name, arguments: JSON.stringify(toolArgs) }
-      } });
+      let session, id, prepared;
+      try {
+        session = getSession(sessionId, conversationId, branchId);
+        const registration = await session.event({ event: 'register', tools: [{ ...tool, name }] });
+        if (registration.ok !== true) return rejectedToolResult('Rejected', functionName,
+          registration.error || 'The advertised schema could not be registered', 'Correct the advertised tool schema before retrying.');
+        // Prefer the original model/tool-call ID. Use a host UUID only for adapters that do not expose one.
+        id = typeof callId === 'string' && callId ? callId : crypto.randomUUID();
+        prepared = await session.event({ event: 'prepare', call: {
+          id, type: 'function', function: { name, arguments: JSON.stringify(toolArgs) }
+        }, context: {
+          app_profile: config.namespace || 'msty-native-tools-v2',
+          conversation_scope: scoped.key,
+          branch_scope: branchId ? crypto.createHash('sha256').update(branchId).digest('hex') : null,
+          user_turn_scope: stableTurnId(turnId)
+        } });
+      } catch (error) {
+        return rejectedToolResult('Rejected', functionName, 'Host guard could not validate the call: ' + (error.message || error),
+          'The tool was not executed. Restore the guard process or correct its state, then retry.');
+      }
       if (prepared.allowed !== true) {
-        const blocked = prepared.reason === 'identical_failed_call';
+        const blocked = prepared.reason === 'identical_failed_call' || prepared.reason === 'stalled_no_match';
         let reason = prepared.error || prepared.reason || 'Schema or call identity validation failed';
         if (blocked) reason = 'The identical call already failed ' + (prepared.failed_attempts || 3) + ' times';
+        if (prepared.reason === 'stalled_no_match') reason = 'The identical search returned no matches ' + prepared.stalled_repeats + ' times';
         else if (prepared.reason === 'invalid_call' && prepared.guidance) reason = shortText(prepared.guidance).replace(/^Host guard:\s*INVALID tool call\.\s*/i, '').replace(/\.\s*No tool execution occurred\.?$/i, '');
-        throw Error(toolNotice(blocked ? 'Blocked' : 'Rejected', functionName, reason, prepared.guidance));
+        return rejectedToolResult(blocked ? 'Blocked' : 'Rejected', functionName, reason,
+          prepared.guidance || 'The tool was not executed. Correct the call before retrying.');
       }
       let result;
       try { result = await call(); }
       catch (error) {
-        try { await session.event({ event: 'result', call_id: id, result: { isError: true, error: error instanceof Error ? error.message : String(error) } }); }
-        catch (guardError) { console.warn('[RDNA2 tool guard] Failed to record native exception:', guardError.message); }
-        throw error;
+        // Return a standard MCP execution-error result to the app so the model
+        // can see the real status/body and recover. Keep the original details
+        // in the durable guard trace before returning it.
+        result = nativeExceptionResult(error);
+        try {
+          const verdict = await session.event({ event: 'result', call_id: id, result });
+          if (verdict.ok === true && verdict.status === 'failure') {
+            return { ...result, content: [...result.content, {
+              type: 'text', text: toolNotice('Failed', functionName, verdict.reason || verdict.kind, verdict.guidance)
+            }] };
+          }
+        } catch (guardError) {
+          console.warn('[RDNA2 tool guard] Failed to record native exception; raw error result preserved:', guardError.message);
+        }
+        return result;
       }
       try {
         const verdict = await session.event({ event: 'result', call_id: id, result });
@@ -142,6 +239,11 @@ function createBridge(config) {
           if (result && typeof result === 'object' && Array.isArray(result.content)) {
             return { ...result, content: [...result.content, { type: 'text', text: toolNotice('Failed', functionName, verdict.reason || verdict.kind, verdict.guidance) }] };
           }
+        }
+        if (verdict.status === 'no_match' && verdict.guidance && result && typeof result === 'object' && Array.isArray(result.content)) {
+          return { ...result, content: [...result.content, {
+            type: 'text', text: '[Tool Notice: ' + shortText(functionName, 120) + '] ' + verdict.guidance
+          }] };
         }
       } catch (error) {
         // Execution has already happened. Preserve the raw MCP result; do not turn a completed action into a retry.
@@ -162,4 +264,4 @@ function invoke(args) {
   }
   return defaultBridge.invoke(args);
 }
-module.exports = { invoke, createBridge, decorateTools, POWERSHELL_CONTRACT };
+module.exports = { invoke, createBridge, decorateTools, POWERSHELL_CONTRACT, stableScope, stableTurnId, rejectedToolResult };

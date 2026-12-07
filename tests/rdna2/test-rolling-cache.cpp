@@ -84,8 +84,8 @@ int main(int argc,char **argv) {
   ca.max_model=1;const auto before_budget=callbacks;
   CHECK(!ca.publish(160,digest("global quota refusal"),33000,tools,save('q',160),reason));
   CHECK(callbacks==before_budget);CHECK(read_json(ca.manifest)==current);CHECK(sha_file(current_file)==current_hash);
-  CHECK(max_file_limit==80000000000ull);CHECK(process_ram_limit==6ull*1024*1024*1024);
-  CHECK(ram_reserve==2560ull*1024*1024);
+  CHECK(max_file_limit==80000000000ull);CHECK(process_ram_limit==10000000000ull);
+  CHECK(ram_reserve==512ull*1024*1024);
   std::cout<<checked<<" rolling namespace/policy checks passed; no model or server loaded\n";
   return 0;
  }catch(const std::exception &error){std::cerr<<"FAIL after "<<checked<<": "<<error.what()<<"\n";return 1;}

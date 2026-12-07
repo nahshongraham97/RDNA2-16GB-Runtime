@@ -38,7 +38,7 @@ The default settings request 750000 context tokens, 8 logical CPU threads, full 
 layers, per-model KV types and 32768 maximum output. A completely populated
 750k conversation has not been benchmarked. The system RAM guard counts
 native-job resident RAM plus GPU allocations in system RAM plus the launcher.
-It stops early below 2.42 GB (2304 MiB) free to preserve at least 2.15 GB (2048 MiB), or above 6.44 GB (6144 MiB)
+It stops early below 2.42 GB (2304 MiB) free to preserve at least 2.15 GB (2048 MiB), or above 10.00 GB (10,000,000,000 bytes)
 usage. Unrelated browser/application memory is not in the owned-process sum,
 but is reflected in the global-free-system-RAM limit. Sampled monitoring
 cannot guarantee that every very brief peak is captured.
@@ -46,8 +46,8 @@ cannot guarantee that every very brief peak is captured.
 Paths and limits are saved in the selected user-data/settings.json: beside the
 installation when writable, or in the automatic per-user LocalAppData fallback.
 The launcher reports its active user-data location. Delete/rename that settings
-file to choose paths again. Limits can be tightened there:
-MaxSystemRamMiB must be <=6144 MiB, MinFreeRamMiB must be >=2048 MiB. GpuIndex selects
+file to choose paths again. Version 1 settings migrate automatically; the former default 6144 MiB becomes 10,000,000,000 bytes, while a user-set lower limit is preserved. Limits can be tightened in settings.json:
+MaxSystemRamBytes must be <=10000000000, MinFreeRamMiB must be >=2048 MiB. GpuIndex selects
 the AMD HIP device (default 0), renumbered as ROCm0 inside the process.
 No Windows settings, existing app installations or model files are changed.
 No updater is included. Logs stay in user-data/logs. Do not publish that folder.
@@ -59,8 +59,10 @@ Stable system/persona/skill/tool prefixes are computed and saved automatically
 on the first eligible request. Later processes restore matching prefixes;
 changed user suffix tokens still need processing. The chat UI distinguishes
 cache enabled from an actual reported SSD hit. See docs/app-integration.md.
-Serialized KV state streams in chunks of at most 8 MiB, with separate bounded
-metadata/staging costs. Each model has an independent 80 GB (80000000000 bytes)
+Serialized KV state streams in chunks of at most 8 MiB, with up to 192 MiB of
+bounded snapshot I/O workspace. Snapshot operations require 704 MiB free before
+starting (512 MiB reserve plus workspace) and at least 512 MiB after a write.
+Each model has an independent 80 GB (80000000000 bytes)
 aggregate allowance and an 80 GB per-snapshot ceiling, with no shared quota.
 Physical-space admission preserves 20 GB free on the SSD. These ceilings are
 not reserved capacity; insufficient physical space can still refuse a save.

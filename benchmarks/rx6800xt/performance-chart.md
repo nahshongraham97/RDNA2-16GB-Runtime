@@ -25,3 +25,9 @@ Six accepted enabled-cache misses and six fresh SSD restores used an enabled per
 | ![Tools](icons/tools.svg) | Four dependent tool calls passed in the earlier tools-only baseline |
 | ![Vision](icons/vision.svg) | Image verification passed for four models |
 | ![Reasoning](icons/reasoning.svg) | Separate reasoning output was recorded for four models; absence does not mean inability to reason |
+
+## Additional Q8 long-context qualification
+
+[Q8 long-context qualification report](q8-qualification.md) · [PNG chart](q8-qualification.png) · [JSON data](q8-qualification.json)
+
+The follow-up records three direct 500K load/inference/cache passes and three separate workload checks. It does not change or replace the six-model 750K results above.

@@ -37,12 +37,18 @@ constexpr uint64_t disk_commit_margin = 1024ull*1024;
 inline bool disk_admit(uint64_t bytes,uint64_t available) {
  return bytes>0 && bytes<=available && available-bytes>=disk_reserve+disk_commit_margin;
 }
-constexpr uint64_t ram_reserve = 2560ull*1024*1024;
+// Keep a 512 MiB emergency free-RAM floor. The bounded transfer workspace is
+// accounted separately so an otherwise eligible snapshot is not refused by
+// the former 2.5 GiB reserve when the runtime is still within its 10 GB cap.
+constexpr uint64_t ram_reserve = 512ull*1024*1024;
+constexpr uint64_t legacy_ram_reserve = 2560ull*1024*1024;
 // Includes the 8 MiB transfer chunk, bounded I/O descriptors and token envelopes.
 constexpr uint64_t stream_workspace = 192ull*1024*1024;
 constexpr uint64_t max_token_envelope_bytes = 16ull*1024*1024;
-constexpr uint64_t process_ram_limit = 6ull*1024*1024*1024;
-constexpr size_t max_prefix_count = 750080;
+constexpr uint64_t process_ram_limit = 10000000000ull;
+constexpr size_t max_policy_entries = 256;
+constexpr uint64_t policy_schema = 4;
+constexpr size_t max_prefix_count = 1000000;
 constexpr const char * prefix_mode = "incremental_pre_prompt_v1";
 constexpr const char * formatter_prefix_mode = "full_pre_prompt_v1";
 inline std::string lower(std::string v) { for (auto & c:v) c=char(std::tolower(static_cast<unsigned char>(c))); return v; }
@@ -87,6 +93,7 @@ inline const char * admission_reason(uint64_t bytes,uint64_t free_ram,uint64_t r
 inline bool admit(uint64_t bytes,uint64_t free_ram,uint64_t resident=0) { return admission_reason(bytes,free_ram,resident)==nullptr; }
 inline bool saved_size_matches(uint64_t wrote,uint64_t bytes,uint64_t estimated) { return wrote>0 && bytes==wrote && bytes<=estimated && bytes<=max_file_limit; }
 inline bool post_save_admit(uint64_t free_ram,uint64_t resident=0) { return free_ram>=ram_reserve && resident<=process_ram_limit; }
+inline bool valid_policy_ram_reserve(uint64_t configured) { return configured==ram_reserve || configured==legacy_ram_reserve; }
 inline size_t uncached_tokens(size_t incoming,size_t reused) { return reused<=incoming?incoming-reused:incoming; }
 inline bool exact_prefix(size_t incoming,size_t saved,size_t common) { return saved>0 && saved<=max_prefix_count && incoming>saved && common==saved; }
 inline bool can_restore(bool enabled,bool processing,bool selected,bool same_task,bool generating,size_t live,size_t processed,size_t queued) { (void)live;return enabled && !generating && queued==0 && (!processing || (selected && same_task && processed==0)); }
@@ -183,6 +190,37 @@ inline bool allowed_model(const std::string & id) {
   "PINQWEN-3.5-9B-1M-BF16.i1-Q4_K_S.gguf","Qwen2.5-7B-Instruct-1M-Q4_K_S.gguf",
   "Qwythos-9B-Claude-Mythos-5-1M-heretic-abliterated.i1-Q4_K_S.gguf","Qwythos-9B-Claude-Mythos-5-1M-Q4_K_M.gguf"};return a.count(id)!=0;
 }
+inline bool valid_policy_model_id(const std::string &id) {
+ if(id.empty() || id.size()>1024 || id=="." || id=="..")return false;
+ size_t segment_start=0;
+ for(size_t i=0;i<id.size();++i){
+  const auto c=static_cast<unsigned char>(id[i]);
+  if(c=='/'){
+   const auto segment=id.substr(segment_start,i-segment_start);
+   if(segment.empty() || segment=="." || segment=="..")return false;
+   segment_start=i+1;continue;
+  }
+  if(c<0x20 || c==0x7f || c=='\\' || c==':' || c=='<' || c=='>' || c=='"' || c=='|' || c=='?' || c=='*')return false;
+ }
+ const auto tail=id.substr(segment_start);
+ if(tail.empty() || tail=="." || tail=="..")return false;
+ return true;
+}
+inline bool valid_policy_entries(const json &root,std::set<std::string> *out=nullptr) {
+ try {
+  const auto schema=root.at("schema").get<uint64_t>();
+  if(schema!=3 && schema!=policy_schema)return false;
+  const auto &entries=root.at("entries");if(!entries.is_array())return false;
+  const auto count=entries.size();if((schema==3 && count!=6 && count!=7) || (schema==policy_schema && count>max_policy_entries))return false;
+  std::set<std::string> ids;
+  for(const auto &entry:entries) {
+   const auto id=entry.at("model_id").get<std::string>();
+   if((schema==3?!allowed_model(id):!valid_policy_model_id(id)) || !ids.insert(id).second || entry.at("identity").at("model_id")!=id || !hex64(entry.at("fingerprint").get<std::string>()))return false;
+  }
+  if(schema==3 && ids.size()==6 && ids.count("glm-4-9b-chat-1m-Q4_K_M.gguf"))return false;
+  if(out)*out=std::move(ids);return true;
+ }catch(...){return false;}
+}
 inline bool allowed_kind(const std::string &k) {
  if(k=="setup" || k=="turn" || k=="tools_append")return true;
  if(k.rfind("rolling_",0)==0)return hex64(k.substr(8));
@@ -270,28 +308,62 @@ struct policy {
   if(header){const auto n=expected.at("header_bytes").get<uint64_t>();if(n<24 || n>64ull*1024*1024 || n>got.at("size").get<uint64_t>())throw std::runtime_error("GGUF header limit");std::ifstream f(fs::u8path(actual),std::ios::binary);char magic[4]{};f.read(magic,4);if(std::string(magic,4)!="GGUF" || sha_file(fs::u8path(actual),n)!=expected.at("header_sha256"))throw std::runtime_error("GGUF header mismatch");}
  }
  bool configure(const std::string & path,const std::string & model,const std::string & mmproj,const json & config,const json & templates,std::string & reason,const std::function<std::string(const std::string&)> & resolve_module=module_path) {
-  disable();const char *disabled=std::getenv("MSTY_AUTO_SSD_CACHE_DISABLED");if(disabled && std::string(disabled)=="1"){reason="disabled by launcher";return false;}try {
+   // SSD prompt reuse is a required runtime feature. The legacy
+   // MSTY_AUTO_SSD_CACHE_DISABLED variable is intentionally ignored so an
+   // application setting cannot silently turn capture/restore off.
+   disable();try {
    const auto policy_path=canonical(path);const auto root=read_json(fs::u8path(policy_path));
    max_file=root.at("max_file_bytes").get<uint64_t>();
-   if(root.at("schema")!=3 || root.at("prefix_mode")!=prefix_mode || max_file==0 || max_file>max_file_limit || root.at("reserve_ram_bytes")!=ram_reserve || (!root.at("entries").is_array() || (root.at("entries").size()!=6 && root.at("entries").size()!=7)))throw std::runtime_error("policy schema/limits/count");
+    if(!valid_policy_entries(root) || root.at("prefix_mode")!=prefix_mode || max_file==0 || max_file>max_file_limit || !valid_policy_ram_reserve(root.at("reserve_ram_bytes").get<uint64_t>()))throw std::runtime_error("policy schema/limits/count");
    dir=fs::u8path(canonical(cache_io_path(fs::u8path(root.at("cache_dir").get<std::string>())).u8string()));if(!fs::is_directory(dir))throw std::runtime_error("cache directory unavailable");
    std::set<std::string> ids;const json *entry=nullptr;
-   for(const auto &e:root.at("entries")){const auto id=e.at("model_id").get<std::string>();if(!allowed_model(id) || !ids.insert(id).second)throw std::runtime_error("unapproved/duplicate model");if(e.at("identity").at("model").at("path")==canonical(model)){entry=&e;model_id=id;}}
-   if(ids.size()==6 && ids.count("glm-4-9b-chat-1m-Q4_K_M.gguf"))throw std::runtime_error("six-model policy must omit only GLM Q4_K_M");
-   if(!entry)throw std::runtime_error("model not admitted");identity=entry->at("identity");if(identity.at("model_id")!=model_id)throw std::runtime_error("model id mismatch");fingerprint=entry->at("fingerprint").get<std::string>();if(!hex64(fingerprint) || digest(identity.dump())!=fingerprint || identity.at("prefix_mode")!=prefix_mode)throw std::runtime_error("identity fingerprint mismatch");
-   // Legacy max_total_bytes is deliberately ignored: models never share a
-   // logical allowance. Keep every generation, including orphans, model-local.
-   max_model=entry->value("max_model_bytes",root.value("max_model_bytes",max_model_limit));
+   for(const auto &e:root.at("entries")){const auto id=e.at("model_id").get<std::string>();ids.insert(id);if(e.at("identity").at("model").at("path")==canonical(model)){entry=&e;model_id=id;}}
+   if(!entry){
+    if(root.at("schema")!=policy_schema)throw std::runtime_error("model not admitted");
+    const auto canonical_model=canonical(model);
+    auto model_facts=facts(canonical_model);
+    const auto header_bytes=std::min<uint64_t>(64ull*1024*1024,model_facts.at("size").get<uint64_t>());
+    if(header_bytes<24)throw std::runtime_error("GGUF header limit");
+    {std::ifstream mf(fs::u8path(canonical_model),std::ios::binary);char magic[4]{};mf.read(magic,4);if(std::string(magic,4)!="GGUF")throw std::runtime_error("invalid GGUF header");}
+    model_facts["header_bytes"]=header_bytes;model_facts["header_sha256"]=sha_file(fs::u8path(canonical_model),header_bytes);
+    json mm_facts=nullptr;
+    if(!mmproj.empty()){
+     const auto canonical_mm=canonical(mmproj);mm_facts=facts(canonical_mm);
+     const auto mm_hdr=std::min<uint64_t>(64ull*1024*1024,mm_facts.at("size").get<uint64_t>());
+     if(mm_hdr<24)throw std::runtime_error("GGUF header limit");
+     {std::ifstream pf(fs::u8path(canonical_mm),std::ios::binary);char magic[4]{};pf.read(magic,4);if(std::string(magic,4)!="GGUF")throw std::runtime_error("invalid GGUF projector header");}
+     mm_facts["header_bytes"]=mm_hdr;mm_facts["header_sha256"]=sha_file(fs::u8path(canonical_mm),mm_hdr);
+    }
+    json runtime_files=json::array(),env_json=json::object();
+    static const std::set<std::string> allowed_env={"GGML_CUDA_ENABLE_UNIFIED_MEMORY","GGML_CUDA_NO_PINNED","GGML_KVARN_RDNA2_WINDOW","GGML_KVARN_RDNA2_WINDOW_DECODE","HIP_VISIBLE_DEVICES","HSA_OVERRIDE_GFX_VERSION","LLAMA_ARG_CONTEXT_SHIFT","LLAMA_QWEN2_K_CENTER_PREFIX","ROCBLAS_USE_HIPBLASLT"};
+    if(!root.at("entries").empty()){
+     const auto &ref_identity=root.at("entries").at(0).at("identity");
+     runtime_files=ref_identity.at("runtime_files");
+     for(const auto &kv:ref_identity.at("env").items()){const auto &key=kv.key();if(allowed_env.count(key)==0)throw std::runtime_error("unsupported identity environment key");const char *v=std::getenv(key.c_str());env_json[key]=v?v:"";}
+    }else{
+     for(const auto *n:{"llama-server.exe","llama-server-impl.dll","llama-common.dll","llama.dll","ggml-hip.dll"}){auto f=facts(resolve_module(n));f["name"]=n;f["sha256"]=sha_file(fs::u8path(f.at("path").get<std::string>()));runtime_files.push_back(std::move(f));}
+     for(const auto &key:allowed_env){const char *v=std::getenv(key.c_str());env_json[key]=v?v:"";}
+    }
+    model_id="unlisted-"+digest(canonical_model).substr(0,16)+".gguf";
+    identity={{"model_id",model_id},{"model",model_facts},{"mmproj",mm_facts},{"runtime_files",runtime_files},{"config",config},{"env",env_json},{"prefix_mode",prefix_mode}};
+    fingerprint=digest(identity.dump());
+    max_model=root.value("max_model_bytes",max_model_limit);
+   }else{
+    identity=entry->at("identity");if(identity.at("model_id")!=model_id)throw std::runtime_error("model id mismatch");fingerprint=entry->at("fingerprint").get<std::string>();if(!hex64(fingerprint) || digest(identity.dump())!=fingerprint || identity.at("prefix_mode")!=prefix_mode)throw std::runtime_error("identity fingerprint mismatch");
+    // Legacy max_total_bytes is deliberately ignored: models never share a
+    // logical allowance. Keep every generation, including orphans, model-local.
+    max_model=entry->value("max_model_bytes",root.value("max_model_bytes",max_model_limit));
+    verify_file(identity.at("model"),model,true);
+    if(mmproj.empty()){if(!identity.at("mmproj").is_null())throw std::runtime_error("projector mismatch");}else verify_file(identity.at("mmproj"),mmproj,true);
+    for(const auto&v:identity.at("config").items())if(!config.contains(v.key()) || config.at(v.key())!=v.value())throw std::runtime_error("config mismatch: "+v.key()+" expected="+v.value().dump()+" actual="+(config.contains(v.key())?config.at(v.key()).dump():"missing"));if(identity.at("config").size()!=config.size())throw std::runtime_error("config key count mismatch");(void)templates; // Soft content signatures are validated by exact token prefix, not policy invalidation.
+   }
    if(max_model==0 || max_model>max_model_limit)throw std::runtime_error("per-model cache limit");
-   verify_file(identity.at("model"),model,true);
-   if(mmproj.empty()){if(!identity.at("mmproj").is_null())throw std::runtime_error("projector mismatch");}else verify_file(identity.at("mmproj"),mmproj,true);
-   for(const auto&v:identity.at("config").items())if(!config.contains(v.key()) || config.at(v.key())!=v.value())throw std::runtime_error("config mismatch: "+v.key()+" expected="+v.value().dump()+" actual="+(config.contains(v.key())?config.at(v.key()).dump():"missing"));if(identity.at("config").size()!=config.size())throw std::runtime_error("config key count mismatch");(void)templates; // Soft content signatures are validated by exact token prefix, not policy invalidation.
    std::set<std::string> modules;
    for(auto &f:identity.at("runtime_files")){const auto name=f.at("name").get<std::string>();if(!modules.insert(name).second)throw std::runtime_error("duplicate runtime module");verify_file(f,resolve_module(name),false);if(sha_file(fs::u8path(f.at("path").get<std::string>()))!=f.at("sha256"))throw std::runtime_error("runtime module hash mismatch");}
    for(const auto *n:{"llama-server.exe","llama-server-impl.dll","llama-common.dll","llama.dll","ggml-hip.dll"})if(!modules.count(n))throw std::runtime_error("missing runtime identity");
    for(const auto &kv:identity.at("env").items()){const auto &key=kv.key();if(std::set<std::string>{"GGML_CUDA_ENABLE_UNIFIED_MEMORY","GGML_CUDA_NO_PINNED","GGML_KVARN_RDNA2_WINDOW","GGML_KVARN_RDNA2_WINDOW_DECODE","HIP_VISIBLE_DEVICES","HSA_OVERRIDE_GFX_VERSION","LLAMA_ARG_CONTEXT_SHIFT","LLAMA_QWEN2_K_CENTER_PREFIX","ROCBLAS_USE_HIPBLASLT"}.count(key)==0)throw std::runtime_error("unsupported identity environment key");const char *v=std::getenv(key.c_str());if(kv.value()!=(v?v:""))throw std::runtime_error("runtime environment mismatch");}
    dir=cache_io_path(dir/"models"/digest(model_id));fs::create_directories(dir);
-   if(entry->contains("cache_dir") && canonical(cache_io_path(fs::u8path(entry->at("cache_dir").get<std::string>())).u8string())!=canonical(dir.u8string()))throw std::runtime_error("per-model cache namespace mismatch");
+   if(entry && entry->contains("cache_dir") && canonical(cache_io_path(fs::u8path(entry->at("cache_dir").get<std::string>())).u8string())!=canonical(dir.u8string()))throw std::runtime_error("per-model cache namespace mismatch");
    select_kind("setup");enabled=true;reason="enabled";return true;
   }catch(const std::exception &e){reason=e.what();return false;}
  }

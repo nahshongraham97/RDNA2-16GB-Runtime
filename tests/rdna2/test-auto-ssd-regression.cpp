@@ -9,8 +9,14 @@ int main(int argc,char **argv) {
  try {
   if(argc!=3)throw std::runtime_error("expected preview policy and D test dir");
   const auto preview=read_json(fs::u8path(argv[1]));const fs::path base=fs::u8path(argv[2]);fs::create_directories(base);const auto data=base/"cache";fs::create_directories(data);
-  auto policy_json=preview;policy_json["cache_dir"]=canonical(data.u8string());const auto policy_path=base/"policy.json";write_json(policy_path,policy_json);
+  auto policy_json=preview;policy_json["cache_dir"]=canonical(data.u8string());
+  for(auto &entry:policy_json.at("entries")){
+   const auto model_dir=data/"models"/digest(entry.at("model_id").get<std::string>());fs::create_directories(model_dir);
+   entry["cache_dir"]=canonical(model_dir.u8string());
+  }
+  const auto policy_path=base/"policy.json";write_json(policy_path,policy_json);
   CHECK(!admit(0,UINT64_MAX));CHECK(!admit(max_file_limit+1,UINT64_MAX));CHECK(admit(64,stream_workspace+ram_reserve));CHECK(!admit(64,stream_workspace+ram_reserve-1));
+  CHECK(admit(64,2304ull*1024*1024)); // Observed 2.25 GiB free-RAM case must remain cache-eligible.
   CHECK(admit(max_file_limit,stream_workspace+ram_reserve,process_ram_limit-stream_workspace));CHECK(!admit(max_file_limit,stream_workspace+ram_reserve,process_ram_limit-stream_workspace+1));
   CHECK(uncached_tokens(100000,28704)==71296);CHECK(uncached_tokens(200000,28704)==171296);CHECK(uncached_tokens(200000,0)==200000);
   CHECK(!exact_prefix(24575,24576,24575));CHECK(!exact_prefix(24576,24576,24576));CHECK(exact_prefix(24577,24576,24576));CHECK(!exact_prefix(25000,24576,24575));
@@ -26,7 +32,7 @@ int main(int argc,char **argv) {
    const auto model=id.at("model").at("path").get<std::string>();const auto mm=id.at("mmproj").is_null()?std::string():id.at("mmproj").at("path").get<std::string>();
    policy good;const bool configured=good.configure(policy_path.u8string(),model,mm,id.at("config"),id.value("templates",json::object()),reason,resolver);if(!configured)std::cerr<<"CONFIG_REASON="<<reason<<" MODEL="<<model<<"\n";CHECK(configured);CHECK(good.enabled);
    auto wrong_config=id.at("config");wrong_config["n_ctx"]=32;policy bad;CHECK(!bad.configure(policy_path.u8string(),model,mm,wrong_config,id.value("templates",json::object()),reason,resolver));
-   _putenv_s("MSTY_AUTO_SSD_CACHE_DISABLED","1");CHECK(!bad.configure(policy_path.u8string(),model,mm,id.at("config"),id.value("templates",json::object()),reason,resolver));_putenv_s("MSTY_AUTO_SSD_CACHE_DISABLED","");
+    _putenv_s("MSTY_AUTO_SSD_CACHE_DISABLED","1");CHECK(bad.configure(policy_path.u8string(),model,mm,id.at("config"),id.value("templates",json::object()),reason,resolver));CHECK(bad.enabled);_putenv_s("MSTY_AUTO_SSD_CACHE_DISABLED","");
    admitted=std::move(good);
   }
   CHECK(admitted.enabled);CHECK(!allowed_model("Impish_QWEN_7B-1M.i1-Q4_K_S.gguf"));

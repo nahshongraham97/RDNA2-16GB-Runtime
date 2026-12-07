@@ -7,7 +7,7 @@ import sys
 import tempfile
 import unittest
 
-from tool_guard import GuardError, ToolGuard, assess_result
+from tool_guard import GuardError, ToolGuard, assess_result, tool_result_message
 
 SEARCH = {'name': 'filesystem:search_files', 'inputSchema': {'type': 'object',
     'properties': {'path': {'type': 'string'}, 'pattern': {'type': 'string'},
@@ -117,12 +117,43 @@ class GuardTests(unittest.TestCase):
             now[0] += 301
         self.assertEqual(next(iter(self.guard.failures.values())), 1)
 
-    def test_empty_searches_are_not_failures(self):
-        for index in range(5):
+    def test_repeated_identical_no_match_searches_get_lesson_then_block(self):
+        for index in range(4):
             self.assertTrue(self.guard.prepare(call(str(index)))['allowed'])
             outcome = self.guard.result(str(index), {'isError': False, 'content': [{'type': 'text', 'text': '[]'}]})
-            self.assertEqual(outcome['status'], 'no_match'); self.assertEqual(outcome['guidance'], '')
+            self.assertEqual(outcome['status'], 'no_match')
+            self.assertEqual(outcome['stalled_repeats'], index + 1)
+            if index == 0: self.assertEqual(outcome['guidance'], '')
+            else: self.assertIn('returned no matches repeatedly', outcome['guidance'])
+        blocked = self.guard.prepare(call('blocked'))
+        self.assertFalse(blocked['allowed']); self.assertEqual(blocked['reason'], 'stalled_no_match')
+        self.assertEqual(blocked['stalled_repeats'], 4)
         self.assertFalse(self.guard.failures)
+
+    def test_changed_search_result_is_progress_and_resets_stall(self):
+        for index in range(2):
+            self.assertTrue(self.guard.prepare(call(str(index)))['allowed'])
+            self.guard.result(str(index), {'isError': False, 'content': [{'type': 'text', 'text': '[]'}]})
+        changed = call('changed')
+        self.assertTrue(self.guard.prepare(changed)['allowed'])
+        result = self.guard.result('changed', {'isError': False, 'content': [{'type': 'text', 'text': '["actual-file.txt"]'}]})
+        self.assertEqual(result['status'], 'success')
+        self.assertTrue(self.guard.prepare(call('after-progress'))['allowed'])
+
+    def test_stalled_search_budget_survives_restart_in_same_scope(self):
+        for index in range(4):
+            self.assertTrue(self.guard.prepare(call(str(index)))['allowed'])
+            self.guard.result(str(index), {'isError': False, 'content': [{'type': 'text', 'text': '[]'}]})
+        self.guard.close(); self.guard = ToolGuard(self.temp.name, 'stable-chat-A')
+        blocked = self.guard.prepare(call('after-restart'))
+        self.assertFalse(blocked['allowed']); self.assertEqual(blocked['reason'], 'stalled_no_match')
+
+    def test_new_user_turn_gets_an_independent_stall_budget(self):
+        for index in range(4):
+            self.assertTrue(self.guard.prepare(call(str(index)), context={'turn_id': 'turn-1'})['allowed'])
+            self.guard.result(str(index), {'isError': False, 'content': [{'type': 'text', 'text': '[]'}]})
+        self.assertFalse(self.guard.prepare(call('same-turn'), context={'turn_id': 'turn-1'})['allowed'])
+        self.assertTrue(self.guard.prepare(call('new-turn'), context={'turn_id': 'turn-2'})['allowed'])
 
     def test_exit_codes_and_real_timeout_status(self):
         tool = self.guard.tools[COMMAND['name']]
@@ -153,6 +184,10 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(verdict['status'],'failure');self.assertEqual(verdict['kind'],'powershell_error')
         self.assertIn('Every PowerShell invocation starts fresh',verdict['guidance'])
         self.assertIn('do not reuse prior-call variables',verdict['guidance'])
+        missing={'isError':False,'content':[{'type':'text','text':"Get-Item: Cannot find path 'D:\\fixture\\missing.txt' because it does not exist."}]}
+        verdict=assess_result(tool,{'command':'Get-Item -LiteralPath D:\\fixture\\missing.txt'},missing)
+        self.assertEqual(verdict['status'],'failure');self.assertEqual(verdict['kind'],'powershell_error')
+        self.assertIn('exact returned path',verdict['guidance'])
         # The headless native RPC projects the same actual text into body.
         self.assertEqual(assess_result(tool,{}, {'status':200,'body':raw['content']})['status'],'failure')
 
@@ -182,6 +217,64 @@ class GuardTests(unittest.TestCase):
         book = json.loads(self.guard.book.read_text())
         self.assertEqual(book['verified_executions'][0]['arguments']['pattern'], '*evidence*.json')
         self.assertEqual(book['verified_executions'][0]['status'], 'success')
+
+    def test_tool_role_adapter_preserves_http_error_body_and_call_identity(self):
+        self.assertTrue(self.guard.prepare(call())['allowed'])
+        raw = {'isError': True, 'status': 400,
+               'body': '{"error":"limit must be an integer"}',
+               'content': [{'type': 'text', 'text': '{"error":"limit must be an integer"}'}]}
+        original = copy.deepcopy(raw)
+        outcome = self.guard.result('one', raw)
+        message = outcome['tool_message']
+        self.assertEqual(outcome['call_id'], 'one')
+        self.assertEqual(message['role'], 'tool')
+        self.assertEqual(message['tool_call_id'], 'one')
+        self.assertIn('HTTP 400', message['content'])
+        self.assertIn('limit must be an integer', message['content'])
+        self.assertIn('Recovery lesson:', message['content'])
+        self.assertNotIn('Host verification:', message['content'])
+        self.assertEqual(raw, original)
+        events = [json.loads(line) for line in self.guard.trace.read_text(encoding='utf-8').splitlines()]
+        self.assertEqual(events[-1]['result'], original)
+
+    def test_successful_tool_text_is_unchanged_by_adapter(self):
+        raw = {'isError': False, 'status': 200,
+               'content': [{'type': 'text', 'text': 'actual successful output\n'}]}
+        message = tool_result_message('success-id', raw)
+        self.assertEqual(message, {'role': 'tool', 'tool_call_id': 'success-id',
+                                   'content': 'actual successful output\n'})
+        with self.assertRaises(GuardError):
+            tool_result_message('', raw)
+
+    def test_error_kind_and_recovery_lesson_are_specific_and_lossless(self):
+        cases = [
+            ({'isError': True, 'content': [{'type': 'text', 'text': "Cannot find path 'D:\\fixture\\missing.csv' because it does not exist."}]},
+             'execution_error', 'exact returned path'),
+            ({'isError': True, 'content': [{'type': 'text', 'text': "Parameter 'Path' is specified more than once."}]},
+             'execution_error', 'pass it once'),
+            ({'isError': True, 'content': [{'type': 'text', 'text': "Cannot convert value 'abc' to type 'System.Int32'."}]},
+             'execution_error', 'exact type required'),
+            ({'isError': True, 'status': 400, 'body': '{"error":"invalid request"}',
+              'content': [{'type': 'text', 'text': '{"error":"invalid request"}'}]},
+             'protocol_error', 'complete error body'),
+            ({'isError': True, 'status': 503, 'body': 'upstream unavailable',
+              'content': [{'type': 'text', 'text': 'upstream unavailable'}]},
+             'transport_error', 'complete error body'),
+            ({'isError': True, '_meta': {'rdna2': {'failure_kind': 'protocol_error',
+                                                   'message': 'MCP invalid params', 'http_status': '400',
+                                                   'body': '{"error":"bad arguments"}'}},
+              'content': [{'type': 'text', 'text': 'MCP invalid params: {"error":"bad arguments"}'}]},
+             'protocol_error', 'complete error body'),
+        ]
+        for raw, expected_kind, lesson in cases:
+            assessment = assess_result({'name': 'execute_command', 'inputSchema': {'type': 'object'}}, {'command': 'Get-ChildItem'}, raw)
+            self.assertEqual(assessment['status'], 'failure')
+            self.assertEqual(assessment['kind'], expected_kind)
+            self.assertIn(lesson, assessment['guidance'])
+            message = tool_result_message('failure-id', raw, is_error=True, lesson=assessment['lesson'])
+            self.assertEqual(message['tool_call_id'], 'failure-id')
+            if raw.get('body'):
+                self.assertIn(raw['body'], message['content'])
 
     def test_incomplete_tail_recovery_preserves_bytes_and_full_prior_events(self):
         self.guard.message({'role': 'user', 'content': 'durable'})

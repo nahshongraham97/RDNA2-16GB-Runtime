@@ -88,6 +88,50 @@ def _text(result: Any) -> str:
     return ''
 
 
+def tool_result_message(call_id: str, result: Any, *, is_error: bool = False,
+                        status: int | str | None = None, lesson: str = '') -> dict:
+    """Build a correctly paired OpenAI tool message without discarding failure details.
+
+    Hosts pass the complete raw MCP/API result. Successful single-text results
+    retain their exact text. Error messages keep status and body, then may add
+    the guard's recovery lesson. The lossless raw result remains in the journal.
+    """
+    if not isinstance(call_id, str) or not call_id:
+        raise GuardError('Tool result message requires the original nonempty call ID')
+
+    body = _text(result)
+
+    failed = is_error
+    if isinstance(result, dict):
+        failed = failed or result.get('isError') is True or result.get('ok') is False or result.get('success') is False
+        if status is None:
+            status = result.get('http_status', result.get('status_code', result.get('status')))
+        metadata = result.get('_meta')
+        rdna2_metadata = metadata.get('rdna2') if isinstance(metadata, dict) else None
+        if status is None and isinstance(rdna2_metadata, dict):
+            status = rdna2_metadata.get('http_status', rdna2_metadata.get('status_code'))
+        if not body and result.get('body') is not None:
+            raw_body = result['body']
+            body = raw_body.decode('utf-8', errors='replace') if isinstance(raw_body, bytes) else str(raw_body)
+
+    if not body:
+        body = canonical(result)
+
+    if not failed and isinstance(status, int) and status >= 400:
+        failed = True
+    if not failed and isinstance(status, str) and status.isdigit() and int(status) >= 400:
+        failed = True
+
+    if failed:
+        status_text = f' (HTTP {status})' if status is not None else ''
+        content = f'[Tool Error{status_text}]\n{body}'
+        if lesson:
+            content += '\nRecovery lesson: ' + lesson
+    else:
+        content = body
+    return {'role': 'tool', 'tool_call_id': call_id, 'content': content}
+
+
 def assess_result(tool: dict, arguments: dict, result: Any, require_json: bool = False) -> dict:
     """Classify observed host result fields; never accepts the model's success claim."""
     text = _text(result)
@@ -102,7 +146,7 @@ def assess_result(tool: dict, arguments: dict, result: Any, require_json: bool =
         if not isinstance(value, dict) or depth > 3:
             return
         objects.append(value)
-        for key in ('data', 'result', 'structuredContent'):
+        for key in ('data', 'result', 'structuredContent', '_meta', 'rdna2'):
             collect(value.get(key), depth + 1)
     collect(result)
     parsed = None
@@ -124,7 +168,11 @@ def assess_result(tool: dict, arguments: dict, result: Any, require_json: bool =
             failure, reason = 'native_loop_block', 'The native PowerShell server blocked an unchanged repeated command'
         else:
             diagnostic = re.search(
-                r'(?im)^\s*(?:Sort-Object|Where-Object|ForEach-Object|Measure-Object|Import-Csv|Export-Csv|Get-Content|Set-Content|Add-Content|ConvertFrom-Json|ConvertTo-Json|Select-Object|Sum|ParserError|InvalidOperation|MethodInvocationException|ParameterBindingException|CommandNotFoundException|RuntimeException)\s*:\s*[^\r\n]+', text)
+                r'(?im)^\s*(?:Get-Item|Get-ChildItem|Resolve-Path|Wait-Process|Get-Process|'
+                r'Sort-Object|Where-Object|ForEach-Object|Measure-Object|Import-Csv|Export-Csv|'
+                r'Get-Content|Set-Content|Add-Content|ConvertFrom-Csv|ConvertTo-Csv|'
+                r'ConvertFrom-Json|ConvertTo-Json|Select-Object|Sum|ParserError|InvalidOperation|'
+                r'MethodInvocationException|ParameterBindingException|CommandNotFoundException|RuntimeException)\s*:\s*[^\r\n]+', text)
             if diagnostic:
                 failure, reason = 'powershell_error', diagnostic.group(0).strip()[:300]
     value_for_schema = structured if structured is not None else parsed if parsed is not None else result
@@ -136,8 +184,13 @@ def assess_result(tool: dict, arguments: dict, result: Any, require_json: bool =
         else:
             explicit_success = True
     for obj in objects:
+        reported_kind = obj.get('failure_kind')
+        if reported_kind in ('execution_error', 'transport_error', 'protocol_error'):
+            failure = reported_kind
+            reason = str(obj.get('message') or obj.get('reason') or 'Host reported ' + reported_kind)
         if obj.get('isError') is True or obj.get('ok') is False or obj.get('success') is False:
-            failure, reason = 'tool_error', 'Actual tool result reports failure'
+            if failure is None:
+                failure, reason = 'execution_error', 'Actual tool result reports an execution failure'
         if obj.get('isError') is False or obj.get('ok') is True or obj.get('success') is True:
             explicit_success = True
         for key in ('exit_code', 'exitCode', 'returncode'):
@@ -150,20 +203,26 @@ def assess_result(tool: dict, arguments: dict, result: Any, require_json: bool =
                     evidence['search_exit_no_match'] = True
                 else:
                     failure, reason = 'exit_code', 'Actual process exit code is ' + str(code)
-        status = obj.get('status')
+        status = obj.get('status', obj.get('http_status', obj.get('status_code')))
         if isinstance(status, int) and not isinstance(status, bool) and status >= 400:
-            failure, reason = 'transport_error', 'Actual tool transport status is ' + str(status)
+            failure = 'transport_error' if status >= 500 else 'protocol_error'
+            reason = 'Actual tool HTTP status is ' + str(status)
+        if isinstance(status, str) and status.isdigit() and int(status) >= 400:
+            numeric_status = int(status)
+            failure = 'transport_error' if numeric_status >= 500 else 'protocol_error'
+            reason = 'Actual tool HTTP status is ' + status
         if isinstance(status, str) and status.lower() in ('error', 'failed', 'failure', 'timeout', 'timed_out'):
             failure, reason = 'timeout' if 'time' in status.lower() else 'tool_error', 'Actual tool status is ' + status
         if obj.get('timed_out') is True or obj.get('timeout') is True:
             failure, reason = 'timeout', 'Actual tool execution timed out'
         if obj.get('error') not in (None, '', False, [], {}):
-            failure, reason = 'tool_error', 'Actual tool error: ' + str(obj['error'])[:240]
+            if failure is None:
+                failure, reason = 'execution_error', 'Actual tool error: ' + str(obj['error'])[:240]
         if search and any(obj.get(k) is True for k in ('limitReached', 'limit_reached', 'truncated')):
             failure, reason = 'search_limit', 'Search result reports a limit or truncation'
     if search and re.search(r'(?is)(100[,.]?000|entry|entries).{0,100}(limit|maximum)|(?:limit|maximum).{0,100}(100[,.]?000|entries)', text):
         failure, reason = 'search_limit', 'Search reported its entry limit; the result is incomplete'
-    if failure and ('timed out' in (text + reason).lower() or 'timeout' in (text + reason).lower()):
+    if failure not in ('transport_error', 'protocol_error') and failure and ('timed out' in (text + reason).lower() or 'timeout' in (text + reason).lower()):
         failure = 'timeout'
     no_match = result == [] or parsed == []
     for obj in objects:
@@ -172,12 +231,21 @@ def assess_result(tool: dict, arguments: dict, result: Any, require_json: bool =
     if search and not failure and (no_match or evidence.get('search_exit_no_match') or re.fullmatch(r'(?is)\s*(?:no (?:files|matches|results)(?: found)?[.!]?)\s*', text)):
         return {'status': 'no_match', 'reason': 'Search completed with no matches', 'evidence': evidence, 'guidance': ''}
     if failure:
-        lesson = 'Check the actual error and change the arguments, scope, or tool before retrying.'
-        if failure in ('search_limit', 'timeout') and search:
+        raw_error = (text + '\n' + reason).lower()
+        if re.search(r'(?:cannot find path|path.{0,80}(?:not found|does not exist)|no such file or directory|\b(?:enoent)\b)', raw_error):
+            lesson = 'List the parent directory and use the exact returned path; do not guess or silently rewrite it.'
+        elif re.search(r'(?:parameter.{0,80}(?:specified|bound).{0,40}more than once|duplicate.{0,40}parameter|parameter.{0,40}duplicate)', raw_error):
+            lesson = 'Remove the repeated parameter and pass it once with the value required by the tool schema.'
+        elif re.search(r'(?:cannot convert|conversion from .{1,80} to .{1,80}failed|cannot be converted|expected (?:an? )?(?:integer|number|boolean|string))', raw_error):
+            lesson = 'Correct the named value to the exact type required by the tool schema, then retry only that operation.'
+        elif (failure in ('search_limit', 'timeout') or 'timed out' in raw_error or 'timeout' in raw_error) and search:
             lesson = 'Narrow the directory and exclude irrelevant large subtrees. search_files matches filenames; use an explicit content-search tool for file contents. Do not repeat this unchanged call.'
+        else:
+            lesson = 'Check the complete error body and correct the reported field, path, or request before retrying.'
         if powershell_command:
             lesson += ' Every PowerShell invocation starts fresh: include all required file reads, rules, and variable setup in that same call. Correct the actual syntax; do not reuse prior-call variables or repeat an unchanged failed command.'
         return {'status': 'failure', 'kind': failure, 'reason': reason, 'evidence': evidence,
+                'lesson': lesson,
                 'guidance': 'Host verification: FAILURE (' + failure + '). ' + reason + '. ' + lesson}
     return {'status': 'success' if explicit_success else 'completed_unverified',
             'reason': 'Actual result metadata reports successful execution' if explicit_success else 'Result received without an explicit execution-status signal',
@@ -186,8 +254,11 @@ def assess_result(tool: dict, arguments: dict, result: Any, require_json: bool =
 
 class ToolGuard:
     def __init__(self, state_dir: str | Path, session_id: str, max_failed_attempts: int = 3,
-                 failure_window_seconds: float = 300, *, clock=None):
-        if not session_id or max_failed_attempts < 1 or failure_window_seconds <= 0 or not math.isfinite(failure_window_seconds):
+                 failure_window_seconds: float = 300, *, stall_lesson_repeats: int = 2,
+                 max_stalled_repeats: int = 4, clock=None):
+        if (not session_id or max_failed_attempts < 1 or failure_window_seconds <= 0 or
+                not math.isfinite(failure_window_seconds) or stall_lesson_repeats < 1 or
+                max_stalled_repeats < stall_lesson_repeats):
             raise GuardError('A stable session ID and positive failure-attempt/window limits are required')
         self.directory = Path(state_dir).resolve()
         self.directory.mkdir(parents=True, exist_ok=True)
@@ -197,9 +268,12 @@ class ToolGuard:
         self.book = self.directory / (self.namespace + '.playbook.json')
         self.max_failed_attempts = max_failed_attempts
         self.failure_window_seconds = failure_window_seconds
+        self.stall_lesson_repeats = stall_lesson_repeats
+        self.max_stalled_repeats = max_stalled_repeats
         self._clock = clock or time.time
         self.tools, self.pending, self.seen, self.failures = {}, {}, set(), {}
         self.failure_times = {}
+        self.failure_kinds, self.stalls = {}, {}
         self.successes, self.lessons = OrderedDict(), OrderedDict()
         self.sequence = 0
         self._lock = (self.directory / (self.namespace + '.lock')).open('a+b')
@@ -260,6 +334,10 @@ class ToolGuard:
         elif kind in ('failure_reset', 'failure_expired'):
             self.failures.pop(event['signature'], None)
             self.failure_times.pop(event['signature'], None)
+            self.failure_kinds.pop(event['signature'], None)
+            self.stalls.pop(event['signature'], None)
+        elif kind == 'stall_expired':
+            self.stalls.pop(event['signature'], None)
         elif kind == 'tool_result':
             admitted = self.pending.pop(event['call_id'], None)
             if admitted is None:
@@ -271,10 +349,14 @@ class ToolGuard:
             if assessment['status'] == 'failure':
                 observed = event['utc_unix_ns'] / 1e9
                 previous = self.failure_times.get(key)
-                if previous is None or observed < previous or observed - previous >= self.failure_window_seconds:
+                failure_kind = assessment.get('kind', 'failure')
+                if (previous is None or observed < previous or observed - previous >= self.failure_window_seconds or
+                        self.failure_kinds.get(key) not in (None, failure_kind)):
                     self.failures.pop(key, None)
                 self.failures[key] = self.failures.get(key, 0) + 1
                 self.failure_times[key] = observed
+                self.failure_kinds[key] = failure_kind
+                self.stalls.pop(key, None)
                 item['identical_failed_attempts'] = self.failures[key]
                 item['last_failure_unix_seconds'] = observed
                 item['lesson'] = assessment['guidance']
@@ -282,6 +364,25 @@ class ToolGuard:
             elif assessment['status'] in ('success', 'no_match'):
                 self.failures.pop(key, None)
                 self.failure_times.pop(key, None)
+                self.failure_kinds.pop(key, None)
+                if assessment['status'] == 'no_match' and self._is_search_tool(admitted['tool']):
+                    observed = event['utc_unix_ns'] / 1e9
+                    result_fingerprint = self._no_match_fingerprint(event.get('result'))
+                    prior = self.stalls.get(key)
+                    if (prior is not None and prior['result_fingerprint'] == result_fingerprint and
+                            0 <= observed - prior['last_observed'] < self.failure_window_seconds):
+                        repeats = prior['repeats'] + 1
+                    else:
+                        repeats = 1
+                    self.stalls[key] = {'result_fingerprint': result_fingerprint,
+                                        'repeats': repeats, 'last_observed': observed}
+                    item['identical_no_match_results'] = repeats
+                    if repeats >= self.stall_lesson_repeats:
+                        item['lesson'] = ('This identical search has returned no matches repeatedly. '
+                                          'Change the search scope or query, or report that no matching files were found.')
+                        self.lessons[key] = item; self.lessons.move_to_end(key)
+                else:
+                    self.stalls.pop(key, None)
                 self.successes[key] = item; self.successes.move_to_end(key)
             for collection in (self.successes, self.lessons):
                 while len(collection) > 64:
@@ -325,6 +426,27 @@ class ToolGuard:
         self._append('request', payload=payload)
         return {'saved': True, 'sequence': self.sequence}
 
+    @staticmethod
+    def _is_search_tool(tool: dict) -> bool:
+        name = str(tool.get('name', '')).lower()
+        unqualified = re.split(r'[:/]', name)[-1]
+        try:
+            qualified = json.loads(name)
+            if isinstance(qualified, list) and qualified:
+                unqualified = str(qualified[-1]).lower()
+        except (TypeError, ValueError):
+            pass
+        description = str(tool.get('description', '')).lower()
+        known = {'search_files', 'grep', 'ripgrep', 'select-string', 'findstr'}
+        return unqualified in known or (
+            'search' in name and any(term in description for term in ('file', 'content', 'directory')))
+
+    @staticmethod
+    def _no_match_fingerprint(result: Any) -> str:
+        obj = result if isinstance(result, dict) else {'value': result}
+        return digest({'text': _text(obj), 'structured': obj.get('structuredContent'),
+                       'status': obj.get('status'), 'error': obj.get('error')})
+
     def prepare(self, call: dict, context: Any = None):
         call_id = call.get('id') if isinstance(call, dict) else None
         try:
@@ -349,21 +471,39 @@ class ToolGuard:
             if attempts and previous is not None and (self._clock() < previous or self._clock() - previous >= self.failure_window_seconds):
                 self._append('failure_expired', signature=key, reason='Failure cooldown elapsed; external conditions may have changed')
                 attempts = 0
+            stall = self.stalls.get(key)
+            if stall is not None and (self._clock() < stall['last_observed'] or
+                                      self._clock() - stall['last_observed'] >= self.failure_window_seconds):
+                self._append('stall_expired', signature=key, reason='No-match cooldown elapsed')
+                stall = None
+            if stall is not None and stall['repeats'] >= self.max_stalled_repeats:
+                remaining = max(0, int(self.failure_window_seconds - (self._clock() - stall['last_observed'])) + 1)
+                recovery = ('Host guard: BLOCKED this identical no-match search after ' + str(stall['repeats']) +
+                            ' unchanged results. Change its scope or query, or report that no matching files were found. '
+                            'The temporary block expires in approximately ' + str(remaining) +
+                            ' seconds. No new tool execution occurred.')
+                self._append('call_rejected', call_id=call_id, call=call, reason='stalled_no_match',
+                              guidance=recovery, signature=key)
+                return {'allowed': False, 'reason': 'stalled_no_match', 'stalled_repeats': stall['repeats'],
+                        'retry_after_seconds': remaining, 'guidance': recovery}
             if attempts >= self.max_failed_attempts:
                 remaining = max(0, int(self.failure_window_seconds - (self._clock() - previous)) + 1)
                 recovery = ('Host guard: BLOCKED this normalized identical call after ' + str(attempts) +
                             ' observed failures. Change its scope, arguments, or tool; use a content-search tool for contents. '
                             'Report the blocker if recovery is unavailable. The temporary block expires in approximately ' + str(remaining) +
                             ' seconds without another failure. No new tool execution occurred.')
-                self._append('call_rejected', call_id=call_id, call=call, reason='identical_failed_call', signature=key)
+                self._append('call_rejected', call_id=call_id, call=call, reason='identical_failed_call',
+                              guidance=recovery, signature=key)
                 return {'allowed': False, 'reason': 'identical_failed_call', 'failed_attempts': attempts,
                         'retry_after_seconds': remaining, 'guidance': recovery}
             self._append('call_admitted', call=call, tool=tool, arguments=arguments, context=context, signature=key)
             return {'allowed': True, 'call_id': call_id, 'arguments': arguments}
         except Exception as error:
             reason = str(error).splitlines()[0]
-            self._append('call_rejected', call_id=call_id if isinstance(call_id, str) else None, call=call, reason=reason)
-            return {'allowed': False, 'reason': 'invalid_call', 'guidance': 'Host guard: INVALID tool call. ' + reason + '. No tool execution occurred.'}
+            guidance = 'Host guard: INVALID tool call. ' + reason + '. No tool execution occurred.'
+            self._append('call_rejected', call_id=call_id if isinstance(call_id, str) else None,
+                         call=call, reason=reason, guidance=guidance)
+            return {'allowed': False, 'reason': 'invalid_call', 'guidance': guidance}
 
     def result(self, call_id: str, result: Any, require_json: bool = False):
         if call_id not in self.pending:
@@ -373,7 +513,20 @@ class ToolGuard:
         assessment = assess_result(admitted['tool'], admitted['arguments'], result, require_json)
         self._append('tool_result', call_id=call_id, result=result, assessment=assessment)
         self._write_book()
-        return assessment
+        response = {**assessment, 'call_id': call_id}
+        if assessment['status'] == 'no_match' and admitted and self._is_search_tool(admitted['tool']):
+            stall = self.stalls.get(admitted['signature'])
+            repeats = stall['repeats'] if stall else 1
+            response['stalled_repeats'] = repeats
+            if repeats >= self.stall_lesson_repeats:
+                response['guidance'] = ('This identical search has returned no matches repeatedly. '
+                                        'Change the search scope or query, or report that no matching files were found.')
+        if assessment['status'] == 'failure':
+            response['tool_message'] = tool_result_message(
+                call_id, result, is_error=True,
+                lesson=assessment.get('lesson', 'Check the actual tool error before retrying.'),
+            )
+        return response
 
     def reset_failure(self, signature: str, reason: str):
         if not reason.strip():
@@ -388,8 +541,12 @@ def main():
     parser.add_argument('--session-id', required=True)
     parser.add_argument('--tools-json', type=Path)
     parser.add_argument('--failure-window-seconds', type=float, default=300)
+    parser.add_argument('--stall-lesson-repeats', type=int, default=2)
+    parser.add_argument('--max-stalled-repeats', type=int, default=4)
     options = parser.parse_args()
-    guard = ToolGuard(options.state_dir, options.session_id, failure_window_seconds=options.failure_window_seconds)
+    guard = ToolGuard(options.state_dir, options.session_id, failure_window_seconds=options.failure_window_seconds,
+                      stall_lesson_repeats=options.stall_lesson_repeats,
+                      max_stalled_repeats=options.max_stalled_repeats)
     try:
         if options.tools_json:
             catalog = json.loads(options.tools_json.read_text(encoding='utf-8-sig'))

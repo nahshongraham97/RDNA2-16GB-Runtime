@@ -203,8 +203,14 @@ function Get-Rdna2CacheConfig($Preset) {
  $overrides=@();$override=[string](& $get 'override-kv' '')
  if($override){if($override -cne 'tokenizer.ggml.eom_token_id=int:151338'){throw 'Unreviewed cache override'};$overrides=@(@{key='tokenizer.ggml.eom_token_id';type='int';value=[int64]151338})}
  $config=@{n_ctx=$ctx;n_ctx_allocated=[int64]([math]::Ceiling($ctx/256.0)*256);n_parallel=[int64](& $get 'np' 1);cache_type_k=[string](& $get 'cache-type-k' '');cache_type_v=[string](& $get 'cache-type-v' '');kv_tail_tokens=$tail;kv_tail_type=[string](& $get 'kv-tail-type' 'auto');kvarn_window_chunk=[int64](& $get 'kvarn-window-chunk' 0);n_batch=[int64](& $get 'b' 512);n_ubatch=[int64](& $get 'ub' 16);n_threads=[int64](& $get 'threads' 8);n_threads_batch=[int64](& $get 'threads-batch' 8);n_gpu_layers=[int64](& $get 'n-gpu-layers' 99);flash_attn=[string](& $get 'flash-attn' 'on');load_mode=[string](& $get 'load-mode' 'dio');use_jinja=$true;kv_unified=$false;image_max_tokens=[int64]512;rope_freq_base=[double]0.0;rope_freq_scale=[double]0.0;kv_overrides=$overrides}
- if($ctx -ne 750000 -or $config.n_parallel -ne 1 -or $config.n_threads -ne 8 -or $config.n_threads_batch -ne 8 -or $config.n_gpu_layers -ne 99 -or !$config.cache_type_k -or !$config.cache_type_v){throw 'Automatic caching requires the reviewed750k/eight-thread/full-GPU preset'}
+ if($ctx -lt 1 -or $ctx -gt 4000000 -or $config.n_parallel -ne 1 -or $config.n_threads -ne 8 -or $config.n_threads_batch -ne 8 -or $config.n_gpu_layers -lt 0 -or $config.n_gpu_layers -gt 999 -or !$config.cache_type_k -or !$config.cache_type_v){throw 'Automatic caching requires an explicit context up to 4,000,000 tokens, one slot, eight CPU threads, a valid placement, and explicit K/V cache types'}
  return $config
+}
+function Test-Rdna2CacheModelId([string]$Id) {
+ if([string]::IsNullOrWhiteSpace($Id) -or $Id.Length -gt 1024){return $false}
+ $segments=$Id.Split('/');if(@($segments|Where-Object{!$_ -or $_ -in @('.','..')}).Count){return $false}
+ foreach($segment in $segments){if($segment -match '[\x00-\x1f\x7f\\<>:"|?*]'){return $false}}
+ return $true
 }
 function ConvertTo-Rdna2PreservedReasoningTemplate([string]$Template) {
  $original='{%- if loop.index0 > ns.last_query_index %}'
@@ -251,8 +257,7 @@ function New-Rdna2CachePolicy {
  param([Parameter(Mandatory=$true)][string]$Root,[Parameter(Mandatory=$true)]$Preset,[Parameter(Mandatory=$true)]$Paths,$Settings=$null,[Collections.IDictionary]$Environment=@{},[string]$CacheDirectory='',[string]$PolicyPath='',[string]$DataDirectory='')
  $disabled=@{MSTY_AUTO_SSD_CACHE_DISABLED='1';MSTY_AUTO_SSD_CACHE_POLICY=''};$locker=$null
  try {
-  $ids=@('glm-4-9b-chat-1m.i1-Q4_K_S.gguf','Huihui-Qwythos-9B-Claude-Mythos-5-1M-abliterated-Q4_K.gguf','PINQWEN-3.5-9B-1M-BF16.i1-Q4_K_S.gguf','Qwen2.5-7B-Instruct-1M-Q4_K_S.gguf','Qwythos-9B-Claude-Mythos-5-1M-heretic-abliterated.i1-Q4_K_S.gguf','Qwythos-9B-Claude-Mythos-5-1M-Q4_K_M.gguf')
-  $id=[string](Get-Rdna2CacheValue $Preset 'model_id');if($ids -cnotcontains $id){throw 'Model is not one of the six reviewed presets'}
+  $id=[string](Get-Rdna2CacheValue $Preset 'model_id');if(!(Test-Rdna2CacheModelId $id)){throw 'Model ID is not a valid stable namespaced identifier'}
   $DataDirectory=Get-Rdna2CacheDataDirectory $Root $DataDirectory
   Initialize-Rdna2CacheNative -DataDirectory $DataDirectory -Root $Root
   if(!$CacheDirectory){$CacheDirectory=Join-Path $DataDirectory 'ssd-cache'}
@@ -271,22 +276,17 @@ function New-Rdna2CachePolicy {
   $identity=@{model_id=$id;prefix_mode='incremental_pre_prompt_v1';model=$model;mmproj=$mmproj;runtime_files=$modules;config=(Get-Rdna2CacheConfig $Preset);env=$envFacts}
   $soft=@{template_source='embedded GGUF header (bound by complete header hash)';template_sha256=$model.header_sha256}
   $template=[string](Get-Rdna2CacheValue $Paths 'template' '');if($template){$soft.template=Get-Rdna2CacheFileFacts $template;$soft.template_source='selected external template';$soft.template_sha256=$soft.template.sha256}
-  $entries=@();foreach($known in $ids){
-   if($known -ceq $id){$item=$identity;$entry=@{model_id=$known;identity=$item;fingerprint=(Get-Rdna2CacheTextHash (ConvertTo-Rdna2CacheJson $item));soft=$soft}}
-   else{$item=@{model_id=$known;prefix_mode='incremental_pre_prompt_v1';model=@{path=''}};$entry=@{model_id=$known;identity=$item;fingerprint=(Get-Rdna2CacheTextHash (ConvertTo-Rdna2CacheJson $item));inactive=$true}}
-   $entry.max_model_bytes=[int64]80000000000
-   $entry.cache_dir=Join-Path (Join-Path $cache 'models') (Get-Rdna2CacheTextHash $known)
-   [void][IO.Directory]::CreateDirectory($entry.cache_dir)
-   $entries+=,$entry
-  }
-  # The native exact-six admission guard reads all IDs but verifies file/config
-  # facts only for the selected matching model path. Empty-path placeholders can
-  # never match a canonical model path and never authorize another local file.
-  $policy=@{schema=[int64]3;prefix_mode='incremental_pre_prompt_v1';cache_dir=$cache;max_file_bytes=[int64]80000000000;max_model_bytes=[int64]80000000000;reserve_ram_bytes=[int64]2684354560;entries=$entries}
+  $entry=@{model_id=$id;identity=$identity;fingerprint=(Get-Rdna2CacheTextHash (ConvertTo-Rdna2CacheJson $identity));soft=$soft;max_model_bytes=[int64]80000000000}
+  $entry.cache_dir=Join-Path (Join-Path $cache 'models') (Get-Rdna2CacheTextHash $id)
+  [void][IO.Directory]::CreateDirectory($entry.cache_dir)
+  $entries=@($entry)
+  # Schema 4 carries only validated stable model identities. Every model gets
+  # its own 80 GB allowance, even though all namespaces share one root folder.
+  $policy=@{schema=[int64]4;prefix_mode='incremental_pre_prompt_v1';cache_dir=$cache;max_file_bytes=[int64]80000000000;max_model_bytes=[int64]80000000000;reserve_ram_bytes=[int64]536870912;entries=$entries}
   Write-Rdna2CacheAtomic $PolicyPath (ConvertTo-Rdna2CacheJson $policy)
   $selected=@($entries|Where-Object{$_.model_id -ceq $id})[0]
-  return [pscustomobject]@{Enabled=$true;PolicyPath=$PolicyPath;CacheDirectory=$cache;Fingerprint=$selected.fingerprint;Environment=@{MSTY_AUTO_SSD_CACHE_DISABLED='0';MSTY_AUTO_SSD_CACHE_POLICY=$PolicyPath};Reason='Native incremental SSD prefix caching enabled; resource/identity/prefix refusals use normal prefill';Schema=3;SelectedModelId=$id;InactiveModelEntries=5}
+  return [pscustomobject]@{Enabled=$true;PolicyPath=$PolicyPath;CacheDirectory=$cache;Fingerprint=$selected.fingerprint;Environment=@{MSTY_AUTO_SSD_CACHE_DISABLED='0';MSTY_AUTO_SSD_CACHE_POLICY=$PolicyPath};Reason='Native incremental SSD prefix caching enabled; resource/identity/prefix refusals use normal prefill';Schema=4;SelectedModelId=$id;InactiveModelEntries=0}
  }catch{
-  return [pscustomobject]@{Enabled=$false;PolicyPath='';CacheDirectory=$CacheDirectory;Fingerprint='';Environment=$disabled;Reason=$_.Exception.Message;Schema=3;SelectedModelId=[string](Get-Rdna2CacheValue $Preset 'model_id' '');InactiveModelEntries=5}
+  return [pscustomobject]@{Enabled=$false;PolicyPath='';CacheDirectory=$CacheDirectory;Fingerprint='';Environment=$disabled;Reason=$_.Exception.Message;Schema=4;SelectedModelId=[string](Get-Rdna2CacheValue $Preset 'model_id' '');InactiveModelEntries=0}
  }finally{if($null -ne $locker){$locker.Dispose()}}
 }

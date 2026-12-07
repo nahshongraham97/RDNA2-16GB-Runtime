@@ -2,7 +2,7 @@
 
 ## Combined optional setup
 
-Close Msty and double-click **Setup-Msty.cmd** at the release root, or choose **M** in Start-RDNA2. This discovers/selects one app and runs both chat-ID and native MCP guard setup using that path. A persistent writable data directory is selected automatically, without a required drive letter; `scripts/msty/Setup-Msty.ps1` also accepts `-AppPath`, `-DataDirectory` and `-PythonPath`. It never starts or terminates Msty. Each component retains its verified app backup. If the second component fails, setup reports which step completed rather than claiming complete installation.
+Close Msty and double-click **Setup-Msty.cmd** at the release root, or choose **M** in Start-RDNA2. This discovers/selects one app and installs durable chat identity, the native MCP guard, and managed local-model auto-load using that path. A persistent writable data directory is selected automatically, without a required drive letter; `scripts/msty/Setup-Msty.ps1` also accepts `-AppPath`, `-DataDirectory` and `-PythonPath`. It never starts or terminates Msty. Each component retains its verified app backup. If a component fails, setup reports which steps completed rather than claiming complete installation.
 
 Python 3.10+ is required only for the optional guard; base native inference does not require Python. This utility installs native request/tool hooks for supported Msty builds, not a Msty plugin or the private benchmark persona/skills/runtime configuration. See [guard details](TOOL-GUARD.md). The separate component installers below remain available.
 
@@ -11,7 +11,9 @@ Close Msty Studio, then double-click **Enable-Msty-Chat-Cache.cmd**. The launche
 
 This optional patch sends the real saved conversation and split IDs in the `X-Conversation-Id` HTTP header for the local llama.cpp provider. It adds no prompt tokens and preserves other headers. Use a runtime release that supports durable per-chat snapshots; the header alone does not implement caching.
 
-**Scope:** this installs only the chat identity hook. It does not install Msty's proprietary app, the private persona/skills integration, models, projectors, tool configuration, runtime presets, or the runtime itself. Normal prefix matching and cache compatibility checks still apply. Existing chats with the same first message have distinct IDs.
+The managed-local model auto-load hook starts the configured local LLaMA.cpp service when a registered local model is selected, asks the native scheduler to load it, and waits for readiness. It validates that the model belongs to the configured loopback LLaMA.cpp provider; it does not use a frozen allowlist of previously qualified model names. SSD compatibility and model settings remain controlled by the runtime policy and model presets. A model with no existing snapshot still needs its initial prompt processed before a reusable snapshot can exist.
+
+**Scope:** the chat identity component installs only the chat identity hook. It does not install Msty's proprietary app, the private persona/skills integration, models, projectors, tool configuration, runtime presets, or the runtime itself. Normal prefix matching and cache compatibility checks still apply. Existing chats with the same first message have distinct IDs.
 
 The patcher refuses to run while that Msty installation is open. It never terminates a process. A supported request-builder anchor must be unique; unsupported app versions fail without replacement. The archive is streamed in 1 MiB buffers, metadata is capped at 64 MiB, and any inspected renderer script is capped at 16 MiB. All unrelated packed files are hash-verified before installation. A verified `app.asar.before-rdna2-chat-id-<timestamp>` backup remains next to the original archive. Re-running an already patched build leaves it unchanged.
 

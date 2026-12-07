@@ -74,7 +74,7 @@ Each cell shows **Build / SSD**. Memory uses decimal GB (1 GB = 1,000,000,000 by
 | Qwythos Heretic | 6.63 / 6.52 | 7 / 7 | 1.252 / 1.198 | 6.766 / 6.779 | 12.403 / 12.403 | 65 / 8 |
 | Huihui Qwythos | 6.37 / 5.14 | 7 / 7 | 3.025 / 1.186 | 3.411 / 6.966 | - / 12.674 | 0 / 6 |
 
-CPU interval coverage is approximately 100% for these records, but sampling and new-process discovery can miss startup/transient peaks. Resource maxima describe these requests, not guaranteed future bounds. The configured safeguards were eight CPU threads, a **6.44 GB** aggregate system-RAM allowance, at least **2.15 GB** free system RAM, and a **2.42 GB** early-stop margin. Hardware keeps its conventional 16 GB capacity label; all usage figures here use decimal GB.
+CPU interval coverage is approximately 100% for these records, but sampling and new-process discovery can miss startup/transient peaks. Resource maxima describe these requests, not guaranteed future bounds. These historical requests used eight CPU threads and the then-configured **6.44 GB** aggregate system-RAM allowance, at least **2.15 GB** free system RAM and a **2.42 GB** early-stop margin. The current launcher source now allows **10 GB decimal** across runtime-owned processes, preserves a **2,048 MiB** free-RAM floor and stops new model loads at **2,304 MiB** available; the benchmark requests were not rerun under that updated limit. Hardware keeps its conventional 16 GB capacity label; all usage figures here use decimal GB.
 
 ### Weight quantization is separate from KV-cache quantization
 

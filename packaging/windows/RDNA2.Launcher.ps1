@@ -40,11 +40,18 @@ function Get-Rdna2DisplayName([string]$Id) {
  if($Id -like 'glm-*'){return 'GLM 9B Q4_K_S (text; external GLM template required)'}
  return 'Qwen2.5 Instruct 7B Q4_K_S (text)'
 }
-function New-Rdna2Settings {return @{schema=1;lastPreset='';models=@{};limits=@{MaxSystemRamMiB=6144;MinFreeRamMiB=2048};GpuIndex='0';Port=8080}}
+function New-Rdna2Settings {return @{schema=2;lastPreset='';models=@{};limits=@{MaxSystemRamBytes=10000000000;MinFreeRamMiB=2048};GpuIndex='0';Port=8080}}
 function Read-Rdna2Settings([string]$File) {
  if(!(Test-Path -LiteralPath $File)){return New-Rdna2Settings}
  $settings=ConvertTo-Rdna2Hashtable (Get-Content -LiteralPath $File -Raw|ConvertFrom-Json)
- if($settings.schema -ne 1 -or !($settings.models -is [Collections.IDictionary])){throw 'Invalid settings file. Rename it to reset local configuration.'}
+ if($settings.schema -eq 1 -and $settings.models -is [Collections.IDictionary] -and $settings.limits -is [Collections.IDictionary]){
+  $old=[double]$settings.limits.MaxSystemRamMiB
+  if([double]::IsNaN($old) -or $old -lt 512 -or $old -gt 6144){throw 'Invalid version 1 RAM limit in settings file.'}
+  $settings.limits.MaxSystemRamBytes=if($old -eq 6144){[int64]10000000000}else{[int64][math]::Round($old*1MB)}
+  [void]$settings.limits.Remove('MaxSystemRamMiB');$settings.schema=2
+  Write-Rdna2Settings $File $settings
+ }
+ if($settings.schema -ne 2 -or !($settings.models -is [Collections.IDictionary])){throw 'Invalid settings file. Rename it to reset local configuration.'}
  Test-Rdna2Limits $settings.limits|Out-Null
  if([string]$settings.GpuIndex -notmatch '^\d{1,2}$' -or [int]$settings.Port -lt 1024 -or [int]$settings.Port -gt 65535){throw 'Invalid saved GPU index or port.'}
  return $settings
@@ -56,15 +63,15 @@ function Write-Rdna2Settings([string]$File,$Settings) {
  Move-Item -LiteralPath $temp -Destination $File -Force
 }
 function Test-Rdna2Limits($Limits) {
- $max=[double]$Limits.MaxSystemRamMiB;$min=[double]$Limits.MinFreeRamMiB
- if([double]::IsNaN($max) -or [double]::IsNaN($min) -or $max -lt 512 -or $max -gt 6144 -or $min -lt 2048 -or $min -gt 1048576){throw 'Limits must keep system RAM usage at or below 6144 MiB and at least 2048 MiB free.'}
+ $max=[double]$Limits.MaxSystemRamBytes;$min=[double]$Limits.MinFreeRamMiB
+ if([double]::IsNaN($max) -or [double]::IsNaN($min) -or $max -lt (512*1MB) -or $max -gt 10000000000 -or $min -lt 2048 -or $min -gt 1048576){throw 'Limits must keep system RAM usage at or below 10,000,000,000 bytes and at least 2048 MiB free.'}
  return $true
 }
 function Test-Rdna2Budget([double]$FreeMiB,[double]$AggregateMiB,$Limits) {
  Test-Rdna2Limits $Limits|Out-Null
  if([double]::IsNaN($FreeMiB) -or [double]::IsNaN($AggregateMiB) -or [double]::IsInfinity($FreeMiB) -or [double]::IsInfinity($AggregateMiB) -or $FreeMiB -lt 0 -or $AggregateMiB -lt 0){return 'Resource telemetry unavailable'}
  if($FreeMiB -lt ([double]$Limits.MinFreeRamMiB+256)){return 'Free system RAM reserve reached'}
- if($AggregateMiB -gt [double]$Limits.MaxSystemRamMiB){return 'System RAM usage limit reached'}
+ if(($AggregateMiB*1MB) -gt [double]$Limits.MaxSystemRamBytes){return 'System RAM usage limit reached'}
  return ''
 }
 function Test-Rdna2File([string]$File,[string]$Expected,[switch]$Template) {
@@ -130,9 +137,9 @@ function Start-Rdna2Runtime([string]$Root,$Preset,$Paths,$Settings,[switch]$NoBr
  try{$gpuCategory=New-Object Diagnostics.PerformanceCounterCategory('GPU Process Memory');$null=$gpuCategory.GetInstanceNames()}catch{$freeCounter.Dispose();throw 'GPU Process Memory counters are unavailable. The launcher cannot safely monitor GPU allocations in system RAM. Check the AMD driver and Windows performance counters.'}
  $available=[double]$freeCounter.NextValue();$reason=Test-Rdna2Budget $available 0 $Settings.limits;if($reason){$freeCounter.Dispose();throw "$reason. Close memory-heavy applications before loading a model."}
  $port=Get-Rdna2FreePort ([int]$Settings.Port);$uri="http://127.0.0.1:$port/";$ui=New-Rdna2UiConfig $Preset;$uiFile=Join-Path $data 'ui-config.json';$ui|ConvertTo-Json|Set-Content -LiteralPath $uiFile -Encoding UTF8
- $public=@{model=$Preset.model_id;label=(Get-Rdna2DisplayName $Preset.model_id);vision=[bool]$Preset.vision;context=750000;max_tokens=32768;temperature=[double]$Preset.request.temperature;automaticSSD=$true;systemRamCapGB=[math]::Round([double]$Settings.limits.MaxSystemRamMiB*1MB/1e9,2);freeRamFloorGB=[math]::Round([double]$Settings.limits.MinFreeRamMiB*1MB/1e9,2)}
+ $public=@{model=$Preset.model_id;label=(Get-Rdna2DisplayName $Preset.model_id);vision=[bool]$Preset.vision;context=750000;max_tokens=32768;temperature=[double]$Preset.request.temperature;automaticSSD=$true;systemRamCapGB=[math]::Round([double]$Settings.limits.MaxSystemRamBytes/1e9,2);freeRamFloorGB=[math]::Round([double]$Settings.limits.MinFreeRamMiB*1MB/1e9,2)}
  $argumentsList=New-Rdna2Arguments $Preset $Paths $port $webRoot $uiFile $data
- @{executable=$exe;workingDirectory=(Join-Path $Root 'bin');arguments=$argumentsList;apiBase=($uri+'v1');modelAlias=$Preset.model_id;automaticSSD=$true;systemRamCapGB=[math]::Round([double]$Settings.limits.MaxSystemRamMiB*1MB/1e9,2);freeRamFloorGB=[math]::Round([double]$Settings.limits.MinFreeRamMiB*1MB/1e9,2)}|ConvertTo-Json -Depth 8|Set-Content -LiteralPath (Join-Path $data 'last-launch-arguments.json') -Encoding UTF8
+ @{executable=$exe;workingDirectory=(Join-Path $Root 'bin');arguments=$argumentsList;apiBase=($uri+'v1');modelAlias=$Preset.model_id;automaticSSD=$true;systemRamCapGB=[math]::Round([double]$Settings.limits.MaxSystemRamBytes/1e9,2);freeRamFloorGB=[math]::Round([double]$Settings.limits.MinFreeRamMiB*1MB/1e9,2)}|ConvertTo-Json -Depth 8|Set-Content -LiteralPath (Join-Path $data 'last-launch-arguments.json') -Encoding UTF8
  $stamp=[DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ');$resourceFile=Join-Path $logs "$stamp-resources.csv";'Time,CPUPercentWholeMachine,NativeResidentMiB,GpuSystemRamMiB,SystemRamAggregateMiB,AvailableMiB,Action'|Set-Content -LiteralPath $resourceFile
  $saved=@{};$environment=Get-Content -LiteralPath (Join-Path $Root 'config\runtime-env.json') -Raw|ConvertFrom-Json
  $changes=@{};foreach($property in $environment.environment.PSObject.Properties){$changes[$property.Name]=[string]$property.Value}
@@ -152,7 +159,7 @@ function Start-Rdna2Runtime([string]$Root,$Preset,$Paths,$Settings,[switch]$NoBr
   $job=New-Object RDNA2Portable.OwnedJob([uint64]255)
   try{$process=Start-Process -FilePath $exe -ArgumentList (($argumentsList|ForEach-Object{ConvertTo-Rdna2Argument $_}) -join ' ') -WorkingDirectory (Join-Path $Root 'bin') -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $logs "$stamp-server.stdout.log") -RedirectStandardError (Join-Path $logs "$stamp-server.stderr.log");$null=$process.Handle;$process.ProcessorAffinity=[IntPtr]255;$process.PriorityClass='BelowNormal';$job.Assign($process.Handle)}catch{if($process -and !$process.HasExited){$process.Kill()};throw}
   foreach($key in $saved.Keys){[Environment]::SetEnvironmentVariable($key,$saved[$key],'Process')};$saved.Clear()
-  Write-Host "Loading $(Get-Rdna2DisplayName $Preset.model_id)...";Write-Host 'Automatic SSD cache is ENABLED for eligible prefixes. Models remain local.';Write-Host "SSD cache directory: $($cache.CacheDirectory)";Write-Host ('Limits: 8 logical CPUs; system RAM cap {0:N2} GB; free minimum {1:N2} GB.' -f ([double]$Settings.limits.MaxSystemRamMiB*1MB/1e9),([double]$Settings.limits.MinFreeRamMiB*1MB/1e9));Write-Host 'Press S to stop the model and return to the preset menu.'
+  Write-Host "Loading $(Get-Rdna2DisplayName $Preset.model_id)...";Write-Host 'Automatic SSD cache is ENABLED for eligible prefixes. Models remain local.';Write-Host "SSD cache directory: $($cache.CacheDirectory)";Write-Host ('Limits: 8 logical CPUs; system RAM cap {0:N2} GB; free minimum {1:N2} GB.' -f ([double]$Settings.limits.MaxSystemRamBytes/1e9),([double]$Settings.limits.MinFreeRamMiB*1MB/1e9));Write-Host 'Press S to stop the model and return to the preset menu.'
   $watch=[Diagnostics.Stopwatch]::StartNew();$lastSample=0L;$previousCpu=0.0;$previousTime=0.0;$ready=$false;$gpu=0.0
   while(!$process.HasExited){
    $free=[double]$freeCounter.NextValue();$ids=@($job.ProcessIds());$resident=0.0;$cpu=0.0

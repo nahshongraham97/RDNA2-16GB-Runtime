@@ -9,28 +9,20 @@ constexpr int64_t retire_ms=2000;
 constexpr int64_t poll_ms=25;
 inline bool completion_path(const std::string & path) {
     return path=="/v1/chat/completions" || path=="/chat/completions" ||
-        path=="/v1/completions" || path=="/completions" || path=="/completion";
+        path=="/v1/completions" || path=="/completions" || path=="/completion" ||
+        path=="/v1/responses" || path=="/responses" ||
+        path=="/v1/messages" || path=="/messages";
 }
 inline bool policy_admits(const server_auto_ssd::json & root,const std::string & name) {
     try {
-        if(!server_auto_ssd::allowed_model(name) || root.at("schema")!=3 ||
-                root.at("prefix_mode")!=server_auto_ssd::prefix_mode ||
-                (!root.at("entries").is_array() || (root.at("entries").size()!=6 && root.at("entries").size()!=7)))return false;
         std::set<std::string> ids;
-        for(const auto & entry:root.at("entries")) {
-            const auto id=entry.at("model_id").get<std::string>();
-            if(!server_auto_ssd::allowed_model(id) || !ids.insert(id).second ||
-                    entry.at("identity").at("model_id")!=id ||
-                    !server_auto_ssd::hex64(entry.at("fingerprint").get<std::string>()))return false;
-        }
-        if(ids.size()==6 && ids.count("glm-4-9b-chat-1m-Q4_K_M.gguf"))return false;
+        if(root.at("prefix_mode")!=server_auto_ssd::prefix_mode || !server_auto_ssd::valid_policy_entries(root,&ids))return false;
         return ids.count(name)!=0;
     }catch(...){return false;}
 }
 inline bool enabled_for(const std::string & name) {
-    const char * disabled=std::getenv("MSTY_AUTO_SSD_CACHE_DISABLED");
     const char * policy=std::getenv("MSTY_AUTO_SSD_CACHE_POLICY");
-    if((disabled && std::string(disabled)=="1") || !policy || !*policy)return false;
+    if(!policy || !*policy)return false;
     try {
         const auto policy_path=server_auto_ssd::canonical(policy);
         return policy_admits(server_auto_ssd::read_json(std::filesystem::u8path(policy_path)),name);

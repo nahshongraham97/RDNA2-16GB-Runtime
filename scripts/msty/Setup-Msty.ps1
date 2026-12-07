@@ -44,8 +44,9 @@ try {
     $DataDirectory=[IO.Path]::GetFullPath($DataDirectory)
     $guard=Join-Path $PSScriptRoot 'Enable-Msty-Tool-Guard.ps1'
     $chat=Join-Path $PSScriptRoot 'Enable-Msty-Chat-Cache.ps1'
-    foreach($file in @($guard,$chat)){if(-not (Test-Path -LiteralPath $file -PathType Leaf)){throw 'Extract the complete release before setup.'}}
-    $steps=@(@{name='Native MCP tool guard';script=$guard;AppPath=$exe;DataDirectory=$DataDirectory},@{name='Durable chat identity';script=$chat;AppPath=$exe})
+    $autoload=Join-Path $PSScriptRoot 'Enable-Msty-Model-Autoload.ps1'
+    foreach($file in @($guard,$chat,$autoload)){if(-not (Test-Path -LiteralPath $file -PathType Leaf)){throw 'Extract the complete release before setup.'}}
+    $steps=@(@{name='Native MCP tool guard';script=$guard;AppPath=$exe;DataDirectory=$DataDirectory},@{name='Durable chat identity';script=$chat;AppPath=$exe},@{name='Managed local model auto-load';script=$autoload;AppPath=$exe})
     if($PlanOnly){[pscustomobject]@{AppPath=$exe;DataDirectory=$DataDirectory;RequiredPython='3.10+ for optional tool guard only';Steps=$steps;AppModified=$false}|ConvertTo-Json -Depth 5;exit 0}
     $self=[Diagnostics.Process]::GetCurrentProcess()
     try{$threads=[Math]::Min(8,[Environment]::ProcessorCount);$self.ProcessorAffinity=[IntPtr]((1 -shl $threads)-1);$self.PriorityClass='BelowNormal'}finally{$self.Dispose()}
@@ -60,7 +61,10 @@ try {
     & $hostExe -NoProfile -ExecutionPolicy Bypass -File $chat -AppPath $exe
     if($LASTEXITCODE -ne 0){throw 'Chat identity setup did not complete. The tool guard remains installed; verified app backups are retained.'}
     $completed+='Durable chat identity'
-    Write-Host 'Msty optional setup completed: durable chat identity and native MCP tool guard.'
+    & $hostExe -NoProfile -ExecutionPolicy Bypass -File $autoload -AppPath $exe
+    if($LASTEXITCODE -ne 0){throw 'Model auto-load setup did not complete. Earlier integrations remain installed; verified backups are retained.'}
+    $completed+='Managed local model auto-load'
+    Write-Host 'Msty optional setup completed: durable chat identity, native MCP tool guard and managed local model auto-load.'
     Write-Host "Persistent guard data: $DataDirectory"
     Write-Host 'Start Msty normally when ready. Runtime installation, model presets, persona/skills and tool configuration remain separate.'
 }catch{Write-Host $_.Exception.Message -ForegroundColor Red;if($completed.Count){Write-Host ('Completed steps: '+($completed -join ', '))};exit 1}

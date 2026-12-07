@@ -6,7 +6,7 @@ function check(value){checks++;assert.ok(value);}
 class Element{constructor(){this.children=[];this.events={};this.value='';this.files=[];this.hidden=false;this.disabled=false;}append(...nodes){this.children.push(...nodes);}insertBefore(node){this.children.unshift(node);}replaceChildren(){this.children=[];}addEventListener(name,fn){this.events[name]=fn;}}
 async function run(vision,image,cache={}){
  const elements=new Map(),posts=[];const get=id=>{if(!elements.has(id))elements.set(id,new Element());return elements.get(id);};
- const config={model:'example.gguf',label:'Example preset',vision,temperature:.1,systemRamCapGB:6.44,freeRamFloorGB:2.15,automaticSSD:cache.enabled,automaticSSDReason:cache.reason};
+ const config={model:'example.gguf',label:'Example preset',vision,temperature:.1,systemRamCapGB:10,freeRamFloorGB:2.15,automaticSSD:cache.enabled,automaticSSDReason:cache.reason};
  const packets=[{choices:[{delta:{reasoning_content:'reason'}}]},{choices:[{delta:{content:'Hello <script>safe text</script>'}}]}];
  if(cache.source)packets.push({choices:[],timings:{cache_source:cache.source,cache_n:cache.tokens}});
  const text=packets.map(x=>'data: '+JSON.stringify(x)+'\r\n\r\n').join('')+'data: [DONE]\r\n\r\n';

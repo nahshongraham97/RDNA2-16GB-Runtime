@@ -5,12 +5,23 @@ Windows HIP runtime and automatic SSD prefix caching for compatible 16 GB RDNA 2
 The current runtime/cache update completed all six bounded rolling sequences and all 30 timed responses. Msty proprietary app files, private prompts/tool schemas, model weights and cache payloads are excluded.
 
 Download the [v0.1.8 Windows HIP preview](https://github.com/nahshongraham97/RDNA2-16GB-Runtime/releases/tag/v0.1.8-HIP-Runtime) and run **Start-RDNA2.cmd**. Optional **Setup-Msty.cmd** combines supported Msty chat identity and MCP guard setup; Python 3.10+ is required only for that guard. [Release notes](docs/releases/v0.1.8-windows-hip-preview.md) · [App guides](docs/app-integration.md) · [Build instructions](docs/build-windows-hip.md).
+The updated RAM limits below describe the current working-tree candidate; they are not included in the previously published v0.1.8 archive until that package is rebuilt and verified.
 
 [Bar chart PNG](benchmarks/rx6800xt/runtime-performance-report.png) | [Bar chart SVG](benchmarks/rx6800xt/runtime-performance-report.svg) | [PNG report](benchmarks/rx6800xt/rolling-response-ttft.png) · [SVG report](benchmarks/rx6800xt/rolling-response-ttft.svg) · [Measured JSON](benchmarks/rx6800xt/rolling-response-ttft.json)
 
 ![Measured runtime performance](benchmarks/rx6800xt/runtime-performance-report.png)
 
 ![All 30 measured response tables](benchmarks/rx6800xt/rolling-response-ttft.png)
+
+[Q8 long-context qualification chart (PNG)](benchmarks/rx6800xt/q8-qualification.png) | [Detailed metrics and workload outcomes](benchmarks/rx6800xt/q8-qualification.md) | [Source data (JSON)](benchmarks/rx6800xt/q8-qualification.json)
+
+![Q8 long-context qualification: three direct 500K passes and three separate workload smoke-test outcomes](benchmarks/rx6800xt/q8-qualification.png)
+
+The chart records three direct 500,000-context Q8_0-weight, q8_0/q8_0-KV passes. The other three rows report separate 262,144-context or partial workload checks; they are not additional 500K passes. The detailed report distinguishes load/inference/cache results from complex-workload results and identifies metrics that were not recorded.
+
+[Supplementary exploratory qualification chart (PNG)](benchmarks/rx6800xt/model-qualification-update.png) | [SVG](benchmarks/rx6800xt/model-qualification-update.svg) | [Detailed metrics and task outcomes](benchmarks/rx6800xt/model-qualification-update.md) | [Sanitized source data](benchmarks/rx6800xt/model-qualification-update.json)
+
+![Exploratory higher-KV and maximum-context qualification](benchmarks/rx6800xt/model-qualification-update.png)
 
 ## Rolling response TTFT and token results
 
@@ -239,7 +250,7 @@ Totals below sum the recorded completed requests for the failed first stage; the
 
 ## SSD and resource limits
 
-Each model has an independent **80 GB** allowance and an **80 GB** per-file ceiling, without a global cache quota. Admission preserves **20 GB free SSD space**; these are ceilings, not reservations. Six full allowances require 480 GB, so available disk space can still refuse a save. Bounded 8 MiB transfers and metadata limits remain; no 80 GB RAM allocation or snapshot stress test is implied. The existing eight-thread and 6 GiB (6.44 GB) owned-system-RAM limits remain unchanged.
+Each model has an independent **80 GB** allowance and an **80 GB** per-file ceiling, without a global cache quota. Admission preserves **20 GB free SSD space**; these are ceilings, not reservations. Six full allowances require 480 GB, so available disk space can still refuse a save. The snapshot is streamed to and from SSD; the state file is not staged whole in RAM. Automatic snapshot I/O budgets up to **192 MiB** of workspace plus a **512 MiB** free-RAM reserve (**704 MiB** required at pre-operation admission); after a write, at least 512 MiB must remain free. The protected Windows model-load guard allows up to **10 GB decimal** across runtime-owned processes, while preserving a **2,048 MiB** free-RAM floor and stopping new loads at **2,304 MiB** available. These limits are shared budgets, not RAM reserved in advance, so Windows and other applications retain available memory. The existing eight-thread setting is unchanged.
 
 The export excludes prompts, persona/skill bodies, tool schemas, arguments, tool results and generated answers. Original benchmark files and detailed diagnostics are retained separately.
 

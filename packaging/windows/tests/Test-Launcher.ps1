@@ -22,14 +22,19 @@ function Write-ModelFixture([string]$File,[bool]$NeedsTemplate) {
 foreach($file in @('Start-RDNA2.ps1','RDNA2.Launcher.ps1','tests\Test-Launcher.ps1')){$tokens=$null;$errors=$null;[Management.Automation.Language.Parser]::ParseFile((Join-Path $root $file),[ref]$tokens,[ref]$errors)|Out-Null;Check ($errors.Count -eq 0) "syntax:$file"}
 Add-Type -Path (Join-Path $root 'RDNA2.Job.cs');Check ($null -ne ('RDNA2Portable.OwnedJob' -as [type])) 'owned job helper compiles without creating a job'
 $presets=@(Get-Rdna2Presets $root);Check ($presets.Count -eq 6) 'six presets';Check (@($presets|Where-Object vision).Count -eq 4) 'four vision presets'
-$settings=New-Rdna2Settings;Check (Test-Rdna2Limits $settings.limits) 'default limits'
+Check (Test-Rdna2CacheModelId 'LocalModelExplorer-2026-12-05/01-Mellum-Q6_K/model-Q6_K.gguf') 'namespaced cache model ID'
+foreach($id in @('../model.gguf','/model.gguf','sub//model.gguf','sub/../model.gguf','sub/./model.gguf','sub/model.gguf/','C:model.gguf',"bad`nname")){Check (!(Test-Rdna2CacheModelId $id)) 'unsafe cache model ID'}
+$largeContextPreset=@{model_id='LocalModelExplorer-2026-12-05/04-Moon-Beam/model-Q8_0.gguf';ini=@{c=2350000;np=1;'cache-type-k'='q8_0';'cache-type-v'='q8_0';threads=8;'threads-batch'=8;'n-gpu-layers'=99;'flash-attn'='on';'load-mode'='dio'}}
+Check ((Get-Rdna2CacheConfig $largeContextPreset).n_ctx -eq 2350000) 'cache identity supports verified context above one million'
+$largeContextPreset.ini.c=4000001;Reject {Get-Rdna2CacheConfig $largeContextPreset} 'cache identity rejects context above envelope'
+$settings=New-Rdna2Settings;Check ($settings.schema -eq 2) 'version 2 settings';Check ($settings.limits.MaxSystemRamBytes -eq 10000000000) 'exact decimal 10 GB RAM default';Check (Test-Rdna2Limits $settings.limits) 'default limits'
 Check ((Test-Rdna2Budget 3000 5000 $settings.limits) -eq '') 'safe budget'
 Check ((Test-Rdna2Budget 2303 1000 $settings.limits) -ne '') 'free RAM early stop'
-Check ((Test-Rdna2Budget 2304 6144 $settings.limits) -eq '') 'exact safe boundary'
-Check ((Test-Rdna2Budget 6000 6145 $settings.limits) -ne '') 'aggregate stop'
+Check ((Test-Rdna2Budget 2304 (10000000000/1MB) $settings.limits) -eq '') 'exact 10 GB safe boundary'
+Check ((Test-Rdna2Budget 6000 ((10000000000/1MB)+0.001) $settings.limits) -ne '') 'aggregate stop'
 Check ((Test-Rdna2Budget ([double]::NaN) 0 $settings.limits) -ne '') 'telemetry failure'
-Reject {Test-Rdna2Limits @{MaxSystemRamMiB=6145;MinFreeRamMiB=2048}} 'cannot loosen usage cap'
-Reject {Test-Rdna2Limits @{MaxSystemRamMiB=6144;MinFreeRamMiB=2047}} 'cannot lower free reserve'
+Reject {Test-Rdna2Limits @{MaxSystemRamBytes=10000000001;MinFreeRamMiB=2048}} 'cannot loosen usage cap'
+Reject {Test-Rdna2Limits @{MaxSystemRamBytes=10000000000;MinFreeRamMiB=2047}} 'cannot lower free reserve'
 foreach($preset in $presets){
  $dir=Join-Path $work ([string][array]::IndexOf($presets,$preset));New-Item -ItemType Directory -Force -Path $dir|Out-Null
  $model=Join-Path $dir $preset.model_id;Write-ModelFixture $model ([bool](Get-Rdna2CacheValue $preset 'preserve_historical_reasoning' $false))
@@ -46,6 +51,8 @@ foreach($preset in $presets){
  $settings.models[$preset.model_id]=$paths
 }
 $file=Join-Path $work 'settings.json';Write-Rdna2Settings $file $settings;$loaded=Read-Rdna2Settings $file;Check ($loaded.models.Count -eq 6) 'local path persistence';Check ($loaded.limits.MinFreeRamMiB -eq 2048) 'limit persistence'
+$legacyFile=Join-Path $work 'settings-v1.json';@{schema=1;lastPreset='';models=@{};limits=@{MaxSystemRamMiB=6144;MinFreeRamMiB=2048};GpuIndex='0';Port=8080}|ConvertTo-Json -Depth 8|Set-Content -LiteralPath $legacyFile -Encoding UTF8;$migrated=Read-Rdna2Settings $legacyFile;Check ($migrated.schema -eq 2 -and $migrated.limits.MaxSystemRamBytes -eq 10000000000) 'v1 default migrates to exact 10 GB';Check ((Get-Content $legacyFile -Raw|ConvertFrom-Json).schema -eq 2) 'versioned migration persists'
+$customLegacy=Join-Path $work 'settings-v1-custom.json';@{schema=1;lastPreset='';models=@{};limits=@{MaxSystemRamMiB=4096;MinFreeRamMiB=2048};GpuIndex='0';Port=8080}|ConvertTo-Json -Depth 8|Set-Content -LiteralPath $customLegacy -Encoding UTF8;$migratedCustom=Read-Rdna2Settings $customLegacy;Check ($migratedCustom.limits.MaxSystemRamBytes -eq (4096*1MB)) 'custom v1 limit preserved'
 Reject {ConvertTo-Rdna2Argument "bad`nargument"} 'argument control characters refused'
 Check ((ConvertTo-Rdna2Argument 'plain') -eq 'plain') 'unquoted simple argument'
 Check ((ConvertTo-Rdna2Argument 'folder with spaces\file.gguf') -eq '"folder with spaces\file.gguf"') 'paths with spaces'

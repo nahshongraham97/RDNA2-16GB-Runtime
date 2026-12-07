@@ -35,6 +35,7 @@ int main() {
  check(!prefer_restore(1,0,0));
  check(!prefer_restore(1,0,1));
  check(!prefer_restore(max_prefix_count+1,0,max_prefix_count+2));
+ check(prefer_restore(max_prefix_count,0,max_prefix_count+1));
  // Dense edits use the safe aligned causal prefix; hybrids retain whole snapshots.
  check(prefer_restore(safe_lcp_keep(34319,37000,32,true),2,37000));
  check(!prefer_restore(safe_lcp_keep(34319,37000,32,false),2,37000));

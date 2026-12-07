@@ -56,7 +56,7 @@ try {
         $guardScript = Join-Path $DataDirectory 'tool_guard.py'
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'tool-guard-bridge.cjs') -Destination $bridge -Force
         Copy-Item -LiteralPath $guardSource -Destination $guardScript -Force
-        @{ python = $venvPython; guardScript = $guardScript; stateDirectory = (Join-Path $DataDirectory 'state'); namespace = 'msty-native-tools-v1' } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $DataDirectory 'tool-guard-config.json') -Encoding UTF8
+        @{ python = $venvPython; guardScript = $guardScript; stateDirectory = (Join-Path $DataDirectory 'state'); namespace = 'msty-native-tools-v3'; stallLessonRepeats = 2; maxStalledRepeats = 4; requireConversationBranchTurnIdentity = $true } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $DataDirectory 'tool-guard-config.json') -Encoding UTF8
         $node = Get-Command node.exe -ErrorAction SilentlyContinue | Select-Object -First 1
         $runtime = if ($node) { $node.Source } else { $exe }
         if (-not $node) { $env:ELECTRON_RUN_AS_NODE = '1' }

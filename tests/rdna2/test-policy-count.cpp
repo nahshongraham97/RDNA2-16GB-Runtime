@@ -11,8 +11,8 @@ static int checks=0;
 static void write_bytes(const fs::path&p,const std::string&s){std::ofstream f(p,std::ios::binary);f<<s;if(!f)throw std::runtime_error("fixture write failed");}
 static void write_json(const fs::path&p,const json&j){write_bytes(p,j.dump());}
 int main(int argc,char**argv){try{
- if(argc!=2)throw std::runtime_error("expected short D-only fixture directory");
- const fs::path base=fs::u8path(argv[1]);fs::create_directories(base);CHECK(on_d(canonical(base.u8string())));CHECK(canonical(base.u8string()).size()<70);
+ if(argc!=2)throw std::runtime_error("expected writable fixture directory");
+ const fs::path base=fs::u8path(argv[1]);fs::create_directories(base);CHECK(fs::u8path(canonical(base.u8string())).is_absolute());
  const auto dir=base/"cache";fs::create_directories(dir);
  const std::vector<std::string> names={"glm-4-9b-chat-1m-Q4_K_M.gguf","glm-4-9b-chat-1m.i1-Q4_K_S.gguf","Huihui-Qwythos-9B-Claude-Mythos-5-1M-abliterated-Q4_K.gguf","PINQWEN-3.5-9B-1M-BF16.i1-Q4_K_S.gguf","Qwen2.5-7B-Instruct-1M-Q4_K_S.gguf","Qwythos-9B-Claude-Mythos-5-1M-heretic-abliterated.i1-Q4_K_S.gguf","Qwythos-9B-Claude-Mythos-5-1M-Q4_K_M.gguf"};
  json modules=json::array();
@@ -42,9 +42,24 @@ int main(int argc,char**argv){try{
  // Order does not change exact set admission.
  auto reversed=root;std::reverse(reversed["entries"].begin(),reversed["entries"].end());CHECK(accept(reversed,1));
  auto reversed_six=six;std::reverse(reversed_six["entries"].begin(),reversed_six["entries"].end());CHECK(accept(reversed_six,1));
- // Existing global disable and other root limits retain precedence.
- _putenv_s("MSTY_AUTO_SSD_CACHE_DISABLED","1");CHECK(!accept(root,1));CHECK(!accept(six,1));_putenv_s("MSTY_AUTO_SSD_CACHE_DISABLED","");
- for(auto base_policy:{root,six}){auto j=base_policy;j["reserve_ram_bytes"]=ram_reserve-1;CHECK(!accept(j,1));j=base_policy;j["schema"]=2;CHECK(!accept(j,1));j=base_policy;j["max_file_bytes"]=max_file_limit+1;CHECK(!accept(j,1));}
+  // The legacy global-disable variable cannot turn off required SSD caching.
+  _putenv_s("MSTY_AUTO_SSD_CACHE_DISABLED","1");CHECK(accept(root,1));CHECK(accept(six,1));_putenv_s("MSTY_AUTO_SSD_CACHE_DISABLED","");
+  for(auto base_policy:{root,six}){auto j=base_policy;j["reserve_ram_bytes"]=ram_reserve-1;CHECK(!accept(j,1));j=base_policy;j["reserve_ram_bytes"]=legacy_ram_reserve;CHECK(accept(j,1));j=base_policy;j["reserve_ram_bytes"]=legacy_ram_reserve+1;CHECK(!accept(j,1));j=base_policy;j["schema"]=2;CHECK(!accept(j,1));j=base_policy;j["max_file_bytes"]=max_file_limit+1;CHECK(!accept(j,1));}
+ // Schema 4 admits arbitrary stable model IDs with safe path segments only when the complete
+ // identity is bound to the exact GGUF path and runtime/config fingerprint.
+ auto generic=root;generic["schema"]=policy_schema;generic["entries"]=json::array();
+ auto candidate=root["entries"][0];candidate["model_id"]="Mellum2.1-12B-A2.5B-Instruct-Q8_0.gguf";candidate["identity"]["model_id"]=candidate["model_id"];candidate["fingerprint"]=digest(candidate["identity"].dump());generic["entries"].push_back(candidate);
+ CHECK(accept(generic,0));CHECK(valid_policy_model_id("Mellum2.1-12B-A2.5B-Instruct-Q8_0.gguf"));
+ auto nested=generic;const std::string nested_id="LocalModelExplorer-2026-12-05/01-Mellum-Instruct-Q6_K/Mellum2.1-12B-A2.5B-Instruct-Q6_K.gguf";nested["entries"][0]["model_id"]=nested_id;nested["entries"][0]["identity"]["model_id"]=nested_id;nested["entries"][0]["fingerprint"]=digest(nested["entries"][0]["identity"].dump());CHECK(accept(nested,0));CHECK(valid_policy_model_id(nested_id));
+ for(const auto &bad_id:{std::string("../model.gguf"),std::string("/model.gguf"),std::string("sub//model.gguf"),std::string("sub/../model.gguf"),std::string("sub/./model.gguf"),std::string("sub/model.gguf/"),std::string("C:model.gguf"),std::string(""),std::string("bad\nname")}){auto j=generic;j["entries"][0]["model_id"]=bad_id;j["entries"][0]["identity"]["model_id"]=bad_id;j["entries"][0]["fingerprint"]=digest(j["entries"][0]["identity"].dump());CHECK(!accept(j,0));}
+ auto many=generic;many["entries"]=json::array();for(size_t i=0;i<max_policy_entries;++i){auto e=candidate;e["model_id"]="model-"+std::to_string(i)+".gguf";e["identity"]["model_id"]=e["model_id"];e["fingerprint"]=digest(e["identity"].dump());many["entries"].push_back(e);}CHECK(accept(many,0));
+ auto too_many=many;auto extra=candidate;extra["model_id"]="model-extra.gguf";extra["identity"]["model_id"]=extra["model_id"];extra["fingerprint"]=digest(extra["identity"].dump());too_many["entries"].push_back(extra);CHECK(!accept(too_many,0));
+ auto duplicate=generic;duplicate["entries"].push_back(duplicate["entries"][0]);CHECK(!accept(duplicate,0));
+ // Schema 4 also auto-admits a newly downloaded GGUF with no saved preset yet, isolating it cleanly.
+ const auto unlisted_file=base/"brand-new-download.gguf";write_bytes(unlisted_file,"GGUF"+std::string(20,'y'));
+ write_json(policy_file,generic);policy unlisted;CHECK(unlisted.configure(policy_file.u8string(),unlisted_file.u8string(),"",config,json::object(),reason,resolver));CHECK(unlisted.enabled);
+ auto empty_generic=generic;empty_generic["entries"]=json::array();
+ write_json(policy_file,empty_generic);policy empty_unlisted;CHECK(empty_unlisted.configure(policy_file.u8string(),unlisted_file.u8string(),"",config,json::object(),reason,resolver));CHECK(empty_unlisted.enabled);
  write_json(base/"policy-seven.json",root);write_json(base/"policy-six.json",six);
  _putenv_s("MSTY_AUTO_SSD_CACHE_DISABLED",disabled.c_str());std::cout<<"PASS "<<checks<<" assertions; CPU-only policy admission, no GPU/model/state calls\n";return 0;
 }catch(const std::exception&e){std::cerr<<"FAIL: "<<e.what()<<"\n";return 1;}}
