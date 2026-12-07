@@ -29,16 +29,27 @@ function ConvertTo-Rdna2Hashtable($Value) {
 function Get-Rdna2Presets([string]$Root) {
  $catalog=Get-Content -LiteralPath (Join-Path $Root 'presets\six-models.json') -Raw|ConvertFrom-Json
  if(@($catalog.models).Count -ne 6){throw 'The package must contain exactly six reviewed presets.'}
- foreach($entry in $catalog.models){if($entry.ini.c -ne '750000' -or $entry.ini.threads -ne '8' -or $entry.request.max_tokens -ne 32768){throw 'Invalid reviewed preset settings.'}}
- return @($catalog.models|Sort-Object {if($_.model_id -like 'Huihui-Qwythos*'){1}elseif($_.model_id -like 'PINQWEN*'){2}elseif($_.model_id -like 'Qwen2.5*'){3}elseif($_.model_id -like '*heretic*'){5}elseif($_.model_id -like 'glm-*'){6}else{4}})
+ foreach($entry in $catalog.models){
+  if($entry.model_id -notmatch '(?i)Q8_0\.gguf$' -or $entry.ini.'cache-type-k' -ne 'q8_0' -or $entry.ini.'cache-type-v' -ne 'q8_0' -or
+     $entry.ini.temp -ne '0.4' -or $entry.request.temperature -ne 0.4 -or
+     $entry.request.max_tokens -ne 32768 -or $entry.ini.threads -ne '8' -or
+     $entry.ini.'threads-batch' -ne '8' -or $entry.ini.b -ne '512' -or
+     $entry.ini.ub -ne '64' -or $entry.ini.'load-mode' -ne 'dio' -or
+     $entry.ini.'ctx-checkpoints' -ne '32' -or $entry.ini.'checkpoint-min-step' -ne '8192' -or
+     [int]$entry.ini.c -notin @(262144,500000) -or [int]$entry.ini.'n-gpu-layers' -lt 0 -or
+     [int]$entry.ini.'n-gpu-layers' -gt 99){throw "Invalid Q8 release preset: $($entry.model_id)"}
+  if([bool]$entry.vision -ne ($entry.ini.PSObject.Properties.Name -contains 'mmproj')){throw "Vision/projector mismatch: $($entry.model_id)"}
+ }
+ return @($catalog.models)
 }
 function Get-Rdna2DisplayName([string]$Id) {
- if($Id -like 'Huihui-Qwythos*'){return 'Huihui Qwythos 9B Q4_K (vision)'}
- if($Id -like 'PINQWEN*'){return 'PINQWEN 9B Q4_K_S (vision)'}
- if($Id -like '*heretic*'){return 'Qwythos Heretic 9B Q4_K_S (vision)'}
- if($Id -like 'Qwythos*'){return 'Qwythos Standard 9B Q4_K_M (vision)'}
- if($Id -like 'glm-*'){return 'GLM 9B Q4_K_S (text; external GLM template required)'}
- return 'Qwen2.5 Instruct 7B Q4_K_S (text)'
+ if($Id -like 'empero-ai_Qwythos*'){return 'Qwythos v2 9B Q8_0'}
+ if($Id -like 'Qwen3.5-9B-Claude-3xMerge*'){return 'Qwen3.5 9B 3xMerge Heretic Q8_0 (vision)'}
+ if($Id -like 'Qwythos-9B-Claude-Mythos-5-1M-uncensored-heretic*'){return 'Qwythos Mythos 1M Heretic Q8_0 (vision)'}
+ if($Id -like 'B1-9B*'){return 'B1 9B Q8_0'}
+ if($Id -like 'DeepSeek-V4-Pro-Qwen3.5-9B-Tema_Q*'){return 'DeepSeek Tema_Q Abliterated 9B Q8_0'}
+ if($Id -like 'DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED*'){return 'DeepSeek Uncensored Heretic 9B Q8_0'}
+ return $Id
 }
 function New-Rdna2Settings {return @{schema=2;lastPreset='';models=@{};limits=@{MaxSystemRamBytes=10000000000;MinFreeRamMiB=2048};GpuIndex='0';Port=8080}}
 function Read-Rdna2Settings([string]$File) {
@@ -137,7 +148,7 @@ function Start-Rdna2Runtime([string]$Root,$Preset,$Paths,$Settings,[switch]$NoBr
  try{$gpuCategory=New-Object Diagnostics.PerformanceCounterCategory('GPU Process Memory');$null=$gpuCategory.GetInstanceNames()}catch{$freeCounter.Dispose();throw 'GPU Process Memory counters are unavailable. The launcher cannot safely monitor GPU allocations in system RAM. Check the AMD driver and Windows performance counters.'}
  $available=[double]$freeCounter.NextValue();$reason=Test-Rdna2Budget $available 0 $Settings.limits;if($reason){$freeCounter.Dispose();throw "$reason. Close memory-heavy applications before loading a model."}
  $port=Get-Rdna2FreePort ([int]$Settings.Port);$uri="http://127.0.0.1:$port/";$ui=New-Rdna2UiConfig $Preset;$uiFile=Join-Path $data 'ui-config.json';$ui|ConvertTo-Json|Set-Content -LiteralPath $uiFile -Encoding UTF8
- $public=@{model=$Preset.model_id;label=(Get-Rdna2DisplayName $Preset.model_id);vision=[bool]$Preset.vision;context=750000;max_tokens=32768;temperature=[double]$Preset.request.temperature;automaticSSD=$true;systemRamCapGB=[math]::Round([double]$Settings.limits.MaxSystemRamBytes/1e9,2);freeRamFloorGB=[math]::Round([double]$Settings.limits.MinFreeRamMiB*1MB/1e9,2)}
+ $public=@{model=$Preset.model_id;label=(Get-Rdna2DisplayName $Preset.model_id);vision=[bool]$Preset.vision;context=[int]$Preset.ini.c;max_tokens=32768;temperature=[double]$Preset.request.temperature;cacheTypeK=[string]$Preset.ini.'cache-type-k';cacheTypeV=[string]$Preset.ini.'cache-type-v';automaticSSD=$true;systemRamCapGB=[math]::Round([double]$Settings.limits.MaxSystemRamBytes/1e9,2);freeRamFloorGB=[math]::Round([double]$Settings.limits.MinFreeRamMiB*1MB/1e9,2)}
  $argumentsList=New-Rdna2Arguments $Preset $Paths $port $webRoot $uiFile $data
  @{executable=$exe;workingDirectory=(Join-Path $Root 'bin');arguments=$argumentsList;apiBase=($uri+'v1');modelAlias=$Preset.model_id;automaticSSD=$true;systemRamCapGB=[math]::Round([double]$Settings.limits.MaxSystemRamBytes/1e9,2);freeRamFloorGB=[math]::Round([double]$Settings.limits.MinFreeRamMiB*1MB/1e9,2)}|ConvertTo-Json -Depth 8|Set-Content -LiteralPath (Join-Path $data 'last-launch-arguments.json') -Encoding UTF8
  $stamp=[DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ');$resourceFile=Join-Path $logs "$stamp-resources.csv";'Time,CPUPercentWholeMachine,NativeResidentMiB,GpuSystemRamMiB,SystemRamAggregateMiB,AvailableMiB,Action'|Set-Content -LiteralPath $resourceFile

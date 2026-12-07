@@ -1,6 +1,6 @@
 # Windows HIP build provenance
 
-## Per-model SSD allowance — v0.1.8
+## Per-model SSD allowance — v0.1.9
 
 The current release has an **80 GB per-model allowance** and an **80 GB per-file ceiling** (each 80,000,000,000 bytes). There is **no aggregate quota shared between models**. Saved setup, history and checkpoint generations for one model count toward that model's allowance; another model does not consume its quota. Model identity and actual token-prefix checks still isolate restore compatibility.
 
@@ -8,7 +8,11 @@ These limits are ceilings, not physical reservations. Admission also preserves *
 
 Streaming uses transfers of at most **8 MiB** and budgets up to **192 MiB** for bounded snapshot I/O workspace. An 80 GB file does not require an 80 GB RAM buffer, add model context or guarantee an 80 GB snapshot. The current protected launcher allows up to **10 GB decimal** for runtime-owned processes, preserves a **2,048 MiB** free-RAM floor and stops new loads at **2,304 MiB** available. Snapshot admission separately requires **704 MiB** free before an operation and 512 MiB after a write. These are shared limits, not pre-reserved memory. Eight CPU threads and the model presets are unchanged. No 80 GB snapshot stress test is claimed.
 
-The older 32 GiB (34.36 GB) directory budget and 12 GB file ceiling below are historical. The installed per-model implementation passed all six rolling-cache sequences and all 30 recorded responses. The separate complex-workflow results and limitations are documented under task adherence; cache success does not establish general agent accuracy.
+The older 32 GiB (34.36 GB) directory budget and 12 GB file ceiling below are historical. The v0.1.8 installed per-model implementation passed all six rolling-cache sequences and all 30 recorded responses. The separate complex-workflow results and limitations are documented in the historical reports; cache success does not establish general agent accuracy.
+
+## v0.1.9 Windows runtime artifact identity
+
+The v0.1.9 release uses the six Q8_0 presets documented in the [Q8 qualification report](../benchmarks/rx6800xt/q8-qualification.md). Its seven current server/core artifacts were SHA-256 matched to the active launcher runtime; the HIP provider and supporting dependency payload remain from v0.1.8. The exact artifact hashes and scope are recorded in the [v0.1.9 runtime manifest](rdna2/windows-release/v0.1.9-runtime-manifest.json). Packaging did not perform a clean full rebuild or GPU rerun, so this is artifact identity evidence, not a reproducible-build claim.
 
 
 
@@ -53,7 +57,7 @@ The sections below describe the earlier measured base and are retained as histor
 
 The measured runtime was BeeLlama0.5.1, pinned to base commit prefix `6e10ebe3a`, with the native patches in this repository. The GPU is an RX6800XT, architecture **gfx1030**. The installed TheRock toolchain identified itself as AMD clang24.0.0git, LLVM source commit `bdc35841c97ff51400273b91d7bc05c96e19c2d9`, targeting `x86_64-pc-windows-msvc`.
 
-This document records the configurations actually used. The measured package combined a separately built HIP backend, common/core changes and a separately built CPU server DLL. A new clean unified build from this public checkout has not been run. Binary hashes in `build-provenance.json` identify the measured binaries; they are not a promise of bit-identical rebuilds.
+The earlier measured package combined a separately built HIP backend, common/core changes and a separately built CPU server DLL. A new clean unified build from this public checkout has not been run. `build-provenance.json` retains those earlier artifact hashes; the v0.1.9 payload hashes are listed in the [v0.1.9 runtime manifest](rdna2/windows-release/v0.1.9-runtime-manifest.json). Neither record is a promise of bit-identical rebuilds.
 
 ## Prerequisites and directories
 

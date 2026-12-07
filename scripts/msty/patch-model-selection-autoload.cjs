@@ -2,6 +2,7 @@
 'use strict';
 const fs = require('node:fs');
 const path = require('node:path');
+const os = require('node:os');
 const crypto = require('node:crypto');
 const cp = require('node:child_process');
 const asarTools = require('./patch-chat-id.cjs');
@@ -18,10 +19,28 @@ const SNAPSHOT_READER = 'function createMstyLocalChatSnapshotReader(deps) {';
 const SNAPSHOT_QUALIFIED = '  const qualified = new Set([';
 const SNAPSHOT_GATE = '    if (!args || typeof args.modelId !== "string" || !qualified.has(args.modelId)) return { scope: false };';
 const SNAPSHOT_MARKER = 'RDNA2_GENERIC_REGISTERED_LOCAL_SETUP_SCOPE';
-const PRESET_SOURCE_PATH = String.raw`const profilePath = "D:\\Codex\\Msty-750k\\profiles.json";`;
-const PRESET_TARGET_PATH = String.raw`const profilePath = "D:\\Codex\\Msty-750k\\auto-ssd-cache\\model-presets.json";`;
+const PRESET_SOURCE_PATH_RE = /const profilePath = "[A-Za-z]:\\\\[^\"]*\\\\profiles\.json";/;
+const PRESET_LEGACY_TARGET_PATH_RE = /const profilePath = "[A-Za-z]:\\\\[^\"]*\\\\auto-ssd-cache\\\\model-presets\.json";/;
 const PRESET_STATUS_GATE = 'if (!profile || profile.status !== "validated_fast_full_tool" || !installedIds.has(profile.model_id)) continue;';
 const PRESET_MARKER = 'RDNA2_AUTO_MODEL_SETTINGS_FROM_POLICY';
+const PRESET_DYNAMIC_SOURCE = [
+  '    const appData = process.env.APPDATA;',
+  '    if (!appData) return new Map();',
+  '    const locatorPath = path__namespace.join(appData, "MstyStudio", "rdna2-runtime.json");',
+  '    let locator;',
+  '    try {',
+  '      locator = JSON.parse((await fs__namespace$1.promises.readFile(locatorPath, "utf-8")).replace(/^\\uFEFF/, ""));',
+  '    } catch (error) {',
+  '      if (error && error.code === "ENOENT") return new Map();',
+  '      throw error;',
+  '    }',
+  '    const policyPath = locator && locator.policyPath;',
+  '    if (typeof policyPath !== "string" || !path__namespace.isAbsolute(policyPath) || path__namespace.basename(policyPath).toLowerCase() !== "policy.json") {',
+  '      throw new Error("RDNA2 runtime policy locator is invalid");',
+  '    }',
+  '    const profilePath = path__namespace.join(path__namespace.dirname(policyPath), "model-presets.json");'
+].join('\n');
+const PRESET_TARGET_BLOCK = '    // ' + PRESET_MARKER + ': load model settings from the selected package policy.\n' + PRESET_DYNAMIC_SOURCE;
 const SERVICE_START_MARKER = 'RDNA2_MSTY_SERVICE_START_SINGLEFLIGHT';
 const SERVICE_START_ANCHOR = '  async installAndStartLlamaCppService(args) {\n    const storedVariant = this.store.get(LLAMACPP_SERVICE_VARIANT_KEY);';
 const SERVICE_HEALTH_ANCHOR = '    const shouldForceInstall = args?.forceInstall || shouldReinstallForVariantChange;\n';
@@ -105,12 +124,20 @@ function patchSource(source) {
     output = output.slice(0, readerStart) + reader + output.slice(readerEnd);
     changed = true;
   }
-  if (!output.includes(PRESET_MARKER)) {
-    if (count(output, PRESET_SOURCE_PATH) !== 1 || count(output, PRESET_STATUS_GATE) !== 1) {
+  if (output.includes(PRESET_MARKER)) {
+    const legacyPresetPaths = output.match(new RegExp(PRESET_LEGACY_TARGET_PATH_RE.source, 'g')) || [];
+    if (legacyPresetPaths.length === 1) {
+      output = output.replace(PRESET_LEGACY_TARGET_PATH_RE, PRESET_DYNAMIC_SOURCE);
+      changed = true;
+    } else if (count(output, 'const profilePath = path__namespace.join(path__namespace.dirname(policyPath), "model-presets.json");') !== 1) {
+      throw new Error('Unsupported Msty build: existing automatic per-model preset source is unknown; app unchanged');
+    }
+  } else {
+    const originalPresetPaths = output.match(new RegExp(PRESET_SOURCE_PATH_RE.source, 'g')) || [];
+    if (originalPresetPaths.length !== 1 || count(output, PRESET_STATUS_GATE) !== 1) {
       throw new Error('Unsupported Msty build: automatic per-model preset source did not match; app unchanged');
     }
-    output = output.replace(PRESET_SOURCE_PATH,
-      '// ' + PRESET_MARKER + ': runtime settings are independent of workload qualification.\n    ' + PRESET_TARGET_PATH);
+    output = output.replace(PRESET_SOURCE_PATH_RE, PRESET_TARGET_BLOCK);
     output = output.replace(PRESET_STATUS_GATE,
       'if (!profile || !installedIds.has(profile.model_id)) continue;');
     changed = true;
@@ -221,7 +248,9 @@ function assertClosed(appExe) {
 function install(appExe) {
   const asar = path.join(path.dirname(appExe), 'resources', 'app.asar'); assertClosed(appExe);
   const stamp = new Date().toISOString().replace(/[^0-9]/g, '');
-  const temp = path.join('D:\\Codex\\work', 'msty-autoload-' + stamp + '.asar');
+  const tempRoot = process.env.RDNA2_MSTY_PATCH_TEMP || os.tmpdir();
+  fs.mkdirSync(tempRoot, { recursive: true });
+  const temp = path.join(tempRoot, 'msty-autoload-' + stamp + '.asar');
   let result;
   try {
     result = prepare(asar, temp); if (result.alreadyPatched) return result;

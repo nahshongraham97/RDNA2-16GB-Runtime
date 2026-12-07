@@ -2,10 +2,9 @@
 
 Windows HIP runtime and automatic SSD prefix caching for compatible 16 GB RDNA 2 GPUs, benchmarked on the RX 6800 XT with a Ryzen 7 7800X3D and 16 GB DDR5 RAM.
 
-The current runtime/cache update completed all six bounded rolling sequences and all 30 timed responses. Msty proprietary app files, private prompts/tool schemas, model weights and cache payloads are excluded.
+The v0.1.8 cache-lifecycle measurements remain documented as historical results. The v0.1.9 Q8 chart below records three direct 500K Q8 load/inference passes and three separately scoped workload checks. Msty proprietary app files, private prompts/tool schemas, model weights and cache payloads are excluded.
 
-Download the [v0.1.8 Windows HIP preview](https://github.com/nahshongraham97/RDNA2-16GB-Runtime/releases/tag/v0.1.8-HIP-Runtime) and run **Start-RDNA2.cmd**. Optional **Setup-Msty.cmd** combines supported Msty chat identity and MCP guard setup; Python 3.10+ is required only for that guard. [Release notes](docs/releases/v0.1.8-windows-hip-preview.md) · [App guides](docs/app-integration.md) · [Build instructions](docs/build-windows-hip.md).
-The updated RAM limits below describe the current working-tree candidate; they are not included in the previously published v0.1.8 archive until that package is rebuilt and verified.
+Download the [v0.1.9 Windows HIP release](https://github.com/nahshongraham97/RDNA2-16GB-Runtime/releases/tag/v0.1.9-HIP-Runtime) and run **Start-RDNA2.cmd**. Optional **Setup-Msty.cmd** installs the supported Msty chat identity, MCP tool guard and model-selection auto-load patch; Python 3.10+ is required only for the tool guard. [Release notes](docs/releases/v0.1.9-windows-hip.md) · [App guides](docs/app-integration.md) · [Build instructions](docs/build-windows-hip.md).
 
 [Bar chart PNG](benchmarks/rx6800xt/runtime-performance-report.png) | [Bar chart SVG](benchmarks/rx6800xt/runtime-performance-report.svg) | [PNG report](benchmarks/rx6800xt/rolling-response-ttft.png) · [SVG report](benchmarks/rx6800xt/rolling-response-ttft.svg) · [Measured JSON](benchmarks/rx6800xt/rolling-response-ttft.json)
 
@@ -109,9 +108,24 @@ These recorded historical first requests reused zero tokens while snapshot const
 | Qwythos Heretic | 29,237 | 455.60 t/s | 117 | 73.40 t/s |
 | GLM Q4_K_S | 35,490 | 299.87 t/s | 12 | 21.39 t/s |
 
-## Current presets
+## v0.1.9 Q8_0 presets
 
-All retain their downloaded weight quantization, full GPU offload, Flash Attention, batch 512, eight CPU/batch threads, 750k requested context and 32,768 maximum output. GLM retains its 2,048-token FP16 recent tail.
+All six release presets use Q8_0 weights and q8_0/q8_0 KV, temperature 0.4, maximum output 32,768, batch 512, micro-batch 64, eight CPU/batch threads, `load-mode=dio`, and enabled SSD caching. The first three use their directly measured 500,000-context profiles. The other three use the reported 262,144-context global profile; their chart rows have separate workload-test scope.
+
+| Model | Weights | K / V | Preset context | NGL | Vision |
+|---|---|---|---:|---:|---|
+| Qwythos v2 9B | Q8_0 | q8_0 / q8_0 | 500,000 | 22 | No |
+| Qwen3.5 9B 3xMerge Heretic | Q8_0 | q8_0 / q8_0 | 500,000 | 22 | BF16 projector |
+| Qwythos Mythos 1M Heretic | Q8_0 | q8_0 / q8_0 | 500,000 | 21 | BF16 projector |
+| B1 9B | Q8_0 | q8_0 / q8_0 | 262,144 | 99 | No |
+| DeepSeek Tema_Q Abliterated 9B | Q8_0 | q8_0 / q8_0 | 262,144 | 99 | No |
+| DeepSeek Uncensored Heretic 9B | Q8_0 | q8_0 / q8_0 | 262,144 | 99 | No |
+
+The chart and [detailed Q8 report](benchmarks/rx6800xt/q8-qualification.md) distinguish measured load, memory, prefill and decode values from metrics not captured. The workload smoke tests are not all complex-workload passes. No result is inferred for an unmeasured field.
+
+## Historical v0.1.8 Q4/KVarN presets
+
+These are the earlier v0.1.8 preset values and benchmark context; they are preserved for historical comparison. They are not the v0.1.9 release presets.
 
 | Model | Weight quantization | K / V | Micro-batch | Context | Threads |
 |---|---|---|---:|---:|---:|

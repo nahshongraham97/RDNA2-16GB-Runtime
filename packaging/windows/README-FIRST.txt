@@ -1,4 +1,4 @@
-RDNA2 Windows 16 GB preview
+RDNA2 Windows 16 GB v0.1.9 release
 
 For compatible 16 GB RDNA 2 GPUs; benchmarked on the RX 6800 XT.
 This gfx1030 package targets the RX 6800 / 6800 XT / 6900 XT / 6950 XT
@@ -13,30 +13,31 @@ The native server handles ordinary OpenAI Chat Completions requests from
 compatible apps. No app-specific client annotations or Msty files are needed.
 This standalone package does not include Msty, its MCP execution, persona
 or Skills Studio. Your client supplies its own active instructions and tools.
-Version 0.1.8 passed all six bounded cache sequences and all 30 timed responses,
-including a real MCP read, live follow-ups, title retention and fresh-worker
-SSD restore. Earlier twelve-case measurements and no-rerun statements belong
-to their historical releases, not this update. Cache qualification does not
-establish general complex-agent accuracy or fully populated 750k coherence.
+The v0.1.9 Q8 chart records three direct 500K load/inference/cache passes and
+three separately scoped workload rows. The two Stage 1 failures are reported
+as workload outcomes, not load failures. The earlier v0.1.8 cache-lifecycle
+measurements remain in the project README and are historical. These results do
+not establish a fully populated context benchmark or general agent accuracy.
 No model weights or projectors are bundled.
 
 1. Install Microsoft's official Visual C++2015-2022 x64 Redistributable and
    a compatible AMD driver. Extract the COMPLETE archive to a writable folder
    on any Windows drive. Models and projectors may use any Windows drive too.
    Do not run inside the ZIP.
-2. Double-click Start-RDNA2.cmd. Choose one of the six presets.
+2. Double-click Start-RDNA2.cmd. Choose one of the six Q8_0 presets.
 3. Choose that exact model GGUF file. Vision presets also require the matching
-   Q8 projector. GLM requires a compatible GLM OpenAI-tools Jinja template;
-   this template is user-supplied and is not silently replaced by another.
+   BF16 projector where requested by the selected vision preset.
 4. Wait for the model to load. Local chat opens at http://127.0.0.1:8080
    (or the next free nearby localhost port). Text, images, system prompt,
-   streaming replies and Stop are available. Four presets support images.
+   streaming replies and Stop are available. Two presets support images.
 5. Press S in the launcher window to stop the model and select another.
    Closing the launcher closes only its own Windows job and native children.
 
-The default settings request 750000 context tokens, 8 logical CPU threads, full GPU
-layers, per-model KV types and 32768 maximum output. A completely populated
-750k conversation has not been benchmarked. The system RAM guard counts
+The presets use the context recorded for each model: 500000 for the three
+direct 500K profiles and 262144 for the other three Q8 workload profiles. All
+use q8_0/q8_0 KV, temperature 0.4, 8 logical CPU threads, 32768 maximum output,
+and the NGL values shown in the README chart/table. A completely populated
+context has not been benchmarked. The system RAM guard counts
 native-job resident RAM plus GPU allocations in system RAM plus the launcher.
 It stops early below 2.42 GB (2304 MiB) free to preserve at least 2.15 GB (2048 MiB), or above 10.00 GB (10,000,000,000 bytes)
 usage. Unrelated browser/application memory is not in the owned-process sum,

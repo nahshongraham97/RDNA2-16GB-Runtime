@@ -21,7 +21,9 @@ function Write-ModelFixture([string]$File,[bool]$NeedsTemplate) {
 }
 foreach($file in @('Start-RDNA2.ps1','RDNA2.Launcher.ps1','tests\Test-Launcher.ps1')){$tokens=$null;$errors=$null;[Management.Automation.Language.Parser]::ParseFile((Join-Path $root $file),[ref]$tokens,[ref]$errors)|Out-Null;Check ($errors.Count -eq 0) "syntax:$file"}
 Add-Type -Path (Join-Path $root 'RDNA2.Job.cs');Check ($null -ne ('RDNA2Portable.OwnedJob' -as [type])) 'owned job helper compiles without creating a job'
-$presets=@(Get-Rdna2Presets $root);Check ($presets.Count -eq 6) 'six presets';Check (@($presets|Where-Object vision).Count -eq 4) 'four vision presets'
+$presets=@(Get-Rdna2Presets $root);Check ($presets.Count -eq 6) 'six Q8 presets';Check (@($presets|Where-Object vision).Count -eq 2) 'two vision presets'
+Check (@($presets|Where-Object {$_.ini.c -eq '500000'}).Count -eq 3) 'three direct 500K profiles'
+Check (@($presets|Where-Object {$_.ini.c -eq '262144'}).Count -eq 3) 'three 262144 workload profiles'
 Check (Test-Rdna2CacheModelId 'LocalModelExplorer-2026-12-05/01-Mellum-Q6_K/model-Q6_K.gguf') 'namespaced cache model ID'
 foreach($id in @('../model.gguf','/model.gguf','sub//model.gguf','sub/../model.gguf','sub/./model.gguf','sub/model.gguf/','C:model.gguf',"bad`nname")){Check (!(Test-Rdna2CacheModelId $id)) 'unsafe cache model ID'}
 $largeContextPreset=@{model_id='LocalModelExplorer-2026-12-05/04-Moon-Beam/model-Q8_0.gguf';ini=@{c=2350000;np=1;'cache-type-k'='q8_0';'cache-type-v'='q8_0';threads=8;'threads-batch'=8;'n-gpu-layers'=99;'flash-attn'='on';'load-mode'='dio'}}
@@ -43,7 +45,7 @@ foreach($preset in $presets){
  if($preset.model_id -like 'glm-*'){$paths.template=Join-Path $dir 'glm4-openai-tools.jinja';[IO.File]::WriteAllText($paths.template,'{{ messages }}')}
  Check (Test-Rdna2ModelPaths $preset $paths) 'complete model requirements'
  $argumentsList=New-Rdna2Arguments $preset $paths 8080 'relative webui' 'relative ui.json' $dir
- foreach($pair in @(@('--ctx-size','750000'),@('--threads','8'),@('--threads-batch','8'),@('--n-predict','32768'),@('--host','127.0.0.1'),@('--alias',$preset.model_id))){$at=[array]::IndexOf($argumentsList,$pair[0]);Check ($at -ge 0 -and $argumentsList[$at+1] -eq $pair[1]) "argument:$($pair[0])"}
+ foreach($pair in @(@('--ctx-size',[string]$preset.ini.c),@('--threads','8'),@('--threads-batch','8'),@('--n-predict','32768'),@('--cache-type-k','q8_0'),@('--cache-type-v','q8_0'),@('--temp','0.4'),@('--host','127.0.0.1'),@('--alias',$preset.model_id))){$at=[array]::IndexOf($argumentsList,$pair[0]);Check ($at -ge 0 -and $argumentsList[$at+1] -eq $pair[1]) "argument:$($pair[0])"}
  Check ($argumentsList -contains '--path') 'external UI path';Check ($argumentsList -contains '--jinja') 'native Jinja';Check ($argumentsList -notcontains '--no-webui') 'UI available'
  $ui=New-Rdna2UiConfig $preset;Check ($ui.max_tokens -eq 32768) 'UI max';Check (($ui.customJson|ConvertFrom-Json).parallel_tool_calls -eq $false) 'nonparallel request'
  if($preset.vision){$old=$paths.projector;$paths.projector='';Reject {Test-Rdna2ModelPaths $preset $paths} 'missing projector refused';$paths.projector=$old}

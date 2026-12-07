@@ -27,6 +27,9 @@ try {
         $exe=[IO.Path]::GetFullPath($exe)
     }
     $packageRoot=Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+    if(-not $env:APPDATA){throw 'APPDATA is unavailable; Msty runtime-policy location was not written.'}
+    $policyPath=[IO.Path]::GetFullPath((Join-Path $packageRoot 'auto-ssd-cache\policy.json'))
+    $runtimeLocatorPath=Join-Path (Join-Path $env:APPDATA 'MstyStudio') 'rdna2-runtime.json'
     if(-not $DataDirectory){
         $choices=@((Join-Path $packageRoot 'user-data\tool-guard'),(Join-Path $env:LOCALAPPDATA 'RDNA2Runtime\tool-guard'))
         if($PlanOnly){$DataDirectory=$choices[0]}else{
@@ -47,7 +50,7 @@ try {
     $autoload=Join-Path $PSScriptRoot 'Enable-Msty-Model-Autoload.ps1'
     foreach($file in @($guard,$chat,$autoload)){if(-not (Test-Path -LiteralPath $file -PathType Leaf)){throw 'Extract the complete release before setup.'}}
     $steps=@(@{name='Native MCP tool guard';script=$guard;AppPath=$exe;DataDirectory=$DataDirectory},@{name='Durable chat identity';script=$chat;AppPath=$exe},@{name='Managed local model auto-load';script=$autoload;AppPath=$exe})
-    if($PlanOnly){[pscustomobject]@{AppPath=$exe;DataDirectory=$DataDirectory;RequiredPython='3.10+ for optional tool guard only';Steps=$steps;AppModified=$false}|ConvertTo-Json -Depth 5;exit 0}
+    if($PlanOnly){[pscustomobject]@{AppPath=$exe;DataDirectory=$DataDirectory;RuntimePolicyPath=$policyPath;RuntimeLocatorPath=$runtimeLocatorPath;RequiredPython='3.10+ for optional tool guard only';Steps=$steps;AppModified=$false;ConfigurationWritten=$false}|ConvertTo-Json -Depth 5;exit 0}
     $self=[Diagnostics.Process]::GetCurrentProcess()
     try{$threads=[Math]::Min(8,[Environment]::ProcessorCount);$self.ProcessorAffinity=[IntPtr]((1 -shl $threads)-1);$self.PriorityClass='BelowNormal'}finally{$self.Dispose()}
     $hostExe=Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
@@ -64,7 +67,15 @@ try {
     & $hostExe -NoProfile -ExecutionPolicy Bypass -File $autoload -AppPath $exe
     if($LASTEXITCODE -ne 0){throw 'Model auto-load setup did not complete. Earlier integrations remain installed; verified backups are retained.'}
     $completed+='Managed local model auto-load'
+    $locatorDirectory=Split-Path -Parent $runtimeLocatorPath
+    [void][IO.Directory]::CreateDirectory($locatorDirectory)
+    $locatorTemp=$runtimeLocatorPath+'.'+[Guid]::NewGuid().ToString('N')+'.tmp'
+    try{
+        @{schema=1;policyPath=$policyPath}|ConvertTo-Json -Depth 4|Set-Content -LiteralPath $locatorTemp -Encoding UTF8
+        Move-Item -LiteralPath $locatorTemp -Destination $runtimeLocatorPath -Force
+    }finally{if(Test-Path -LiteralPath $locatorTemp){Remove-Item -LiteralPath $locatorTemp -Force}}
     Write-Host 'Msty optional setup completed: durable chat identity, native MCP tool guard and managed local model auto-load.'
+    Write-Host "Runtime policy link: $runtimeLocatorPath"
     Write-Host "Persistent guard data: $DataDirectory"
-    Write-Host 'Start Msty normally when ready. Runtime installation, model presets, persona/skills and tool configuration remain separate.'
+    Write-Host 'Restart Msty before testing model selection. The runtime writes current per-model presets beside policy.json.'
 }catch{Write-Host $_.Exception.Message -ForegroundColor Red;if($completed.Count){Write-Host ('Completed steps: '+($completed -join ', '))};exit 1}
