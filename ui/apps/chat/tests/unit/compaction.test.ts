@@ -5,6 +5,7 @@ import {
 	canCompactMessages,
 	compactionCut,
 	compactionTokensBefore,
+	hasLargeToolResult,
 	sliceAtLastCompaction
 } from '#lib/utils/index.ts';
 import { describe, expect, it } from 'vitest';
@@ -32,6 +33,16 @@ function makeMessage(
 function makeCompactionNode(id: string, summary: string, kept?: number): DatabaseMessage {
 	return { ...makeMessage(id, MessageRole.USER, summary, MessageType.COMPACTION), kept };
 }
+
+describe('default compaction prompt', () => {
+	it('requests a fixed, source-linked working-state record from original evidence', () => {
+		expect(COMPACTION.DEFAULT_PROMPT).toContain('## Goal');
+		expect(COMPACTION.DEFAULT_PROMPT).toContain('## Verified facts and calculations');
+		expect(COMPACTION.DEFAULT_PROMPT).toContain('## Open work and next actions');
+		expect(COMPACTION.DEFAULT_PROMPT).toContain('stable archive source IDs');
+		expect(COMPACTION.DEFAULT_PROMPT).toContain('never derive the new record from a prior summary alone');
+	});
+});
 
 describe('sliceAtLastCompaction', () => {
 	it('returns the list unchanged when no compaction node is present', () => {
@@ -91,6 +102,17 @@ describe('sliceAtLastCompaction', () => {
 		const sliced = sliceAtLastCompaction(messages);
 
 		expect(sliced.map((m) => m.id)).toEqual(['c2', 'u2']);
+	});
+
+	it('does not double-wrap a framed compaction node when re-sliced', () => {
+		const messages = [
+			makeCompactionNode('c1', 'summary text'),
+			makeMessage('u1', MessageRole.USER, 'question')
+		];
+		const once = sliceAtLastCompaction(messages);
+		const twice = sliceAtLastCompaction(once);
+
+		expect(twice[0].content).toBe(once[0].content);
 	});
 
 	it('ignores an empty node left by an interrupted compaction', () => {
@@ -185,6 +207,17 @@ describe('compactionCut', () => {
 
 		expect(compacted.slice(2)).toEqual(view.slice(cut));
 		expect(compacted.slice(0, 2).map((m) => m.id)).toEqual(['s1', 'c1']);
+	});
+});
+
+describe('hasLargeToolResult', () => {
+	it('defers client-side compaction so the server can archive large tool output first', () => {
+		const largeToolResult = makeMessage('tool-1', MessageRole.TOOL, 'x'.repeat(2049));
+		const ordinary = makeMessage('tool-2', MessageRole.TOOL, 'short output');
+
+		expect(hasLargeToolResult([ordinary])).toBe(false);
+		expect(hasLargeToolResult([largeToolResult])).toBe(true);
+		expect(hasLargeToolResult([largeToolResult], 4096)).toBe(false);
 	});
 });
 

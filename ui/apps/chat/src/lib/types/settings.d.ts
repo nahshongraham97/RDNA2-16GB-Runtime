@@ -83,6 +83,12 @@ export interface SettingsSection {
 
 export interface SettingsChatServiceOptions {
 	stream?: boolean;
+	/** Internal compaction or maintenance request: keep its cache stream identity but do not journal it as user chat. */
+	skipMemoryArchive?: boolean;
+	/** Stable user chat identity when the stream itself uses a synthetic ID, e.g. an automatic compaction stream. */
+	memoryConversationId?: string;
+	/** Current user task used to retrieve original archive evidence during compaction. */
+	memorySearchQuery?: string;
 	// Model (required in ROUTER mode, optional in MODEL mode)
 	model?: string;
 	// System message to inject
@@ -124,6 +130,8 @@ export interface SettingsChatServiceOptions {
 	backend_sampling?: boolean;
 	// Custom JSON parameters
 	customJson?: string;
+	/** Parsed or serialized custom chat-completion fields used by the request builder. */
+	custom?: string | Record<string, unknown>;
 	timings_per_token?: boolean;
 	// Continuation control (vLLM compat), opt in to the explicit continue final message flag
 	continueFinalMessage?: boolean;

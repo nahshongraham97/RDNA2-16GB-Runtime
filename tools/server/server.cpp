@@ -171,9 +171,22 @@ static bool server_prepare_params(common_params & params, server_role_type role_
 }
 
 // the API of every server; a router points the handlers in routes at its proxies before calling this
-static void server_register_routes(server_http_context & ctx_http, server_routes & routes) {
+static void server_register_routes(server_http_context & ctx_http, server_routes & routes, bool model_selection_enabled = false) {
     ctx_http.get ("/health",                   ex_wrapper(routes.get_health)); // public endpoint (no API key check)
     ctx_http.get ("/v1/health",                ex_wrapper(routes.get_health)); // public endpoint (no API key check)
+    // A read-only capability marker lets desktop adapters distinguish this
+    // managed router from an arbitrary local OpenAI-compatible endpoint.
+    ctx_http.get ("/rdna2/status", [model_selection_enabled](const server_http_req &) {
+        auto res = std::make_unique<server_http_res>();
+        auto features = common_json::array({"memory-archive", "automatic-compaction"});
+        if (model_selection_enabled) features.push_back("model-selection");
+        res->data = safe_json_to_str({
+            {"implementation", "rdna2-managed-runtime"},
+            {"schema", 1},
+            {"features", features},
+        });
+        return res;
+    });
     ctx_http.get ("/metrics",                  ex_wrapper(routes.get_metrics));
     ctx_http.get ("/props",                    ex_wrapper(routes.get_props));
     ctx_http.post("/props",                    ex_wrapper(routes.post_props));
@@ -194,6 +207,8 @@ static void server_register_routes(server_http_context & ctx_http, server_routes
     ctx_http.post("/audio/speech",             ex_wrapper(routes.post_speech_oai));
     ctx_http.ws  ("/v1/realtime",              routes.ws_realtime);
     ctx_http.post("/v1/messages",              ex_wrapper(routes.post_anthropic_messages)); // anthropic messages API
+    ctx_http.post("/v1/memory/search",         ex_wrapper(routes.post_memory_search));
+    ctx_http.post("/v1/memory/get",            ex_wrapper(routes.post_memory_get));
     ctx_http.post("/infill",                   ex_wrapper(routes.post_infill));
     ctx_http.post("/embedding",                ex_wrapper(routes.post_embeddings)); // legacy
     ctx_http.post("/embeddings",               ex_wrapper(routes.post_embeddings));
@@ -530,6 +545,8 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
     routes.ws_realtime                 = models_routes->proxy_ws;
     routes.post_anthropic_messages     = models_routes->proxy_post;
     routes.post_anthropic_count_tokens = models_routes->proxy_post;
+    routes.post_memory_search          = models_routes->proxy_post;
+    routes.post_memory_get             = models_routes->proxy_post;
     routes.post_infill                 = models_routes->proxy_post;
     routes.post_embeddings             = models_routes->proxy_post;
     routes.post_embeddings_oai         = models_routes->proxy_post;
@@ -555,7 +572,7 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
     ctx_http.get ("/models/sse",           ex_wrapper(models_routes->get_router_models_sse));
     ctx_http.del ("/models",               ex_wrapper(models_routes->del_router_models));
 
-    server_register_routes(ctx_http, routes);
+    server_register_routes(ctx_http, routes, true);
     server_register_stream_routes(ctx_http,
         models_routes->router_stream_get,
         models_routes->router_streams_lookup,

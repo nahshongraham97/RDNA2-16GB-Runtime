@@ -2,6 +2,8 @@ import { COMPACTION } from '#lib/constants/index.ts';
 import { MessageRole, MessageType } from '#lib/enums/index.ts';
 import type { DatabaseMessage } from '#lib/types/index.ts';
 
+const framedCompactionNodes = new WeakSet<DatabaseMessage>();
+
 /** Whether a message belongs to the prefix every request keeps first. */
 function isPrefix(message: DatabaseMessage): boolean {
 	return message.role === MessageRole.SYSTEM || message.type === MessageType.ROOT;
@@ -57,15 +59,19 @@ export function sliceAtLastCompaction(messages: DatabaseMessage[]): DatabaseMess
 
 	const before = messages.slice(0, boundary);
 	const compactionNode = messages[boundary];
-	const framedNode: DatabaseMessage = {
-		...compactionNode,
-		// a replacement function keeps the summary literal: a string would read
-		// $& or $$ in it as patterns
-		content: COMPACTION.CONTEXT_TEMPLATE.replace(
-			COMPACTION.SUMMARY_PLACEHOLDER,
-			() => compactionNode.content
-		)
-	};
+	const framedNode: DatabaseMessage = framedCompactionNodes.has(compactionNode)
+		? compactionNode
+		: {
+				...compactionNode,
+				// a replacement function keeps the summary literal: a string would read
+				// $& or $$ in it as patterns
+				content: COMPACTION.CONTEXT_TEMPLATE.replace(
+					COMPACTION.SUMMARY_PLACEHOLDER,
+					() => compactionNode.content
+				)
+			};
+
+	framedCompactionNodes.add(framedNode);
 	const steps = before.filter((m) => !isPrefix(m) && m.type !== MessageType.COMPACTION);
 	const starts = stepStarts(steps);
 	const kept = Math.min(compactionNode.kept ?? 0, starts.length);
@@ -101,6 +107,18 @@ export function compactionCut(view: DatabaseMessage[], preserve: number): number
  */
 export function canCompactMessages(messages: DatabaseMessage[], preserve: number): boolean {
 	return compactionCut(sliceAtLastCompaction(messages), preserve) !== null;
+}
+
+/**
+ * Large tool results should reach the server intact so its durable archive can
+ * capture them before its bounded prompt projection replaces them with a
+ * source pointer. Client-side summarization at this boundary could otherwise
+ * hide the original from the server archive.
+ */
+export function hasLargeToolResult(messages: DatabaseMessage[], threshold = 2048): boolean {
+	return messages.some(
+		(message) => message.role === MessageRole.TOOL && message.content.length > threshold
+	);
 }
 
 /**

@@ -6,7 +6,8 @@ const crypto = require('node:crypto');
 const cp = require('node:child_process');
 const CHUNK = 1024 * 1024, MAX_HEADER = 64 * CHUNK, MAX_SCRIPT = 16 * CHUNK;
 const ANCHOR = 'te={model:oe,...q,messages:ee,abortSignal:C,';
-const CALL = 'headers:_mstyDurableChatHeaders(B.metadata.providerId,_.modelUsageSourceMetadata,q.headers),';
+const CALL = 'headers:_mstyDurableChatHeaders(B.metadata.providerId,{..._.modelUsageSourceMetadata,inferenceEndpoint:B.metadata.extras?.inferenceEndpoint},q.headers),';
+const CALL_LEGACY = 'headers:_mstyDurableChatHeaders(B.metadata.providerId,_.modelUsageSourceMetadata,q.headers),';
 const FUNCTION = 'function nF(e=dn())';
 
 function entries(header, prefix = '', out = []) {
@@ -66,16 +67,28 @@ function prepare(source, output) {
       if (!/^\.output\/public\/_nuxt\/[^/]+\.js$/.test(name) || e.unpacked || e.offset===undefined || e.size>MAX_SCRIPT) continue;
       const text=exactRead(fd,e.size,old.base+Number(e.offset)).toString('utf8');
       if (text.includes('_mstyDurableChatHeaders')) {
-        if (count(text,CALL)!==1 || count(text,'function _mstyDurableChatHeaders(')!==1) throw Error('Unrecognized existing chat identity patch');
-        installed.push(name);
-      }
-      if (text.includes(ANCHOR)) candidates.push({name,e,text});
+        if (count(text,'function _mstyDurableChatHeaders(')!==1) throw Error('Unrecognized existing chat identity patch');
+        if (count(text,CALL)===1) installed.push(name);
+        else if (count(text,CALL_LEGACY)===1) candidates.push({name,e,text,upgrade:true});
+        else throw Error('Unrecognized existing chat identity call; app unchanged');
+      } else if (text.includes(ANCHOR)) candidates.push({name,e,text,upgrade:false});
     }
     if (installed.length===1 && candidates.length===0) return {alreadyPatched:true,entry:installed[0],sourceSha256:sha(source)};
     if(installed.length || candidates.length!==1)throw Error('Unsupported Msty build: a unique supported request builder was not found; app unchanged');
-    const target=candidates[0];if(count(target.text,ANCHOR)!==1 || count(target.text,FUNCTION)!==1)throw Error('Unsupported or ambiguous request builder; app unchanged');
+    const target=candidates[0];
     const helper=fs.readFileSync(path.join(__dirname,'durable-chat-headers.js'),'utf8');
-    const body=Buffer.from(target.text.replace(FUNCTION,helper+'\n'+FUNCTION).replace(ANCHOR,'te={model:oe,...q,'+CALL+'messages:ee,abortSignal:C,'));
+    let patchedText;
+    if (target.upgrade) {
+      const helperStart=target.text.indexOf('function _mstyDurableChatHeaders(');
+      const helperEnd=target.text.indexOf('\n}',helperStart);
+      if (helperStart<0 || helperEnd<0) throw Error('Existing identity hook boundary is unsupported; app unchanged');
+      patchedText=target.text.slice(0,helperStart)+helper.trimEnd()+target.text.slice(helperEnd+2);
+      patchedText=patchedText.replace(CALL_LEGACY,CALL);
+    } else {
+      if(count(target.text,ANCHOR)!==1 || count(target.text,FUNCTION)!==1)throw Error('Unsupported or ambiguous request builder; app unchanged');
+      patchedText=target.text.replace(FUNCTION,helper+'\n'+FUNCTION).replace(ANCHOR,'te={model:oe,...q,'+CALL+'messages:ee,abortSignal:C,');
+    }
+    const body=Buffer.from(patchedText);
     const header=structuredClone(old.header), list=entries(header), changed=list.find(([n])=>n===target.name)[1];
     const boundary=Number(target.e.offset)+target.e.size, delta=body.length-target.e.size, blockSize=target.e.integrity?.blockSize || 4*CHUNK;
     if(!Number.isSafeInteger(blockSize) || blockSize<1 || blockSize>MAX_HEADER)throw Error('Unsupported integrity block size');
@@ -126,4 +139,4 @@ function install(appExe, verifyClosed=assertClosed) {
   } finally{if(fs.existsSync(temp))fs.unlinkSync(temp);}
 }
 if(require.main===module){try{const at=process.argv.indexOf('--app-exe'),app=at>=0?process.argv[at+1]:process.execPath;if(!app || !fs.existsSync(app))throw Error('Supply --app-exe with the installed MstyStudio.exe path');console.log(JSON.stringify(install(path.resolve(app)),null,2));}catch(e){console.error(e.message);process.exitCode=1;}}
-module.exports={archive,encode,entries,prepare,install,sha,ANCHOR,FUNCTION};
+module.exports={archive,encode,entries,prepare,install,sha,ANCHOR,FUNCTION,CALL,CALL_LEGACY};

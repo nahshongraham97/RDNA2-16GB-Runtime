@@ -44,6 +44,77 @@ const PRESET_TARGET_BLOCK = '    // ' + PRESET_MARKER + ': load model settings f
 const SERVICE_START_MARKER = 'RDNA2_MSTY_SERVICE_START_SINGLEFLIGHT';
 const SERVICE_START_ANCHOR = '  async installAndStartLlamaCppService(args) {\n    const storedVariant = this.store.get(LLAMACPP_SERVICE_VARIANT_KEY);';
 const SERVICE_HEALTH_ANCHOR = '    const shouldForceInstall = args?.forceInstall || shouldReinstallForVariantChange;\n';
+const ARCHIVE_ENV_MARKER = 'RDNA2_MSTY_MEMORY_ARCHIVE_PATH';
+const MSTY_301_MAIN_MARKER = 'RDNA2_MSTY_301_SHARED_RUNTIME_MODEL_SELECTION';
+const MSTY_301_RENDERER_MARKER = 'RDNA2_MSTY_301_AUTOLOAD_ON_MODEL_SELECTION';
+const MSTY_301_CHANNEL = 'rdna2:msty:prepare-selected-model';
+const MSTY_301_REGISTER_ANCHOR = 'ipcMain.handle(sharedUtils.LLAMACPP_IPC_CHANNELS.GET_LLAMACPP_INFO, () => llamacppService2.getLlamaCppInfo());';
+const MSTY_301_UNREGISTER_ANCHOR = 'function unregisterLlamaCppHandlers(ipcMain) {';
+const MSTY_301_STORE_ANCHOR = 'function zge(e){return Cr(`languageModelInfoStore::${e}`';
+const MSTY_301_UPDATE_ANCHOR = 'thinkingConfig:w?.thinkingConfig}}async function h(g,y=!1)';
+const MSTY_301_RESTORE_ANCHOR = 'const{model:v,provider:b}=n({providerId:g.providerId,modelId:g.id}),w=r({providerId:g.providerId});if(w?.metadata.providerId==="llamacpp"&&v){';
+
+function patchMsty301MainSource(source) {
+  if (source.includes(MSTY_301_MAIN_MARKER)) {
+    if (!source.includes(MSTY_301_CHANNEL) || count(source, `ipcMain.removeHandler("${MSTY_301_CHANNEL}")`) !== 1) {
+      throw new Error('Existing Msty 3.0.1 model-selection adapter is incomplete; app unchanged');
+    }
+    return { source, alreadyPatched: true };
+  }
+  if (count(source, MSTY_301_REGISTER_ANCHOR) !== 1 || count(source, MSTY_301_UNREGISTER_ANCHOR) !== 1) {
+    throw new Error('Unsupported Msty build: the 3.0.1 shared-runtime IPC registration seams did not match; app unchanged');
+  }
+  const handler = `\n  // ${MSTY_301_MAIN_MARKER}: selection only controls this fork's identified loopback router.\n` +
+`  ipcMain.handle("${MSTY_301_CHANNEL}", async (_event, args) => {\n` +
+`    const modelId = typeof args?.modelId === "string" ? args.modelId : "";\n` +
+`    if (!modelId || modelId.length > 1024 || typeof args?.endpoint !== "string") throw new Error("RDNA2 model selection requires a model ID and configured provider endpoint");\n` +
+`    let base;\n` +
+`    try { base = new URL(args.endpoint); } catch { return { managed: false }; }\n` +
+`    const host = base.hostname.toLowerCase().replace(/^\\[|\\]$/g, "");\n` +
+`    if (base.protocol !== "http:" || !["127.0.0.1", "localhost", "::1"].includes(host) || base.username || base.password || base.search || base.hash) return { managed: false };\n` +
+`    base.pathname = base.pathname.replace(/\\/v1\\/?$/i, "").replace(/\\/+$/, "");\n` +
+`    const prefix = base.pathname === "/" ? "" : base.pathname.replace(/\\/+$/, "");\n` +
+`    const route = suffix => new URL(prefix + (suffix.startsWith("/") ? suffix : "/" + suffix), base.origin).toString();\n` +
+`    const read = async (url, options = {}) => {\n` +
+`      const controller = new AbortController();\n` +
+`      const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 10000);\n` +
+`      try { return await fetch(url, { ...options, timeoutMs: undefined, signal: controller.signal, redirect: "error" }); }\n` +
+`      finally { clearTimeout(timer); }\n` +
+`    };\n` +
+`    const markerResponse = await read(route("/rdna2/status"));\n` +
+`    if (markerResponse.status === 404) return { managed: false };\n` +
+`    if (!markerResponse.ok) throw new Error("RDNA2 runtime identity check failed with HTTP " + markerResponse.status);\n` +
+`    const marker = await markerResponse.json();\n` +
+`    if (marker?.implementation !== "rdna2-managed-runtime" || marker?.schema !== 1 || !Array.isArray(marker?.features) || !marker.features.includes("model-selection")) return { managed: false };\n` +
+`    const readModels = async () => {\n` +
+`      const response = await read(route("/models"));\n` +
+`      if (!response.ok) throw new Error("RDNA2 model catalog request failed with HTTP " + response.status);\n` +
+`      const body = await response.json();\n` +
+`      return Array.isArray(body?.data) ? body.data : Array.isArray(body) ? body : [];\n` +
+`    };\n` +
+`    const findModel = async () => (await readModels()).find(item => item?.id === modelId);\n` +
+`    const getState = item => String(item?.status?.value ?? item?.status ?? "").toLowerCase();\n` +
+`    let selected = await findModel();\n` +
+`    if (!selected) throw new Error("Selected model is not present in the RDNA2 runtime catalog: " + modelId);\n` +
+`    if (getState(selected) === "loaded" || getState(selected) === "ready") return { managed: true, ready: true, modelId };\n` +
+`    if (["failed", "error"].includes(getState(selected))) throw new Error("RDNA2 runtime reports this model in a failed state: " + modelId);\n` +
+`    const loadResponse = await read(route("/models/load"), { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model: modelId }), timeoutMs: 30000 });\n` +
+`    if (!loadResponse.ok) { const detail = (await loadResponse.text()).slice(0, 2048); throw new Error("RDNA2 model load failed with HTTP " + loadResponse.status + (detail ? ": " + detail : "")); }\n` +
+`    const deadline = Date.now() + 15 * 60 * 1000;\n` +
+`    while (Date.now() < deadline) {\n` +
+`      await new Promise(resolve => setTimeout(resolve, 1000));\n` +
+`      selected = await findModel();\n` +
+`      if (!selected) throw new Error("Selected model disappeared from the RDNA2 runtime catalog while loading: " + modelId);\n` +
+`      const state = getState(selected);\n` +
+`      if (state === "loaded" || state === "ready") return { managed: true, ready: true, modelId };\n` +
+`      if (["failed", "error"].includes(state)) throw new Error("RDNA2 runtime failed to load model " + modelId + (selected.status?.error ? ": " + selected.status.error : ""));\n` +
+`    }\n` +
+`    throw new Error("Timed out waiting for the RDNA2 runtime to load model " + modelId);\n` +
+`  });\n`;
+  let output = source.replace(MSTY_301_REGISTER_ANCHOR, MSTY_301_REGISTER_ANCHOR + handler);
+  output = output.replace(MSTY_301_UNREGISTER_ANCHOR, MSTY_301_UNREGISTER_ANCHOR + `\n  ipcMain.removeHandler("${MSTY_301_CHANNEL}");`);
+  return { source: output, alreadyPatched: false };
+}
 
 function count(text, needle) { return text.split(needle).length - 1; }
 function digest(fd, at, size, blockSize = 0) {
@@ -75,6 +146,7 @@ function readEntry(fd, archive, entry) {
 }
 
 function patchSource(source) {
+  if (!source.includes(FACTORY)) return patchMsty301MainSource(source);
   let output = source, changed = false;
   if (!output.includes('RDNA2_GENERIC_MODEL_SELECTION_AUTOLOAD')) {
     const factoryStart = output.indexOf(FACTORY);
@@ -149,6 +221,18 @@ function patchSource(source) {
     output = output.replace(SERVICE_START_ANCHOR,
       '  async installAndStartLlamaCppService(args) {\n' +
       '    // ' + SERVICE_START_MARKER + ': autorun and explicit start share one startup operation.\n' +
+      '    // ' + ARCHIVE_ENV_MARKER + ': pass the durable archive path to the managed runtime worker.\n' +
+      '    const rdna2AppData = process.env.APPDATA;\n' +
+      '    if (rdna2AppData) {\n' +
+      '      const rdna2LocatorPath = path__namespace.join(rdna2AppData, "MstyStudio", "rdna2-runtime.json");\n' +
+      '      try {\n' +
+      '        const rdna2Locator = JSON.parse((await fs__namespace$1.promises.readFile(rdna2LocatorPath, "utf-8")).replace(/^\\uFEFF/, ""));\n' +
+      '        if (!rdna2Locator || typeof rdna2Locator.archivePath !== "string" || !path__namespace.isAbsolute(rdna2Locator.archivePath)) throw new Error("RDNA2 memory archive path is invalid");\n' +
+      '        process.env.LLAMA_MEMORY_ARCHIVE_DIR = rdna2Locator.archivePath;\n' +
+      '      } catch (rdna2Error) {\n' +
+      '        if (!rdna2Error || rdna2Error.code !== "ENOENT") throw rdna2Error;\n' +
+      '      }\n' +
+      '    }\n' +
       '    if (this._rdna2InstallStartPromise != null) return this._rdna2InstallStartPromise;\n' +
       '    this._rdna2InstallStartPromise = this.installAndStartLlamaCppServiceOnce(args);\n' +
       '    try { return await this._rdna2InstallStartPromise; } finally { this._rdna2InstallStartPromise = void 0; }\n' +
@@ -169,10 +253,34 @@ function patchSource(source) {
 function patchRendererSource(source) {
   const marker = 'RDNA2_AUTOLOAD_ON_RESTORED_MODEL_SELECTION';
   if (source.includes(marker)) return { source, alreadyPatched: true };
+  // Msty 3.0.1 contains an unrelated legacy-shaped return sequence elsewhere
+  // in the bundle. Select the adapter by its model-info store seam first.
+  if (source.includes(MSTY_301_STORE_ANCHOR)) return patchMsty301RendererSource(source);
+  if (!source.includes('return A=_(O),m.value=O,await d(P),')) return patchMsty301RendererSource(source);
   const anchor = 'return A=_(O),m.value=O,await d(P),S.ok({modelInfo:h.value.modelInfo,';
   if (count(source, anchor) !== 1) throw new Error('Unsupported Msty build: chat-restore model hook did not match; app unchanged');
   const replacement = 'return A=_(O),m.value=O,await d(P),h.value.descriptiveProviderId==="llamacpp"&&h.value.modelInfo?.id&&(_mstyPrepareSelection(h.value.modelInfo,_mstySelectionSerial),"RDNA2_AUTOLOAD_ON_RESTORED_MODEL_SELECTION"),S.ok({modelInfo:h.value.modelInfo,';
   return { source: source.replace(anchor, replacement), alreadyPatched: false };
+}
+
+function patchMsty301RendererSource(source) {
+  if (source.includes(MSTY_301_RENDERER_MARKER)) {
+    if (!source.includes('await _rdna2MstyAutoLoad(v,g)}async function h(g,y=!1)') ||
+        !source.includes('await _rdna2MstyAutoLoad(w??b,v??g);if(w?.metadata.providerId==="llamacpp"&&v){')) {
+      throw new Error('Existing Msty 3.0.1 renderer adapter is incomplete; app unchanged');
+    }
+    return { source, alreadyPatched: true };
+  }
+  if (count(source, MSTY_301_STORE_ANCHOR) !== 1 || count(source, MSTY_301_UPDATE_ANCHOR) !== 1 || count(source, MSTY_301_RESTORE_ANCHOR) !== 1) {
+    throw new Error('Unsupported Msty build: the 3.0.1 model-selection and restore seams did not match; app unchanged');
+  }
+  const helper = `/* ${MSTY_301_RENDERER_MARKER} */\nasync function _rdna2MstyAutoLoad(provider,model){if(typeof window==="undefined"||typeof window.desktopApi?.sendAndReceive!=="function")return;const endpoint=provider?.metadata?.extras?.inferenceEndpoint??provider?.metadata?.extras?.baseURL;if(typeof endpoint!=="string"||typeof model?.id!=="string")return;const result=await window.desktopApi.sendAndReceive("${MSTY_301_CHANNEL}",{endpoint,modelId:model.id});if(result?.managed===true&&result?.ready!==true)throw new Error("The selected RDNA2 model did not reach ready state")}\n`;
+  let output = source.replace(MSTY_301_STORE_ANCHOR, helper + MSTY_301_STORE_ANCHOR);
+  output = output.replace(MSTY_301_UPDATE_ANCHOR,
+    'thinkingConfig:w?.thinkingConfig};await _rdna2MstyAutoLoad(v,g)}async function h(g,y=!1)');
+  output = output.replace(MSTY_301_RESTORE_ANCHOR,
+    'const{model:v,provider:b}=n({providerId:g.providerId,modelId:g.id}),w=r({providerId:g.providerId});await _rdna2MstyAutoLoad(w??b,v??g);if(w?.metadata.providerId==="llamacpp"&&v){');
+  return { source: output, alreadyPatched: false };
 }
 
 function prepare(sourcePath, outputPath) {
@@ -269,4 +377,4 @@ if (require.main === module) {
   try { const at = process.argv.indexOf('--app-exe'); const app = at >= 0 ? process.argv[at + 1] : ''; if (!app || !fs.existsSync(app)) throw new Error('Supply --app-exe with the installed MstyStudio.exe path'); console.log(JSON.stringify(install(path.resolve(app)), null, 2)); }
   catch (error) { console.error(error.message); process.exitCode = 1; }
 }
-module.exports = { patchSource, patchRendererSource, prepare, install };
+module.exports = { patchSource, patchRendererSource, patchMsty301MainSource, patchMsty301RendererSource, prepare, install, ARCHIVE_ENV_MARKER, SERVICE_START_ANCHOR, SERVICE_HEALTH_ANCHOR, MSTY_301_MAIN_MARKER, MSTY_301_RENDERER_MARKER, MSTY_301_CHANNEL };

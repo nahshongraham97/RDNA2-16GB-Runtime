@@ -19,7 +19,8 @@ import type {
 } from "./types.js";
 
 /** The result of a tool call that did not run because the run was interrupted. */
-export const INTERRUPTED_TOOL_RESULT = "Tool execution was interrupted by a new user message.";
+export const INTERRUPTED_TOOL_RESULT =
+  "Tool execution was interrupted by a new user message.";
 
 function emptyTotals(): LlmTotals {
   return { predicted_ms: 0, predicted_n: 0, prompt_ms: 0, prompt_n: 0 };
@@ -55,7 +56,8 @@ function errorMessage(error: unknown): string {
  */
 export function createHarness(client: InferenceClient): Harness {
   return {
-    run: (messages, tools, signal, options) => run(client, messages, tools, signal, options),
+    run: (messages, tools, signal, options) =>
+      run(client, messages, tools, signal, options),
   };
 }
 
@@ -66,10 +68,17 @@ async function* run(
   signal?: AbortSignal,
   options: RunOptions = {},
 ): AsyncGenerator<HarnessEvent> {
-  const { interrupted = () => false, maxTurns = Infinity, onTurnLimit } = options;
+  const {
+    beforeModelTurn,
+    interrupted = () => false,
+    maxTurns = Infinity,
+    onTurnLimit,
+  } = options;
   const history = [...messages];
   const definitions = tools.map((tool) => tool.definition);
-  const toolsByName = new Map(tools.map((tool) => [tool.definition.function.name, tool]));
+  const toolsByName = new Map(
+    tools.map((tool) => [tool.definition.function.name, tool]),
+  );
   const totals: RunTimings = {
     llm: emptyTotals(),
     perTurn: [],
@@ -121,6 +130,30 @@ async function* run(
       return;
     }
 
+    if (beforeModelTurn) {
+      try {
+        const replacement = await beforeModelTurn(history, turn + 1, signal);
+
+        if (replacement && replacement !== history)
+          history.splice(0, history.length, ...replacement);
+      } catch (error) {
+        yield {
+          error:
+            error instanceof Error ? error : new Error(errorMessage(error)),
+          timings: runTimings(),
+          type: "error",
+        };
+
+        return;
+      }
+
+      if (signal?.aborted) {
+        yield done("aborted");
+
+        return;
+      }
+    }
+
     yield { turn: turn + 1, type: "turn_start" };
 
     let content = "";
@@ -128,7 +161,12 @@ async function* run(
     let partialCalls: PartialToolCall[] = [];
     let turnTimings: LlmTimings | undefined;
 
-    const stats: TurnStats = { llm: emptyTotals(), toolCalls: [], toolsMs: 0, turn: turn + 1 };
+    const stats: TurnStats = {
+      llm: emptyTotals(),
+      toolCalls: [],
+      toolsMs: 0,
+      turn: turn + 1,
+    };
     // the turn's message when the run ends after it: what streamed so far, with the run's timings
     const lastMessage = (toolCalls?: ToolCall[]): HarnessEvent => ({
       content,
@@ -162,7 +200,10 @@ async function* run(
             turnTimings = event.timings;
           }
 
-          yield { ...event, llm: event.timings && addTimings(totals.llm, event.timings) };
+          yield {
+            ...event,
+            llm: event.timings && addTimings(totals.llm, event.timings),
+          };
         } else {
           yield event;
         }
@@ -198,7 +239,9 @@ async function* run(
     }
 
     if (interrupted()) {
-      yield lastMessage(partialCalls.length > 0 ? toToolCalls(partialCalls) : undefined);
+      yield lastMessage(
+        partialCalls.length > 0 ? toToolCalls(partialCalls) : undefined,
+      );
       yield done("interrupted");
 
       return;
@@ -273,7 +316,10 @@ async function* run(
       let result: ToolResult;
 
       if (!tool) {
-        result = { content: `Error: Unknown tool: ${toolCall.function.name}`, isError: true };
+        result = {
+          content: `Error: Unknown tool: ${toolCall.function.name}`,
+          isError: true,
+        };
       } else {
         // only the latest update matters, so a slow consumer skips the ones in between
         let pendingUpdate: string | undefined;
@@ -328,7 +374,9 @@ async function* run(
         }
       }
 
-      const durationMs = Math.round(result.durationMs ?? performance.now() - startTime);
+      const durationMs = Math.round(
+        result.durationMs ?? performance.now() - startTime,
+      );
       const timing: ToolCallTiming = {
         duration_ms: durationMs,
         endedAt: Date.now(),

@@ -33,7 +33,9 @@ inline void check_ram() {
 #if defined(_WIN32)
     MEMORYSTATUSEX status{};
     status.dwLength = sizeof(status);
-    if (!GlobalMemoryStatusEx(&status) || status.ullAvailPhys < 2ull * 1024 * 1024 * 1024) {
+    // Match server-auto-ssd::ram_reserve (512 MiB emergency physical floor)
+    // so bounded 8 MiB streaming on 16 GB Windows hosts does not abort at 2 GiB.
+    if (!GlobalMemoryStatusEx(&status) || status.ullAvailPhys < 512ull * 1024 * 1024) {
         throw std::runtime_error("SSD state streaming stopped to preserve free system RAM");
     }
 #endif

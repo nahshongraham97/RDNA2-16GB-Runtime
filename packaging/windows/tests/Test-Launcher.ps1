@@ -22,6 +22,7 @@ function Write-ModelFixture([string]$File,[bool]$NeedsTemplate) {
 foreach($file in @('Start-RDNA2.ps1','RDNA2.Launcher.ps1','tests\Test-Launcher.ps1')){$tokens=$null;$errors=$null;[Management.Automation.Language.Parser]::ParseFile((Join-Path $root $file),[ref]$tokens,[ref]$errors)|Out-Null;Check ($errors.Count -eq 0) "syntax:$file"}
 Add-Type -Path (Join-Path $root 'RDNA2.Job.cs');Check ($null -ne ('RDNA2Portable.OwnedJob' -as [type])) 'owned job helper compiles without creating a job'
 $presets=@(Get-Rdna2Presets $root);Check ($presets.Count -eq 6) 'six Q8 presets';Check (@($presets|Where-Object vision).Count -eq 2) 'two vision presets'
+Check ((Get-Rdna2MemoryArchiveDirectory $work) -eq (Join-Path $work 'memory-archive')) 'persistent archive path is per package user-data directory'
 Check (@($presets|Where-Object {$_.ini.c -eq '500000'}).Count -eq 3) 'three direct 500K profiles'
 Check (@($presets|Where-Object {$_.ini.c -eq '262144'}).Count -eq 3) 'three 262144 workload profiles'
 Check (Test-Rdna2CacheModelId 'LocalModelExplorer-2026-12-05/01-Mellum-Q6_K/model-Q6_K.gguf') 'namespaced cache model ID'

@@ -6,6 +6,7 @@ extern "C" {
 #include "hash/sha256/sha256.h"
 }
 #include <array>
+#include <cctype>
 #include <chrono>
 #include <cctype>
 #include <filesystem>
@@ -230,18 +231,25 @@ inline bool allowed_kind(const std::string &k) {
 }
 // A separate durable generation for each model/conversation. The namespace is
 // only a lookup hint; restore still validates the actual causal token prefix.
-// Existing clients need no new field: their first structured user message is a
-// stable fallback across tool rounds, later user messages and process restarts.
+// Never infer identity from prompt text: clients without a stable conversation
+// ID get ordinary exact-prefix reuse but no chat-specific rolling checkpoint.
 template<class Json> inline std::string rolling_kind(const Json &request,const std::string &chat_id={}) {
  if(!request.contains("messages") || !request.at("messages").is_array())return {};
- std::string first_user;bool have_first=false,history=false;
+ bool have_user=false,history=false;
  for(const auto &message:request.at("messages")) {
   if(!message.is_object())continue;
   const auto role=message.value("role",std::string());
-  if(!have_first && role=="user"){first_user=message.dump();have_first=true;continue;}
-  if(have_first && (role=="assistant" || role=="tool"))history=true;
+  if(role=="system" || role=="developer") {
+   if(message.contains("content") && message.at("content").is_string()) {
+    std::string content=message.at("content").template get<std::string>();
+    std::transform(content.begin(),content.end(),content.begin(),[](unsigned char c){return char(std::tolower(c));});
+    if(content.find("generate a chat title")!=std::string::npos || content.find("generate a title for this conversation")!=std::string::npos)return {};
+   }
+  }
+  if(role=="user")have_user=true;
+  if(have_user && (role=="assistant" || role=="tool"))history=true;
  }
- if(!have_first || !history)return {};
+ if(!have_user || !history)return {};
  std::string identity;
  if(!chat_id.empty() && chat_id.size()<=1024)identity="chat-id:"+chat_id;
  if(identity.empty() && request.contains("metadata") && request.at("metadata").is_object()) {
@@ -253,7 +261,7 @@ template<class Json> inline std::string rolling_kind(const Json &request,const s
    }
   }
  }
- if(identity.empty())identity="first-user:"+json::parse(first_user).dump();
+ if(identity.empty())return {};
  return "rolling_"+digest(identity);
 }
 inline json read_json(const fs::path & p,size_t cap=1024*1024) { if(fs::file_size(p)>cap)throw std::runtime_error("JSON exceeds limit");std::ifstream f(p,std::ios::binary);if(!f)throw std::runtime_error("JSON unavailable");json j;f>>j;return j; }

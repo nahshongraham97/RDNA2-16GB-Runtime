@@ -2,9 +2,17 @@
 
 Windows HIP runtime and automatic SSD prefix caching for compatible 16 GB RDNA 2 GPUs, benchmarked on the RX 6800 XT with a Ryzen 7 7800X3D and 16 GB DDR5 RAM.
 
-The v0.1.8 cache-lifecycle measurements remain documented as historical results. The v0.1.9 Q8 chart below records three direct 500K Q8 load/inference passes and three separately scoped workload checks. Msty proprietary app files, private prompts/tool schemas, model weights and cache payloads are excluded.
+The v0.2.0 release adds a durable source archive, context-aware retrieval, and automatic context compaction to the verified runtime. Existing Q8 presets and launcher settings are carried forward unchanged. The v0.1.8 cache-lifecycle and v0.1.9 Q8 measurements remain documented as historical results. Msty proprietary app files, private prompts/tool schemas, model weights and cache payloads are excluded.
 
-Download the [v0.1.9 Windows HIP release](https://github.com/nahshongraham97/RDNA2-16GB-Runtime/releases/tag/v0.1.9-HIP-Runtime) and run **Start-RDNA2.cmd**. Optional **Setup-Msty.cmd** installs the supported Msty chat identity, MCP tool guard and model-selection auto-load patch; Python 3.10+ is required only for the tool guard. [Release notes](docs/releases/v0.1.9-windows-hip.md) · [App guides](docs/app-integration.md) · [Build instructions](docs/build-windows-hip.md). Known issue: The official Msty build may not be recognized as installed. fixing in the next version.
+Download the [v0.2.0 Windows HIP release](https://github.com/nahshongraham97/RDNA2-16GB-Runtime/releases/tag/v0.2.0-HIP-Runtime) and run **Start-RDNA2.cmd**. Optional **Setup-Msty.cmd** installs the supported Msty chat identity, MCP tool guard and model-selection auto-load patch; Python 3.10+ is required only for the tool guard. [v0.2.0 release notes](docs/releases/v0.2.0-windows-hip.md) · [App guides](docs/app-integration.md) · [Build instructions](docs/build-windows-hip.md).
+
+## Memory archive and automatic compaction
+
+The runtime archives original conversation and tool events on disk, retrieves source-linked evidence on demand, and compacts the active chat projection at the configured context threshold while retaining the stable setup prefix. The 262,144-context report records multi-cycle compaction, checkpoint restore and rolling snapshot measurements, along with the exact planted-fact recall result. Rewritten suffixes are re-evaluated after compaction; cached tokens are reused only where the saved prefix/checkpoint remains compatible.
+
+[Memory archive report (PNG)](benchmarks/rx6800xt/memory-archive-compaction.png) · [SVG](benchmarks/rx6800xt/memory-archive-compaction.svg) · [Measured data (JSON)](benchmarks/rx6800xt/memory-archive-compaction.json) · [Full report](benchmarks/rx6800xt/memory-archive-compaction.md)
+
+![Memory archive and 262,144-context compaction report](benchmarks/rx6800xt/memory-archive-compaction.png)
 
 [Bar chart PNG](benchmarks/rx6800xt/runtime-performance-report.png) | [Bar chart SVG](benchmarks/rx6800xt/runtime-performance-report.svg) | [PNG report](benchmarks/rx6800xt/rolling-response-ttft.png) · [SVG report](benchmarks/rx6800xt/rolling-response-ttft.svg) · [Measured JSON](benchmarks/rx6800xt/rolling-response-ttft.json)
 

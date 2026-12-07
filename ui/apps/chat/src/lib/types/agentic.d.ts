@@ -150,6 +150,8 @@ export interface AgenticFlowCallbacks {
 	) => Promise<void>;
 	/** Create a new assistant message for the next agentic turn */
 	createAssistantMessage?: () => Promise<DatabaseMessage>;
+	/** Host-side archive recall/compaction at the safe boundary before an LLM turn */
+	beforeModelTurn?: (turn: number) => Promise<ApiChatMessageData[] | void>;
 	/** Entire agentic flow is complete */
 	onFlowComplete?: (timings?: ChatMessageTimings) => void;
 	/** Error during flow */

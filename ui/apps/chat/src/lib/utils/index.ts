@@ -389,6 +389,7 @@ export {
 	canCompactMessages,
 	compactionCut,
 	compactionTokensBefore,
+	hasLargeToolResult,
 	lastContextBearingMessage,
 	sliceAtLastCompaction
 } from './compaction';

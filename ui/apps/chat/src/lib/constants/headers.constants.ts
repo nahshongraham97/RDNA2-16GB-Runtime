@@ -26,6 +26,10 @@ export const HEADERS = {
 
 	/** Header carrying the stream-session identity (conversation id, optionally with a model suffix) */
 	X_CONVERSATION_ID_HEADER: 'X-Conversation-Id',
+	/** Stable chat identity for durable memory (without the per-model stream suffix). */
+	X_LLAMA_CONVERSATION_ID_HEADER: 'X-Llama-Conversation-Id',
+	/** Marks internal summary/model-maintenance calls that must not enter the user transcript archive. */
+	X_LLAMA_MEMORY_ARCHIVE_MODE_HEADER: 'X-Llama-Memory-Archive-Mode',
 
 	/** Header asking the server to encode a tool's output differently, e.g. read_file returning base64. */
 	X_RESP_TYPE_HEADER: 'x-resp-type',

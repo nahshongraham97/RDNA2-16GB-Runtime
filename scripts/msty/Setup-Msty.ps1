@@ -2,6 +2,24 @@
 param([string]$AppPath,[string]$DataDirectory,[string]$PythonPath,[switch]$PlanOnly)
 $ErrorActionPreference='Stop'
 $completed=@()
+function Get-Rdna2RuntimeDataDirectory([string]$Root,[switch]$PlanOnly){
+    $full=[IO.Path]::GetFullPath($Root);$sha=[Security.Cryptography.SHA256]::Create()
+    try{$id=([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($full.ToLowerInvariant())))).Replace('-','').Substring(0,12).ToLowerInvariant()}finally{$sha.Dispose()}
+    $candidates=@((Join-Path $full 'user-data'))
+    $local=[Environment]::GetFolderPath('LocalApplicationData')
+    if($local){$candidates+=Join-Path (Join-Path $local 'RDNA2Runtime') $id}
+    $candidates+=Join-Path (Join-Path ([IO.Path]::GetTempPath()) 'RDNA2Runtime') $id
+    if($PlanOnly){return [IO.Path]::GetFullPath($candidates[0])}
+    foreach($candidate in $candidates){
+        try{
+            [void][IO.Directory]::CreateDirectory($candidate)
+            $probe=Join-Path $candidate ('.msty-setup-probe-'+[Guid]::NewGuid().ToString('N'))
+            $stream=New-Object IO.FileStream($probe,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None,1,[IO.FileOptions]::DeleteOnClose)
+            $stream.Dispose();return [IO.Path]::GetFullPath($candidate)
+        }catch{}
+    }
+    throw 'No writable runtime data folder is available; Msty and the launcher must use the same persistent archive path.'
+}
 try {
     if(-not $PlanOnly -and @(Get-Process -Name MstyStudio -ErrorAction SilentlyContinue).Count){throw 'Close Msty Studio completely and run Setup-Msty again. No process was stopped.'}
     if($AppPath){
@@ -45,12 +63,14 @@ try {
         }
     }
     $DataDirectory=[IO.Path]::GetFullPath($DataDirectory)
+    $runtimeDataDirectory=Get-Rdna2RuntimeDataDirectory $packageRoot -PlanOnly:$PlanOnly
+    $archiveDirectory=[IO.Path]::GetFullPath((Join-Path $runtimeDataDirectory 'memory-archive'))
     $guard=Join-Path $PSScriptRoot 'Enable-Msty-Tool-Guard.ps1'
     $chat=Join-Path $PSScriptRoot 'Enable-Msty-Chat-Cache.ps1'
     $autoload=Join-Path $PSScriptRoot 'Enable-Msty-Model-Autoload.ps1'
     foreach($file in @($guard,$chat,$autoload)){if(-not (Test-Path -LiteralPath $file -PathType Leaf)){throw 'Extract the complete release before setup.'}}
     $steps=@(@{name='Native MCP tool guard';script=$guard;AppPath=$exe;DataDirectory=$DataDirectory},@{name='Durable chat identity';script=$chat;AppPath=$exe},@{name='Managed local model auto-load';script=$autoload;AppPath=$exe})
-    if($PlanOnly){[pscustomobject]@{AppPath=$exe;DataDirectory=$DataDirectory;RuntimePolicyPath=$policyPath;RuntimeLocatorPath=$runtimeLocatorPath;RequiredPython='3.10+ for optional tool guard only';Steps=$steps;AppModified=$false;ConfigurationWritten=$false}|ConvertTo-Json -Depth 5;exit 0}
+    if($PlanOnly){[pscustomobject]@{AppPath=$exe;DataDirectory=$DataDirectory;RuntimeDataDirectory=$runtimeDataDirectory;MemoryArchiveDirectory=$archiveDirectory;RuntimePolicyPath=$policyPath;RuntimeLocatorPath=$runtimeLocatorPath;RequiredPython='3.10+ for optional tool guard only';Steps=$steps;AppModified=$false;ConfigurationWritten=$false}|ConvertTo-Json -Depth 5;exit 0}
     $self=[Diagnostics.Process]::GetCurrentProcess()
     try{$threads=[Math]::Min(8,[Environment]::ProcessorCount);$self.ProcessorAffinity=[IntPtr]((1 -shl $threads)-1);$self.PriorityClass='BelowNormal'}finally{$self.Dispose()}
     $hostExe=Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
@@ -69,13 +89,15 @@ try {
     $completed+='Managed local model auto-load'
     $locatorDirectory=Split-Path -Parent $runtimeLocatorPath
     [void][IO.Directory]::CreateDirectory($locatorDirectory)
+    [void][IO.Directory]::CreateDirectory($archiveDirectory)
     $locatorTemp=$runtimeLocatorPath+'.'+[Guid]::NewGuid().ToString('N')+'.tmp'
     try{
-        @{schema=1;policyPath=$policyPath}|ConvertTo-Json -Depth 4|Set-Content -LiteralPath $locatorTemp -Encoding UTF8
+        @{schema=1;policyPath=$policyPath;archivePath=$archiveDirectory}|ConvertTo-Json -Depth 4|Set-Content -LiteralPath $locatorTemp -Encoding UTF8
         Move-Item -LiteralPath $locatorTemp -Destination $runtimeLocatorPath -Force
     }finally{if(Test-Path -LiteralPath $locatorTemp){Remove-Item -LiteralPath $locatorTemp -Force}}
     Write-Host 'Msty optional setup completed: durable chat identity, native MCP tool guard and managed local model auto-load.'
     Write-Host "Runtime policy link: $runtimeLocatorPath"
     Write-Host "Persistent guard data: $DataDirectory"
+    Write-Host "Persistent conversation archive: $archiveDirectory"
     Write-Host 'Restart Msty before testing model selection. The runtime writes current per-model presets beside policy.json.'
 }catch{Write-Host $_.Exception.Message -ForegroundColor Red;if($completed.Count){Write-Host ('Completed steps: '+($completed -join ', '))};exit 1}

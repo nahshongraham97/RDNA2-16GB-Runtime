@@ -27,6 +27,8 @@ assert.match(transformed.source, /path__namespace\.dirname\(policyPath\), "model
 assert.match(transformed.source, /replace\(\/\^\\uFEFF\//);
 assert.doesNotMatch(transformed.source, /const profilePath = "D:\\\\Codex\\\\Msty-750k/);
 assert.match(transformed.source, /RDNA2_MSTY_SERVICE_START_SINGLEFLIGHT/);
+assert.match(transformed.source, /RDNA2_MSTY_MEMORY_ARCHIVE_PATH/);
+assert.match(transformed.source, /process\.env\.LLAMA_MEMORY_ARCHIVE_DIR = rdna2Locator\.archivePath/);
 assert.match(transformed.source, /this\._rdna2InstallStartPromise != null/);
 assert.match(transformed.source, /hasHealthyManagedEndpoint\(this\.store\.get\(LLAMACPP_SERVICE_STORE_KEY\)\)/);
 assert.doesNotMatch(transformed.source, /profile\.status !== "validated_fast_full_tool"/);

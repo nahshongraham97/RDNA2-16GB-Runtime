@@ -128,6 +128,17 @@ if (CXX_IS_HIPCC)
         # CMake on Windows doesn't support the HIP language yet.
         # Therefore we workaround debug build's failure on HIP backend this way.
         set_source_files_properties(${GGML_SOURCES_ROCM} PROPERTIES COMPILE_FLAGS "-O2 -g")
+    elseif (WIN32)
+        # Clang GNU-driver configures on Windows can leave Release flags empty,
+        # which compiles kernels at -O0 and triggers GFX10+ DPP lowering failures.
+        set(_ggml_hip_opt_flags "${CMAKE_CXX_FLAGS} ${CMAKE_CXX_FLAGS_RELEASE}")
+        if (CMAKE_BUILD_TYPE)
+            string(TOUPPER "${CMAKE_BUILD_TYPE}" _ggml_hip_cfg)
+            set(_ggml_hip_opt_flags "${CMAKE_CXX_FLAGS} ${CMAKE_CXX_FLAGS_${_ggml_hip_cfg}}")
+        endif()
+        if (NOT _ggml_hip_opt_flags MATCHES "(^|[ \t])-O([123sz]|fast)")
+            set_source_files_properties(${GGML_SOURCES_ROCM} PROPERTIES COMPILE_FLAGS "-O3 -DNDEBUG")
+        endif()
     endif()
     target_link_libraries(ggml-hip PRIVATE hip::device)
 else()

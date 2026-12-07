@@ -131,6 +131,8 @@ struct server_routes {
     server_http_context::ws_handler_t ws_realtime;
     server_http_context::handler_t post_anthropic_messages;
     server_http_context::handler_t post_anthropic_count_tokens;
+    server_http_context::handler_t post_memory_search;
+    server_http_context::handler_t post_memory_get;
     server_http_context::handler_t post_apply_template;
     server_http_context::handler_t get_models;
     server_http_context::handler_t post_tokenize;
@@ -155,6 +157,7 @@ private:
             const std::vector<raw_buffer> & files,
             task_response_type res_type,
             const common_chat_session & chat_session = {});
+    std::string run_memory_worker_completion(const server_http_req & parent_req, const json & body);
     std::unique_ptr<server_res_generator> handle_slots_save(const server_http_req & req, int id_slot);
     std::unique_ptr<server_res_generator> handle_slots_restore(const server_http_req & req, int id_slot);
     std::unique_ptr<server_res_generator> handle_slots_erase(const server_http_req &, int id_slot);

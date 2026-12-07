@@ -1056,3 +1056,24 @@ if (Python3_Interpreter_FOUND AND LLAMA_BUILD_TOOLS AND LLAMA_BUILD_SINQ_OPTIMIZ
     set_tests_properties(test-sinq-optimizer-assembly test-sinq-optimizer-groupwise-kl test-sinq-optimizer-stock-baseline test-sinq-optimizer-generation-resume test-sinq-optimizer-generation-input-session PROPERTIES
         ENVIRONMENT "OMP_NUM_THREADS=32;MKL_NUM_THREADS=32;HF_HUB_OFFLINE=1;TRANSFORMERS_OFFLINE=1;SINQ_NATIVE_BIN=$<TARGET_FILE_DIR:llama-quantize>")
 endif()
+
+if (LLAMA_BUILD_SERVER AND TARGET llama-memory-sqlite AND TARGET llama-memory-miniz)
+    add_executable(test-memory-archive
+        test-memory-archive.cpp
+        ../common/json.cpp
+        ../tools/server/server-memory-archive.cpp)
+    target_include_directories(test-memory-archive PRIVATE
+        ../common
+        ../tools/server
+        ../ggml/include
+        ../vendor)
+    target_compile_features(test-memory-archive PRIVATE cxx_std_17)
+    target_link_libraries(test-memory-archive PRIVATE
+        vendor::hash
+        ggml
+        llama-memory-sqlite
+        llama-memory-miniz)
+    add_test(NAME test-memory-archive COMMAND test-memory-archive)
+    set_tests_properties(test-memory-archive PROPERTIES
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+endif()

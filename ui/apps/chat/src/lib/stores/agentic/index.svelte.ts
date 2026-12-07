@@ -44,6 +44,7 @@ import { ReadMediaService } from '#lib/services/read-media.service.ts';
 import { SandboxService } from '#lib/services/sandbox.service.ts';
 import { SearchChatsService } from '#lib/services/search-chats.service.ts';
 import { ToolsService } from '#lib/services/tools.service.ts';
+import { MemoryArchiveService } from '#lib/services/memory-archive.service.ts';
 // direct imports between stores, not via the barrel, to avoid circular deps
 import { AgenticGates } from '#lib/stores/agentic/gates.svelte.ts';
 import { conversationsStore } from '#lib/stores/conversations/index.svelte.ts';
@@ -81,6 +82,48 @@ import {
 } from '#lib/utils/index.ts';
 import { toolResultMediaParts } from '#lib/utils/media-content-parts.ts';
 import { SvelteMap } from 'svelte/reactivity';
+
+const MEMORY_SEARCH_TOOL = 'llama_memory_search';
+const MEMORY_GET_TOOL = 'llama_memory_get';
+
+const MEMORY_ARCHIVE_TOOLS: OpenAIToolDefinition[] = [
+	{
+		type: 'function',
+		function: {
+			name: MEMORY_SEARCH_TOOL,
+			description:
+				'Search this conversation’s durable archive for relevant prior messages, tool results, and source passages. Returns exact source IDs and the active branch ID. Use llama_memory_get to fetch the original text before relying on a result.',
+			parameters: {
+				additionalProperties: false,
+				properties: {
+					limit: { type: 'integer', minimum: 1, maximum: 8 },
+					query: { type: 'string', minLength: 1 }
+				},
+				required: ['query'],
+				type: 'object'
+			}
+		}
+	},
+	{
+		type: 'function',
+		function: {
+			name: MEMORY_GET_TOOL,
+			description:
+				'Read an exact source from this conversation archive. Use the branch_id returned by llama_memory_search and source_id from its result. For a long document that the user asks you to read or summarize, process ranges in ascending order, write source-linked notes with exact values and caveats after each range, and continue until has_more is false. Pass next_offset as text_offset exactly; do not claim to have read the full source before reaching its end. Retrieve only the relevant range for a narrow factual question.',
+			parameters: {
+				additionalProperties: false,
+				properties: {
+					branch_id: { type: 'string' },
+					max_bytes: { type: 'integer', minimum: 1, maximum: 16000 },
+					source_id: { type: 'string', minLength: 1 },
+					text_offset: { type: 'integer', minimum: 0 }
+				},
+				required: ['source_id', 'branch_id'],
+				type: 'object'
+			}
+		}
+	}
+];
 
 function createDefaultSession(): AgenticSession {
 	return {
@@ -441,6 +484,27 @@ class AgenticStore {
 		const { callbacks, context, conversationId, effectiveModel, toolCall } = params;
 		const { signal } = context;
 		const toolName = toolCall.function.name;
+		if (toolName === MEMORY_SEARCH_TOOL || toolName === MEMORY_GET_TOOL) {
+			const args = this.parseToolArguments(toolCall.function.arguments);
+			if (toolName === MEMORY_SEARCH_TOOL) {
+				const result = await MemoryArchiveService.search(
+					conversationId,
+					String(args.query ?? ''),
+					Number(args.limit ?? 4),
+					signal
+				);
+				return { content: JSON.stringify(result), isError: false };
+			}
+			const result = await MemoryArchiveService.getText(
+				conversationId,
+				String(args.branch_id ?? ''),
+				String(args.source_id ?? ''),
+				Number(args.text_offset ?? 0),
+				Number(args.max_bytes ?? 12000),
+				signal
+			);
+			return { content: JSON.stringify(result), isError: false };
+		}
 		const toolSource = toolsStore.getToolSource(toolName);
 
 		if (
@@ -560,6 +624,11 @@ class AgenticStore {
 		// result messages of streaming tools, created while the tool runs, by tool call id
 		const streamedResults = new SvelteMap<string, { content: string; messageId: string }>();
 		const events = harness.run(toAgenticMessages(messages) as Message[], harnessTools, signal, {
+			beforeModelTurn: async (_history, turn, _signal) => {
+				const replacement = await callbacks.beforeModelTurn?.(turn);
+
+				return replacement ? (toAgenticMessages(replacement) as Message[]) : undefined;
+			},
 			interrupted: () => this.gates.hasPendingSteeringMessage(conversationId),
 			maxTurns: agenticConfig.maxTurns,
 			onTurnLimit: async () => {
@@ -746,13 +815,16 @@ class AgenticStore {
 		const toolName = toolCall.function.name;
 		const serverLabel = toolsStore.getToolServerLabel(toolName);
 		// Ask for permission before executing the tool
-		const permission = await this.gates.requestPermission(
-			conversationId,
-			toolName,
-			serverLabel,
-			toolCall.id,
-			context.signal
-		);
+		const isMemoryTool = toolName === MEMORY_SEARCH_TOOL || toolName === MEMORY_GET_TOOL;
+		const permission = isMemoryTool
+			? ToolPermissionDecision.ALWAYS
+			: await this.gates.requestPermission(
+					conversationId,
+					toolName,
+					serverLabel,
+					toolCall.id,
+					context.signal
+				);
 
 		// Yield to allow Svelte to flush the UI update (hide permission dialog)
 		await new Promise((r) => setTimeout(r, 0));
@@ -960,7 +1032,12 @@ class AgenticStore {
 			}
 		}
 
-		return toolsStore.getEnabledToolsForLLM(disabledTools, disabledToolCategories);
+		const enabledTools = toolsStore.getEnabledToolsForLLM(disabledTools, disabledToolCategories);
+
+		// Preserve the existing no-tools behavior: archive retrieval is available
+		// inside an agentic tool flow, while the shared server still performs
+		// automatic archive search for ordinary chat requests.
+		return enabledTools.length > 0 ? [...enabledTools, ...MEMORY_ARCHIVE_TOOLS] : [];
 	}
 
 	private updateSession(conversationId: string, update: Partial<AgenticSession>): void {

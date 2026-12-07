@@ -168,7 +168,12 @@ export type HarnessEvent =
   | { type: "reasoning"; delta: string }
   | { type: "tool_call_delta"; toolCalls: PartialToolCall[] }
   /** `llm` is the run's totals including the request in flight. */
-  | { type: "timings"; timings?: LlmTimings; progress?: PromptProgress; llm?: LlmTotals }
+  | {
+      type: "timings";
+      timings?: LlmTimings;
+      progress?: PromptProgress;
+      llm?: LlmTotals;
+    }
   | { type: "model"; model: string }
   | { type: "completion_id"; id: string }
   /** The assistant message of a turn. `final` is true when the run ends after it and none of its tool calls runs. */
@@ -183,12 +188,27 @@ export type HarnessEvent =
   | { type: "tool_call"; toolCall: ToolCall }
   | { type: "tool_update"; toolCall: ToolCall; content: string }
   /** `skipped` is true when the call did not run because the run was interrupted. */
-  | { type: "tool_result"; toolCall: ToolCall; result: ToolResult; skipped: boolean }
+  | {
+      type: "tool_result";
+      toolCall: ToolCall;
+      result: ToolResult;
+      skipped: boolean;
+    }
   | { type: "turn_end"; timings: Timings }
   | { type: "done"; reason: DoneReason; timings?: Timings }
   | { type: "error"; error: Error; timings?: Timings };
 
 export interface RunOptions {
+  /**
+   * Runs at each safe model-turn boundary, after the previous tool results
+   * have been consumed by the app and before the next turn is announced.
+   * Return a replacement history after host-side compaction or retrieval.
+   */
+  beforeModelTurn?: (
+    messages: Message[],
+    turn: number,
+    signal?: AbortSignal,
+  ) => Promise<Message[] | void>;
   /** Turns before `onTurnLimit` is asked. Default: no limit. */
   maxTurns?: number;
   /** Resolve true to run `maxTurns` more turns. Default: the run ends. */

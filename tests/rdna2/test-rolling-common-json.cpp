@@ -15,23 +15,21 @@ int main(int argc,char **argv) {
   final_a["messages"].push_back(common_json::parse(R"({"role":"user","content":"continue synthetic A"})"));
   auto b=common_json::parse(a.dump());b["messages"][1]["content"]="synthetic chat B";
   const auto restart_a=common_json::parse(final_a.dump());
-  const auto kind=rolling_kind(a);
+  CHECK(rolling_kind(a).empty());CHECK(rolling_kind(final_a).empty());CHECK(rolling_kind(restart_a).empty());
+  const auto kind=rolling_kind(a,"stable-A");
   CHECK(server_auto_ssd::allowed_kind(kind));CHECK(kind.size()==72);
-  CHECK(kind==rolling_kind(final_a));CHECK(kind==rolling_kind(restart_a));
-  CHECK(kind!=rolling_kind(b));
+  CHECK(kind==rolling_kind(final_a,"stable-A"));CHECK(kind==rolling_kind(restart_a,"stable-A"));
+  CHECK(kind==rolling_kind(b,"stable-A"));
   const auto ordinary=server_auto_ssd::json::parse(a.dump());
-  CHECK(kind==rolling_kind(ordinary));
-  std::string expected_first;
-  for(const auto &msg:ordinary.at("messages"))if(msg.value("role",std::string())=="user"){expected_first=msg.dump();break;}
-  CHECK(kind=="rolling_"+server_auto_ssd::digest("first-user:"+expected_first));
-  // Actual common_json iterators expose proxy references. Later iterations
-  // must not alter the first-user identity saved by rolling_kind().
+  CHECK(rolling_kind(ordinary).empty());CHECK(kind==rolling_kind(ordinary,"stable-A"));
+  // Actual common_json iterators expose proxy references; stable identity
+  // comes only from explicit request metadata, never message serialization.
   auto growth=common_json::parse(a.dump());
   growth["messages"].push_back(common_json::parse("{\"role\":\"assistant\",\"content\":\"GENERATED_NONCE\"}"));
   growth["messages"].push_back(common_json::parse("{\"role\":\"tool\",\"tool_call_id\":\"different\",\"content\":\"LATE_TOOL_NONCE\"}"));
-  CHECK(rolling_kind(growth)==kind);
+  CHECK(rolling_kind(growth).empty());CHECK(rolling_kind(growth,"stable-A")==kind);
   for(size_t i=0;i<growth["messages"].size();++i)if(growth["messages"][i].value("role",std::string())=="tool")growth["messages"][i]["content"]="EDITED_TOOL_RETURN";
-  CHECK(rolling_kind(growth)==kind); // namespace only, not proof of prefix validity
+  CHECK(rolling_kind(growth,"stable-A")==kind); // namespace only, not proof of prefix validity
   CHECK(!server_auto_ssd::exact_prefix(40000,39000,38999));
   CHECK(rolling_kind(a,"stable-A")==rolling_kind(final_a,"stable-A"));
   CHECK(rolling_kind(a,"stable-A")==rolling_kind(b,"stable-A"));
@@ -41,14 +39,14 @@ int main(int argc,char **argv) {
   CHECK(rolling_kind(metadata)==rolling_kind(a,"stable-A"));
   CHECK(rolling_kind(metadata,"header-ID")!=rolling_kind(metadata));
   CHECK(rolling_kind(metadata,"header-ID")=="rolling_"+server_auto_ssd::digest("chat-id:header-ID"));
-  CHECK(rolling_kind(a,std::string(1025,'x'))==kind);
+  CHECK(rolling_kind(a,std::string(1025,'x')).empty());
   const auto initial=common_json::parse("{\"messages\":[{\"role\":\"system\",\"content\":\"setup\"},{\"role\":\"user\",\"content\":\"hi\"}]}");
   CHECK(rolling_kind(initial).empty());CHECK(rolling_kind(initial,"stable-A").empty());
   const auto no_user=common_json::parse("{\"messages\":[{\"role\":\"assistant\",\"content\":\"title\"}]}");
   CHECK(rolling_kind(no_user).empty());
   const auto reordered=common_json::parse("{\"messages\":[{\"content\":\"same\",\"role\":\"user\"},{\"content\":\"answer\",\"role\":\"assistant\"}]}");
   const auto normal=common_json::parse("{\"messages\":[{\"role\":\"user\",\"content\":\"same\"},{\"role\":\"assistant\",\"content\":\"answer\"}]}");
-  CHECK(rolling_kind(reordered)==rolling_kind(normal));
+  CHECK(rolling_kind(reordered).empty());CHECK(rolling_kind(normal).empty());
   // Demonstrate that the former cross-wrapper object conversion really fails,
   // while the corrected first-user dump/parse path above succeeds.
   bool old_conversion_threw=false;
@@ -56,7 +54,7 @@ int main(int argc,char **argv) {
   catch(const std::exception &){old_conversion_threw=true;}
   CHECK(old_conversion_threw);
   std::cout<<checked<<" ACTUAL common_json rolling checks passed; synthetic requests, no model/server calls\n";
-  std::cout<<"A_NAMESPACE="<<kind<<"\nB_NAMESPACE="<<rolling_kind(b)<<"\n";
+  std::cout<<"A_NAMESPACE="<<kind<<"\nB_NAMESPACE="<<rolling_kind(b,"stable-B")<<"\n";
   return 0;
  }catch(const std::exception &error){std::cerr<<"FAIL after "<<checked<<": "<<error.what()<<"\n";return 1;}
 }

@@ -11,6 +11,7 @@ export const API_MODELS = {
 // chat completion routes, the control route drives realtime inference (e.g. end reasoning)
 export const API_CHAT = {
 	COMPLETIONS: './v1/chat/completions',
+	INPUT_TOKENS: './v1/chat/completions/input_tokens',
 	CONTROL: './v1/chat/completions/control'
 };
 
@@ -23,6 +24,12 @@ export const API_TOOLS = {
 	EXECUTE: '/tools',
 	LIST: '/tools'
 };
+
+/** Durable per-chat transcript archive, independent of model-scoped KV snapshots. */
+export const API_MEMORY_ARCHIVE = {
+	SEARCH: '/v1/memory/search',
+	GET: '/v1/memory/get'
+} as const;
 
 // resumable stream routes, the conv::model identity travels as the conv_id query param
 // because model names can contain slashes that a path segment cannot carry

@@ -51,6 +51,11 @@ export interface ChatFlowsHost {
 	getApiOptions(): Record<string, unknown>;
 	getOrCreateAbortController(convId: string): AbortController;
 	isChatLoadingInternal(convId: string): boolean;
+	prepareContextForFlow(
+		convId: string,
+		initialBranch: DatabaseMessage[],
+		modelOverride?: string | null
+	): Promise<{ leafId?: string; messages: DatabaseMessage[] }>;
 	setChatLoading(convId: string, loading: boolean): void;
 	setChatReasoning(convId: string, reasoning: boolean): void;
 	setChatStreaming(
@@ -548,17 +553,18 @@ export class ChatMessageFlows {
 			conversationsStore.updateConversationTimestamp();
 			this.host.setChatLoading(activeConv.id, true);
 			this.host.clearChatStreaming(activeConv.id);
+			const prepared = await this.host.prepareContextForFlow(activeConv.id, [
+				...conversationsStore.activeMessages
+			]);
 			const parentMessageId =
-				conversationsStore.activeMessages.length > 0
+				prepared.leafId ??
+				(conversationsStore.activeMessages.length > 0
 					? conversationsStore.activeMessages[conversationsStore.activeMessages.length - 1].id
-					: undefined;
+					: undefined);
 			const assistantMessage = await this.host.createAssistantMessage(parentMessageId);
 
 			conversationsStore.addMessageToActive(assistantMessage);
-			await this.host.streamChatCompletion(
-				conversationsStore.activeMessages.slice(0, -1),
-				assistantMessage
-			);
+			await this.host.streamChatCompletion(prepared.messages, assistantMessage);
 		} catch (error) {
 			if (!isAbortError(error)) console.error('Failed to regenerate message:', error);
 
@@ -588,6 +594,18 @@ export class ChatMessageFlows {
 
 			this.host.setChatLoading(activeConv.id, true);
 			this.host.clearChatStreaming(activeConv.id);
+			const conversationPath = filterByLeafNodeId(
+				allMessages,
+				parentMessage.id,
+				false
+			) as DatabaseMessage[];
+			const modelToUse = modelOverride || msg.model || undefined;
+			const prepared = await this.host.prepareContextForFlow(
+				activeConv.id,
+				conversationPath,
+				modelToUse
+			);
+			const assistantParentId = prepared.leafId ?? parentMessage.id;
 			const newAssistantMessage = await DatabaseService.createMessageBranch(
 				{
 					children: [],
@@ -599,21 +617,15 @@ export class ChatMessageFlows {
 					toolCalls: '',
 					type: msg.type
 				},
-				parentMessage.id
+				assistantParentId
 			);
 
 			await conversationsStore.updateCurrentNode(newAssistantMessage.id);
 			conversationsStore.updateConversationTimestamp();
 			await conversationsStore.refreshActiveMessages();
-			const conversationPath = filterByLeafNodeId(
-				allMessages,
-				parentMessage.id,
-				false
-			) as DatabaseMessage[];
-			const modelToUse = modelOverride || msg.model || undefined;
 
 			await this.host.streamChatCompletion(
-				conversationPath,
+				prepared.messages,
 				newAssistantMessage,
 				undefined,
 				undefined,
@@ -661,12 +673,15 @@ export class ChatMessageFlows {
 			conversationsStore.updateConversationTimestamp();
 			this.host.setChatLoading(activeConv.id, true);
 			this.host.clearChatStreaming(activeConv.id);
-			const assistantMessage = await this.host.createAssistantMessage();
+			const prepared = await this.host.prepareContextForFlow(activeConv.id, [
+				...conversationsStore.activeMessages
+			]);
+			const assistantMessage = await this.host.createAssistantMessage(prepared.leafId);
 
 			conversationsStore.addMessageToActive(assistantMessage);
 			await conversationsStore.updateCurrentNode(assistantMessage.id);
 			await this.host.streamChatCompletion(
-				conversationsStore.activeMessages.slice(0, -1),
+				prepared.messages,
 				assistantMessage,
 				undefined,
 				() => {
@@ -677,6 +692,8 @@ export class ChatMessageFlows {
 			);
 		} catch (error) {
 			if (!isAbortError(error)) console.error('Failed to update message:', error);
+
+			this.host.setChatLoading(activeConv.id, false);
 		}
 	}
 
@@ -710,6 +727,12 @@ export class ChatMessageFlows {
 				return;
 			}
 
+			const conversationPath = filterByLeafNodeId(
+				allMessages,
+				anchorMessage.id,
+				false
+			) as DatabaseMessage[];
+			const prepared = await this.host.prepareContextForFlow(activeConv.id, conversationPath);
 			const newAssistantMessage = await DatabaseService.createMessageBranch(
 				{
 					children: [],
@@ -721,19 +744,14 @@ export class ChatMessageFlows {
 					toolCalls: '',
 					type: MessageType.TEXT
 				},
-				anchorMessage.id
+				prepared.leafId ?? anchorMessage.id
 			);
 
 			await conversationsStore.updateCurrentNode(newAssistantMessage.id);
 			conversationsStore.updateConversationTimestamp();
 			await conversationsStore.refreshActiveMessages();
-			const conversationPath = filterByLeafNodeId(
-				allMessages,
-				anchorMessage.id,
-				false
-			) as DatabaseMessage[];
 
-			await this.host.streamChatCompletion(conversationPath, newAssistantMessage);
+			await this.host.streamChatCompletion(prepared.messages, newAssistantMessage);
 		} catch (error) {
 			if (!isAbortError(error)) console.error('Failed to continue agentic turn:', error);
 
@@ -757,6 +775,7 @@ export class ChatMessageFlows {
 				userMessageId,
 				false
 			) as DatabaseMessage[];
+			const prepared = await this.host.prepareContextForFlow(activeConv.id, conversationPath);
 			const assistantMessage = await DatabaseService.createMessageBranch(
 				{
 					children: [],
@@ -768,12 +787,12 @@ export class ChatMessageFlows {
 					toolCalls: '',
 					type: MessageType.TEXT
 				},
-				userMessageId
+				prepared.leafId ?? userMessageId
 			);
 
 			conversationsStore.addMessageToActive(assistantMessage);
 
-			await this.host.streamChatCompletion(conversationPath, assistantMessage);
+			await this.host.streamChatCompletion(prepared.messages, assistantMessage);
 		} catch (error) {
 			console.error('Failed to generate response:', error);
 			this.host.setChatLoading(activeConv.id, false);

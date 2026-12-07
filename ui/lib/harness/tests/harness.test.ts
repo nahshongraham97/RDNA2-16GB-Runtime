@@ -57,7 +57,12 @@ async function collect(
 ): Promise<HarnessEvent[]> {
   const events: HarnessEvent[] = [];
 
-  for await (const event of createHarness(client).run(USER, tools, signal, options))
+  for await (const event of createHarness(client).run(
+    USER,
+    tools,
+    signal,
+    options,
+  ))
     events.push(event);
 
   return events;
@@ -86,8 +91,19 @@ describe("createHarness", () => {
     ]);
     const events = await collect(client);
 
-    expect(types(events)).toEqual(["turn_start", "reasoning", "text", "text", "message", "done"]);
-    expect(events[4]).toMatchObject({ content: "Hello", final: true, reasoning: "think" });
+    expect(types(events)).toEqual([
+      "turn_start",
+      "reasoning",
+      "text",
+      "text",
+      "message",
+      "done",
+    ]);
+    expect(events[4]).toMatchObject({
+      content: "Hello",
+      final: true,
+      reasoning: "think",
+    });
     expect(last(events)).toMatchObject({ reason: "complete" });
     expect(requests[0].tools).toBeUndefined();
   });
@@ -123,19 +139,74 @@ describe("createHarness", () => {
         reasoning_content: undefined,
         role: "assistant",
         tool_calls: [
-          { function: { arguments: "{}", name: "read" }, id: "call_0", type: "function" },
+          {
+            function: { arguments: "{}", name: "read" },
+            id: "call_0",
+            type: "function",
+          },
         ],
       },
       { content: "read ran", role: "tool", tool_call_id: "call_0" },
     ]);
-    expect(requests[0].tools).toEqual([{ function: { name: "read" }, type: "function" }]);
+    expect(requests[0].tools).toEqual([
+      { function: { name: "read" }, type: "function" },
+    ]);
+  });
+
+  it("runs the host boundary hook after tool results and replaces the next-turn history", async () => {
+    const { client, requests } = scriptedClient([
+      [callEvent("read")],
+      [{ delta: "resumed from compacted context", type: "text" }],
+    ]);
+    const events: HarnessEvent[] = [];
+    const boundaryTurns: number[] = [];
+
+    for await (const event of createHarness(client).run(
+      USER,
+      [tool("read")],
+      undefined,
+      {
+        beforeModelTurn: async (messages, turn) => {
+          boundaryTurns.push(turn);
+
+          if (turn === 2) {
+            expect(messages.some((message) => message.role === "tool")).toBe(
+              true,
+            );
+
+            return [{ content: "compacted evidence", role: "user" }];
+          }
+
+          return;
+        },
+      },
+    )) {
+      events.push(event);
+    }
+
+    expect(boundaryTurns).toEqual([1, 2]);
+    expect(requests[1].messages).toEqual([
+      { content: "compacted evidence", role: "user" },
+    ]);
+    expect(
+      events.findIndex((event) => event.type === "tool_result"),
+    ).toBeLessThan(
+      events.findIndex(
+        (event) => event.type === "turn_start" && event.turn === 2,
+      ),
+    );
   });
 
   it("sends a result's media parts after its text", async () => {
-    const image = { image_url: { url: "data:image/png;base64,AAAA" }, type: "image_url" } as const;
+    const image = {
+      image_url: { url: "data:image/png;base64,AAAA" },
+      type: "image_url",
+    } as const;
     const { client, requests } = scriptedClient([[callEvent("shot")], []]);
 
-    await collect(client, [tool("shot", async () => ({ content: "saved", parts: [image] }))]);
+    await collect(client, [
+      tool("shot", async () => ({ content: "saved", parts: [image] })),
+    ]);
 
     expect(requests[1].messages[2]).toEqual({
       content: [{ text: "saved", type: "text" }, image],
@@ -158,7 +229,10 @@ describe("createHarness", () => {
     ]);
     expect(last(events)).toMatchObject({
       timings: {
-        agentic: { toolCalls: [{ success: false }, { success: false }], toolCallsCount: 2 },
+        agentic: {
+          toolCalls: [{ success: false }, { success: false }],
+          toolCallsCount: 2,
+        },
       },
     });
   });
@@ -167,8 +241,13 @@ describe("createHarness", () => {
     const { client } = scriptedClient([[callEvent("first", "second")], []]);
     const before = Date.now();
     const events = await collect(client, [tool("first"), tool("second")]);
-    const toolCalls = (last(events) as { timings: { agentic: { toolCalls: unknown[] } } }).timings
-      .agentic.toolCalls as Array<{ id: string; startedAt: number; endedAt: number }>;
+    const toolCalls = (
+      last(events) as { timings: { agentic: { toolCalls: unknown[] } } }
+    ).timings.agentic.toolCalls as Array<{
+      id: string;
+      startedAt: number;
+      endedAt: number;
+    }>;
 
     expect(toolCalls.map((timing) => timing.id)).toEqual(["call_0", "call_1"]);
 
@@ -207,7 +286,9 @@ describe("createHarness", () => {
       tool("slow", async () => ({ content: "", durationMs: 1234 })),
     ]);
 
-    expect(last(events)).toMatchObject({ timings: { agentic: { toolsMs: 1234 } } });
+    expect(last(events)).toMatchObject({
+      timings: { agentic: { toolsMs: 1234 } },
+    });
   });
 
   it("ends without a result when a tool rejects with an AbortError", async () => {
@@ -249,10 +330,20 @@ describe("createHarness", () => {
 
   it("keeps the tool calls of the turn it is interrupted after, and runs none", async () => {
     const { client, requests } = scriptedClient([[callEvent("read")], []]);
-    const events = await collect(client, [tool("read")], { interrupted: () => true });
+    const events = await collect(client, [tool("read")], {
+      interrupted: () => true,
+    });
 
-    expect(types(events)).toEqual(["turn_start", "tool_call_delta", "message", "done"]);
-    expect(events[2]).toMatchObject({ final: true, toolCalls: [{ id: "call_0" }] });
+    expect(types(events)).toEqual([
+      "turn_start",
+      "tool_call_delta",
+      "message",
+      "done",
+    ]);
+    expect(events[2]).toMatchObject({
+      final: true,
+      toolCalls: [{ id: "call_0" }],
+    });
     expect(last(events)).toMatchObject({ reason: "interrupted" });
     expect(requests).toHaveLength(1);
   });
@@ -260,7 +351,10 @@ describe("createHarness", () => {
   it("skips the tool calls left when it is interrupted between two", async () => {
     let interrupted = false;
 
-    const { client, requests } = scriptedClient([[callEvent("first", "second", "third")], []]);
+    const { client, requests } = scriptedClient([
+      [callEvent("first", "second", "third")],
+      [],
+    ]);
     const events = await collect(
       client,
       [
@@ -275,7 +369,9 @@ describe("createHarness", () => {
       { interrupted: () => interrupted },
     );
 
-    expect(results(events).map((event) => [event.result.content, event.skipped])).toEqual([
+    expect(
+      results(events).map((event) => [event.result.content, event.skipped]),
+    ).toEqual([
       ["first ran", false],
       [INTERRUPTED_TOOL_RESULT, true],
       [INTERRUPTED_TOOL_RESULT, true],
@@ -286,7 +382,11 @@ describe("createHarness", () => {
 
   it("asks at the turn limit and starts the turn count again when it goes on", async () => {
     const answers = [true, false];
-    const { client } = scriptedClient([[callEvent("read")], [callEvent("read")], []]);
+    const { client } = scriptedClient([
+      [callEvent("read")],
+      [callEvent("read")],
+      [],
+    ]);
     const events = await collect(client, [tool("read")], {
       maxTurns: 1,
       onTurnLimit: async () => answers.shift() ?? false,
@@ -299,10 +399,19 @@ describe("createHarness", () => {
 
   it("adds up the timings of every turn", async () => {
     const timings = (n: number): InferenceEvent => ({
-      timings: { cache_n: 1, predicted_ms: n, predicted_n: n, prompt_ms: n, prompt_n: n },
+      timings: {
+        cache_n: 1,
+        predicted_ms: n,
+        predicted_n: n,
+        prompt_ms: n,
+        prompt_n: n,
+      },
       type: "timings",
     });
-    const { client } = scriptedClient([[timings(10), callEvent("read")], [timings(5)]]);
+    const { client } = scriptedClient([
+      [timings(10), callEvent("read")],
+      [timings(5)],
+    ]);
     const events = await collect(client, [tool("read")]);
     const live = events
       .filter((event) => event.type === "timings")
@@ -312,7 +421,12 @@ describe("createHarness", () => {
     expect(last(events)).toMatchObject({
       timings: {
         agentic: {
-          llm: { predicted_ms: 15, predicted_n: 15, prompt_ms: 15, prompt_n: 15 },
+          llm: {
+            predicted_ms: 15,
+            predicted_n: 15,
+            prompt_ms: 15,
+            prompt_n: 15,
+          },
           perTurn: [{ turn: 1 }, { turn: 2 }],
           toolCallsCount: 1,
           turns: 2,
@@ -324,10 +438,22 @@ describe("createHarness", () => {
   });
 
   it("reports the last request's timings alone when no tool ran", async () => {
-    const { client } = scriptedClient([[{ timings: { predicted_n: 3 }, type: "timings" }]]);
+    const { client } = scriptedClient([
+      [{ timings: { predicted_n: 3 }, type: "timings" }],
+    ]);
     const events = await collect(client);
 
-    expect(types(events)).toEqual(["turn_start", "timings", "message", "turn_end", "done"]);
-    expect(last(events)).toEqual({ reason: "complete", timings: { predicted_n: 3 }, type: "done" });
+    expect(types(events)).toEqual([
+      "turn_start",
+      "timings",
+      "message",
+      "turn_end",
+      "done",
+    ]);
+    expect(last(events)).toEqual({
+      reason: "complete",
+      timings: { predicted_n: 3 },
+      type: "done",
+    });
   });
 });

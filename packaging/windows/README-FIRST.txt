@@ -1,4 +1,4 @@
-RDNA2 Windows 16 GB v0.1.9 release
+RDNA2 Windows 16 GB v0.2.0 release
 
 For compatible 16 GB RDNA 2 GPUs; benchmarked on the RX 6800 XT.
 This gfx1030 package targets the RX 6800 / 6800 XT / 6900 XT / 6950 XT
@@ -10,7 +10,9 @@ select a model. Extract to a folder on any Windows drive. Cache and settings
 use writable user data beside the installation, with an automatic per-user
 LocalAppData fallback when needed. No manual cache commands are needed.
 The native server handles ordinary OpenAI Chat Completions requests from
-compatible apps. No app-specific client annotations or Msty files are needed.
+compatible apps. Ordinary prefix matching needs no Msty-specific prompt
+annotations. For Msty's per-chat archive and automatic compaction, run the
+included Setup-Msty.cmd while Msty is closed to install durable chat identity.
 This standalone package does not include Msty, its MCP execution, persona
 or Skills Studio. Your client supplies its own active instructions and tools.
 The v0.1.9 Q8 chart records three direct 500K load/inference/cache passes and
@@ -18,6 +20,9 @@ three separately scoped workload rows. The two Stage 1 failures are reported
 as workload outcomes, not load failures. The earlier v0.1.8 cache-lifecycle
 measurements remain in the project README and are historical. These results do
 not establish a fully populated context benchmark or general agent accuracy.
+The v0.2.0 memory report records the owner-verified 262,144-context long-turn
+compaction and restart-recall workflow, with measured checkpoint sizes and
+restore/save timings. TTFT and peak-memory values for that run were not supplied.
 No model weights or projectors are bundled.
 
 1. Install Microsoft's official Visual C++2015-2022 x64 Redistributable and
@@ -75,6 +80,15 @@ tokens. Context/GPU allocation failures remain separate. Changed module/model/
 template identities can require a ONE-TIME FRESH PREFIX CACHE BUILD; checks
 are never bypassed. No 80 GB snapshot stress test is claimed. The old 12 GB
 file and shared 34.36 GB limits are historical. See docs/ssd-streaming.md.
+The runtime's source archive is stored in user-data/memory-archive (or the
+Msty Setup-Msty-configured path), separate from per-model KV snapshots. The
+default hard quota is 20 GB per profile and archive writes preserve 20 GB of
+physical free SSD space. Eligible chats are archived before compaction; the
+runtime compacts at 85% of the selected model's effective context, or earlier
+when the requested output allowance no longer fits. Originals are retained
+with source IDs and integrity hashes. Text rewritten by compaction is evaluated
+again after restoring the longest compatible causal checkpoint.
+
 The exact command is saved in user-data/last-launch-arguments.json. A scoped
 runtime-only environment snapshot is in last-launch-environment.json. These
 contain no API tokens; paths remain private to this local installation.

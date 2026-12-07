@@ -317,6 +317,8 @@ export interface ApiChatCompletionRequest {
 		tool_calls?: ApiChatCompletionToolCall[];
 		tool_call_id?: string;
 	}>;
+	/** Internal query used by the shared runtime when retrieving archived evidence for compaction. */
+	memory_search_query?: string;
 	stream?: boolean;
 	model?: string;
 	return_progress?: boolean;
