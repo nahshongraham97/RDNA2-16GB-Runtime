@@ -4,7 +4,7 @@ Windows HIP runtime and automatic SSD prefix caching for compatible 16 GB RDNA 2
 
 The v0.1.8 cache-lifecycle measurements remain documented as historical results. The v0.1.9 Q8 chart below records three direct 500K Q8 load/inference passes and three separately scoped workload checks. Msty proprietary app files, private prompts/tool schemas, model weights and cache payloads are excluded.
 
-Download the [v0.1.9 Windows HIP release](https://github.com/nahshongraham97/RDNA2-16GB-Runtime/releases/tag/v0.1.9-HIP-Runtime) and run **Start-RDNA2.cmd**. Optional **Setup-Msty.cmd** installs the supported Msty chat identity, MCP tool guard and model-selection auto-load patch; Python 3.10+ is required only for the tool guard. [Release notes](docs/releases/v0.1.9-windows-hip.md) · [App guides](docs/app-integration.md) · [Build instructions](docs/build-windows-hip.md).
+Download the [v0.1.9 Windows HIP release](https://github.com/nahshongraham97/RDNA2-16GB-Runtime/releases/tag/v0.1.9-HIP-Runtime) and run **Start-RDNA2.cmd**. Optional **Setup-Msty.cmd** installs the supported Msty chat identity, MCP tool guard and model-selection auto-load patch; Python 3.10+ is required only for the tool guard. [Release notes](docs/releases/v0.1.9-windows-hip.md) · [App guides](docs/app-integration.md) · [Build instructions](docs/build-windows-hip.md). Known issue: The official Msty build may not be recognized as installed. fixing in the next version.
 
 [Bar chart PNG](benchmarks/rx6800xt/runtime-performance-report.png) | [Bar chart SVG](benchmarks/rx6800xt/runtime-performance-report.svg) | [PNG report](benchmarks/rx6800xt/rolling-response-ttft.png) · [SVG report](benchmarks/rx6800xt/rolling-response-ttft.svg) · [Measured JSON](benchmarks/rx6800xt/rolling-response-ttft.json)
 
