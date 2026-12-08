@@ -57,7 +57,7 @@ jobs:
           $output = Join-Path $env:RUNNER_TEMP 'rdna2-v0.2.2-output'
           $commit = (git rev-parse HEAD).Trim()
           & "$env:GITHUB_WORKSPACE\packaging\windows\Create-PortableRelease.ps1" -InputPackage $env:RDNA2_BASE_PACKAGE -OutputDirectory $output -SourceCommit $commit -ReleaseId $env:RELEASE_TAG
-          if ($LASTEXITCODE -ne 0) { throw 'Curated package creation failed.' }
+          if (-not $?) { throw 'Curated package creation failed.' }
           "RDNA2_RELEASE_OUTPUT=$output" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Verify launcher, preset catalog and package contents
@@ -66,7 +66,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $testWork = Join-Path $env:RUNNER_TEMP 'rdna2-v0.2.2-launcher-test'
           & "$env:GITHUB_WORKSPACE\packaging\windows\tests\Test-Launcher.ps1" -WorkDirectory $testWork
-          if ($LASTEXITCODE -ne 0) { throw 'Portable launcher validation failed.' }
+          if (-not $?) { throw 'Portable launcher validation failed.' }
           node scripts/msty/test-model-selection-autoload-source.cjs
           if ($LASTEXITCODE -ne 0) { throw 'Msty model-selection patcher validation failed.' }
           $zipPath = Join-Path $env:RDNA2_RELEASE_OUTPUT 'RDNA2-16GB-Windows-HIP-gfx1030-v0.2.2.zip'
