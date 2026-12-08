@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: MIT
 param([string]$WorkDirectory)
 $ErrorActionPreference='Stop';$root=Split-Path -Parent $PSScriptRoot
-$self=[Diagnostics.Process]::GetCurrentProcess();$self.ProcessorAffinity=[IntPtr]255;$self.PriorityClass='BelowNormal';$self.Dispose()
+$self=[Diagnostics.Process]::GetCurrentProcess()
+try{$allowed=[long]$self.ProcessorAffinity.ToInt64();$limited=$allowed -band 255;if($limited -ne 0){$self.ProcessorAffinity=[IntPtr]::new($limited)}}catch{}
+try{$self.PriorityClass='BelowNormal'}catch{}
+$self.Dispose()
 if(!$WorkDirectory){throw 'Pass a writable temporary WorkDirectory outside the release archive.'}
 $work=[IO.Path]::GetFullPath($WorkDirectory);New-Item -ItemType Directory -Force -Path $work|Out-Null
 $env:TEMP=$work;$env:TMP=$work
