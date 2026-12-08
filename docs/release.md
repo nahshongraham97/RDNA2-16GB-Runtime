@@ -21,6 +21,42 @@ requested SHA and be reachable from `origin/main`, and the matching release
 branch must be an ancestor of that tag. Publication rechecks the source identity;
 packages and container metadata use the same resolved SHA.
 
+## Windows launcher/runtime identity
+
+Every Windows release must package `Start-RDNA2.cmd`, `Start-RDNA2.ps1`, the
+launcher helpers, `package-manifest.json`, `build-provenance.json`, and the
+matching `bin` directory together. The launcher resolves `bin/llama-server.exe`
+relative to its own package directory; it must not use a versioned absolute
+runtime path. Before opening the preset workflow, it verifies that the package
+release ID and source commit agree and that every packaged EXE/DLL under `bin`
+matches the package manifest. A missing or mismatched release binary stops
+startup with an error instead of silently loading an older build. Release
+archives are complete versioned bundles; do not overlay a new launcher onto an
+older `bin` directory.
+
+## Portable Windows archive contents
+
+The user-facing Windows ZIP is a curated runtime bundle, not a copy of the
+source checkout or benchmark workspace. Keep only the runtime `bin` DLLs/EXE,
+HIP `.kpack` data, `config/runtime-env.json`, `presets/models.json`, the static
+`webui`, the portable launcher and its helpers, the one-click `Setup-Msty.cmd`
+and required `scripts/msty` patcher files, required license notices, the short
+first-run README, and the package/provenance manifests. Do not put source
+documentation, benchmark reports/images, historical packages, test fixtures,
+or build-audit scratch files in the user ZIP. Those remain in the GitHub source
+repository and linked release notes. Create the Windows ZIP with
+`packaging/windows/Create-PortableRelease.ps1`; it rejects a mismatched base
+runtime, copies the allowlisted files, regenerates the package manifest, runs
+the package-identity/preset checks, and emits an external SHA-256 file.
+
+The fork's versioned Windows HIP bundle is published by
+`.github/workflows/portable-windows-release.yml`. That workflow reuses the
+owner-verified v0.2.1 runtime binaries, applies the current portable launcher,
+32-model preset catalog and Msty patcher, runs the launcher/catalog checks, and
+publishes only the curated ZIP and its SHA-256 alongside the linked report in
+the release body. `release-dispatch.yml` excludes `*-HIP-Runtime` tags so these
+fork packages do not enter the upstream multi-platform llama.cpp build matrix.
+
 ## Version
 
 The BeeLlama version is set by `LLAMA_VERSION_MAJOR`, `LLAMA_VERSION_MINOR`, and

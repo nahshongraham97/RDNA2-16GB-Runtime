@@ -23,6 +23,45 @@ function Get-Rdna2MemoryArchiveDirectory([string]$DataDirectory) {
  return [IO.Path]::GetFullPath((Join-Path ([IO.Path]::GetFullPath($DataDirectory)) 'memory-archive'))
 }
 
+function Test-Rdna2PackageRuntime([string]$Root) {
+ $rootPath=[IO.Path]::GetFullPath($Root)
+ $manifestPath=Join-Path $rootPath 'package-manifest.json'
+ $provenancePath=Join-Path $rootPath 'build-provenance.json'
+ $hasManifest=Test-Path -LiteralPath $manifestPath -PathType Leaf
+ $hasProvenance=Test-Path -LiteralPath $provenancePath -PathType Leaf
+ if(!$hasManifest -and !$hasProvenance){return [pscustomobject]@{verified=$false;release='unversioned-local-build';release_commit=''}}
+ if(!$hasManifest -or !$hasProvenance){throw 'Release package metadata is incomplete; refusing to launch a potentially stale or mixed runtime.'}
+ try{
+  $manifest=Get-Content -LiteralPath $manifestPath -Raw|ConvertFrom-Json
+  $provenance=Get-Content -LiteralPath $provenancePath -Raw|ConvertFrom-Json
+ }catch{throw ('Release package metadata could not be parsed: '+$_.Exception.Message)}
+ if($manifest.schema -ne 1 -or [string]::IsNullOrWhiteSpace([string]$manifest.release) -or
+    $provenance.release -ne $manifest.release -or
+    [string]$manifest.packaging_source_commit -notmatch '^[a-fA-F0-9]{40}$' -or
+    [string]$provenance.release_commit -notmatch '^[a-fA-F0-9]{40}$' -or
+    [string]$manifest.packaging_source_commit -ine [string]$provenance.release_commit){
+  throw 'Release package identity does not match build provenance; refusing to launch.'
+ }
+ $required=@('bin/llama-server.exe','bin/llama-server-impl.dll','bin/llama.dll','bin/ggml-base.dll','bin/ggml-hip.dll')
+ $nativeRows=@($manifest.files|Where-Object{([string]$_.path -match '^bin/[^/]+\.(exe|dll)$')})
+ foreach($relative in $required){
+  if(@($nativeRows|Where-Object{[string]$_.path -ceq $relative}).Count -ne 1){throw "Release package manifest is missing a unique runtime entry: $relative"}
+ }
+ foreach($entry in $nativeRows){
+  $relative=[string]$entry.path
+  if($relative -match '(^|/)\.\.?(/|$)' -or [string]$entry.sha256 -notmatch '^[a-fA-F0-9]{64}$' -or [long]$entry.bytes -lt 1){
+   throw "Invalid runtime entry in package manifest: $relative"
+  }
+  $nativePath=Join-Path $rootPath ($relative.Replace('/','\'))
+  if(!(Test-Path -LiteralPath $nativePath -PathType Leaf)){throw "Release runtime file is missing: $relative"}
+  $file=Get-Item -LiteralPath $nativePath
+  if([long]$file.Length -ne [long]$entry.bytes){throw "Release runtime size differs from its manifest: $relative"}
+  $hash=(Get-FileHash -LiteralPath $nativePath -Algorithm SHA256).Hash.ToLowerInvariant()
+  if($hash -cne ([string]$entry.sha256).ToLowerInvariant()){throw "Release runtime hash differs from its manifest: $relative"}
+ }
+ return [pscustomobject]@{verified=$true;release=[string]$manifest.release;release_commit=[string]$provenance.release_commit;native_file_count=$nativeRows.Count}
+}
+
 function ConvertTo-Rdna2Hashtable($Value) {
  if($null -eq $Value){return $null}
  if($Value -is [Collections.IDictionary]){$out=@{};foreach($key in $Value.Keys){$out[$key]=ConvertTo-Rdna2Hashtable $Value[$key]};return $out}
@@ -31,20 +70,23 @@ function ConvertTo-Rdna2Hashtable($Value) {
  return $Value
 }
 function Get-Rdna2Presets([string]$Root) {
- $catalog=Get-Content -LiteralPath (Join-Path $Root 'presets\six-models.json') -Raw|ConvertFrom-Json
- if(@($catalog.models).Count -ne 6){throw 'The package must contain exactly six reviewed presets.'}
- foreach($entry in $catalog.models){
-  if($entry.model_id -notmatch '(?i)Q8_0\.gguf$' -or $entry.ini.'cache-type-k' -ne 'q8_0' -or $entry.ini.'cache-type-v' -ne 'q8_0' -or
+ $catalog=Get-Content -LiteralPath (Join-Path $Root 'presets\models.json') -Raw|ConvertFrom-Json
+ $rows=@($catalog.models)
+ if($catalog.schema -ne 3 -or [int]$catalog.model_count -ne $rows.Count -or $rows.Count -lt 1){throw 'The package preset catalog is missing or has an unsupported schema.'}
+ $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+ foreach($entry in $rows){
+  if(!$seen.Add([string]$entry.model_id) -or $entry.model_id -notmatch '(?i)Q8_0' -or $entry.ini.'cache-type-k' -ne 'q8_0' -or $entry.ini.'cache-type-v' -ne 'q8_0' -or
      $entry.ini.temp -ne '0.4' -or $entry.request.temperature -ne 0.4 -or
      $entry.request.max_tokens -ne 32768 -or $entry.ini.threads -ne '8' -or
      $entry.ini.'threads-batch' -ne '8' -or $entry.ini.b -ne '512' -or
      $entry.ini.ub -ne '64' -or $entry.ini.'load-mode' -ne 'dio' -or
      $entry.ini.'ctx-checkpoints' -ne '32' -or $entry.ini.'checkpoint-min-step' -ne '8192' -or
-     [int]$entry.ini.c -notin @(262144,500000) -or [int]$entry.ini.'n-gpu-layers' -lt 0 -or
+     $entry.ini.'n-predict' -ne '32768' -or $entry.request.parallel_tool_calls -ne $false -or
+     [int]$entry.ini.c -notin @(131072,262144,500000) -or [int]$entry.ini.'n-gpu-layers' -lt 0 -or
      [int]$entry.ini.'n-gpu-layers' -gt 99){throw "Invalid Q8 release preset: $($entry.model_id)"}
   if([bool]$entry.vision -ne ($entry.ini.PSObject.Properties.Name -contains 'mmproj')){throw "Vision/projector mismatch: $($entry.model_id)"}
  }
- return @($catalog.models)
+ return $rows
 }
 function Get-Rdna2DisplayName([string]$Id) {
  if($Id -like 'empero-ai_Qwythos*'){return 'Qwythos v2 9B Q8_0'}
@@ -53,7 +95,7 @@ function Get-Rdna2DisplayName([string]$Id) {
  if($Id -like 'B1-9B*'){return 'B1 9B Q8_0'}
  if($Id -like 'DeepSeek-V4-Pro-Qwen3.5-9B-Tema_Q*'){return 'DeepSeek Tema_Q Abliterated 9B Q8_0'}
  if($Id -like 'DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED*'){return 'DeepSeek Uncensored Heretic 9B Q8_0'}
- return $Id
+ return [IO.Path]::GetFileNameWithoutExtension($Id)
 }
 function New-Rdna2Settings {return @{schema=2;lastPreset='';models=@{};limits=@{MaxSystemRamBytes=10000000000;MinFreeRamMiB=2048};GpuIndex='0';Port=8080}}
 function Read-Rdna2Settings([string]$File) {
@@ -111,7 +153,7 @@ function Set-Rdna2ModelPaths($Preset,$Settings,[switch]$ConsoleOnly,[switch]$Rep
  $id=$Preset.model_id;$paths=@{model='';projector='';template=''}
  if(!$Replace -and $Settings.models.ContainsKey($id)){$paths=$Settings.models[$id]}
  $needed=@(@{key='model';expected=$id;title='Choose model GGUF';template=$false})
- if($Preset.vision){$needed+=@{key='projector';expected=[IO.Path]::GetFileName(([string]$Preset.ini.mmproj).Replace('/','\'));title='Choose the matching Q8 vision projector';template=$false}}
+  if($Preset.vision){$needed+=@{key='projector';expected=[IO.Path]::GetFileName(([string]$Preset.ini.mmproj).Replace('/','\'));title='Choose the matching vision projector';template=$false}}
  if($Preset.ini.PSObject.Properties.Name -contains 'chat-template-file'){$needed+=@{key='template';expected='glm4-openai-tools.jinja';title='Choose the compatible GLM OpenAI-tools Jinja template';template=$true}}
  foreach($item in $needed){$ok=$false;try{Test-Rdna2File $paths[$item.key] $item.expected -Template:$item.template|Out-Null;$ok=$true}catch{};if(!$ok){Write-Host $item.expected;$chosen=Select-Rdna2File $item.title $item.expected -Template:$item.template -ConsoleOnly:$ConsoleOnly;if(!$chosen){throw 'Selection cancelled. Saved configuration was not changed.'};$paths[$item.key]=$chosen;Test-Rdna2File $chosen $item.expected -Template:$item.template|Out-Null}}
  Test-Rdna2ModelPaths $Preset $paths|Out-Null;$Settings.models[$id]=$paths;return $paths

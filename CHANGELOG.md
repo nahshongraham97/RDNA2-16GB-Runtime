@@ -1,5 +1,22 @@
 # Changelog
 
+## RDNA2 Windows HIP runtime v0.2.2
+
+- Replaced the stale six-entry Windows launcher catalog with 32 configured
+  per-model Q8_0 presets. All 32 models were loaded at their configured
+  settings; workload accuracy remains separately reported.
+- Updated the optional Msty model-selection patch so an older partially patched
+  app receives the durable archive-path handoff without duplicating its
+  existing selection hooks.
+- Published a curated Windows ZIP containing only the runtime, required HIP
+  kernel/dependency files, one-click launcher/setup, model preset catalog,
+  optional Msty patcher, required notices and identity manifests. Benchmark
+  reports, docs, historical bundles and tests remain in the source repository.
+- Added the v0.2.2 release report with the existing Q8 chart, rolling-cache
+  TTFT, headerless-client restart, compaction and oversized-document metrics.
+  Runtime binaries are carried forward from v0.2.1; this package update is not
+  a new GPU build or all-model workload qualification.
+
 ## v0.5.1
 
 - Updated the llama.cpp base to `918fe468d` and ggml to 1.1.1. Inherited changes include Inkling 2 and Inkling 2 Mini support with speculative drafting, indexed FlashAttention bias, `llama-quantize --target-size` and `--target-bpw`, and server prompt-cache fixes. `llama-perplexity` now honors `--chunks` with `--kl-divergence`.

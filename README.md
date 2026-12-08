@@ -2,9 +2,9 @@
 
 Windows HIP runtime and automatic SSD prefix caching for compatible 16 GB RDNA 2 GPUs, benchmarked on the RX 6800 XT with a Ryzen 7 7800X3D and 16 GB DDR5 RAM.
 
-The v0.2.0 release adds a durable source archive, context-aware retrieval, and automatic context compaction to the verified runtime. These are native server behaviors: the server creates its default SSD-cache policy and derives chat identity from the ordinary message transcript when the client supplies no identity headers. No Msty installation or adapter is required for the OpenAI-compatible Chat Completions path. App-specific setup remains optional. Existing Q8 presets and launcher settings are carried forward unchanged. The v0.1.8 cache-lifecycle and v0.1.9 Q8 measurements remain documented as historical results. Msty proprietary app files, private prompts/tool schemas, model weights and cache payloads are excluded.
+The v0.2.2 release refreshes the portable launcher with all **32 configured per-model presets** and a curated runtime-only ZIP. The owner reports that all 32 models were loaded at their configured settings; this is separate from the recorded workload-accuracy outcomes. Archive capture, context-aware retrieval, automatic context compaction and default SSD-cache policy creation are native server behaviors; the ordinary OpenAI-compatible Chat Completions path does not require Msty or an app adapter. The v0.1.8 cache-lifecycle and v0.1.9 Q8 measurements remain historical results. Msty proprietary app files, private prompts/tool schemas, model weights and cache payloads are excluded.
 
-Download the [v0.2.1 Windows HIP release](https://github.com/nahshongraham97/RDNA2-16GB-Runtime/releases/tag/v0.2.1-HIP-Runtime) and run **Start-RDNA2.cmd**. Optional **Setup-Msty.cmd** installs the Msty chat identity, MCP tool guard and model-selection auto-load patch; Python 3.10+ is required only for the tool guard. The native cache and archive do not require Msty or another app adapter. [v0.2.1 release notes](docs/releases/v0.2.1-windows-hip.md) · [App guides](docs/app-integration.md) · [Build instructions](docs/build-windows-hip.md).
+Download the [v0.2.2 Windows HIP release](https://github.com/nahshongraham97/RDNA2-16GB-Runtime/releases/tag/v0.2.2-HIP-Runtime) and run **Start-RDNA2.cmd**. Optional **Setup-Msty.cmd** installs the Msty chat identity, MCP tool guard and model-selection auto-load patch; Python 3.10+ is required only for the tool guard. The native cache and archive do not require Msty or another app adapter. [v0.2.2 release notes](docs/releases/v0.2.2-windows-hip.md) · [App guides](docs/app-integration.md) · [Build instructions](docs/build-windows-hip.md).
 
 ## Memory archive and automatic compaction
 
@@ -32,7 +32,7 @@ The runtime archives original conversation and tool events on disk, retrieves so
 
 ![All 30 measured response tables](benchmarks/rx6800xt/rolling-response-ttft.png)
 
-[Q8 long-context qualification chart (PNG)](benchmarks/rx6800xt/q8-qualification.png) | [Detailed metrics and workload outcomes](benchmarks/rx6800xt/q8-qualification.md) | [Source data (JSON)](benchmarks/rx6800xt/q8-qualification.json)
+[Q8 long-context qualification chart (PNG)](benchmarks/rx6800xt/q8-qualification.png) | [Vector chart (SVG)](benchmarks/rx6800xt/q8-qualification.svg) | [Detailed metrics and workload outcomes](benchmarks/rx6800xt/q8-qualification.md) | [Source data (JSON)](benchmarks/rx6800xt/q8-qualification.json)
 
 ![Q8 long-context qualification: three direct 500K passes and three separate workload smoke-test outcomes](benchmarks/rx6800xt/q8-qualification.png)
 
@@ -128,9 +128,27 @@ These recorded historical first requests reused zero tokens while snapshot const
 | Qwythos Heretic | 29,237 | 455.60 t/s | 117 | 73.40 t/s |
 | GLM Q4_K_S | 35,490 | 299.87 t/s | 12 | 21.39 t/s |
 
-## v0.1.9 Q8_0 presets
+## Current Windows model presets
 
-All six release presets use Q8_0 weights and q8_0/q8_0 KV, temperature 0.4, maximum output 32,768, batch 512, micro-batch 64, eight CPU/batch threads, `load-mode=dio`, and enabled SSD caching. The first three use their directly measured 500,000-context profiles. The other three use the reported 262,144-context global profile; their chart rows have separate workload-test scope.
+The Windows portable launcher now includes **32 configured per-model Q8_0
+profiles**, exported from the saved model settings in
+[`packaging/windows/presets/models.json`](packaging/windows/presets/models.json).
+One is configured at 131,072 context, 28 at 262,144, and three at 500,000.
+All use q8_0/q8_0 KV, temperature 0.4, eight CPU threads and 32,768 maximum
+output tokens. The catalog preserves each model's GPU-layer count and required
+projector filename. All 32 models were loaded at their configured settings.
+That load coverage does not imply that every model passed the same workload;
+the recorded accuracy outcomes remain separate.
+
+### Historical v0.1.9 six-model Q8 qualification sample
+
+This six-model table is the earlier benchmark sample, not the current portable
+launcher catalog. Those six presets used Q8_0 weights and q8_0/q8_0 KV,
+temperature 0.4, maximum output 32,768, batch 512, micro-batch 64, eight
+CPU/batch threads, `load-mode=dio`, and enabled SSD caching. The first three
+use directly measured 500,000-context profiles. The other three use the
+reported 262,144-context profile; their chart rows have separate workload-test
+scope.
 
 | Model | Weights | K / V | Preset context | NGL | Vision |
 |---|---|---|---:|---:|---|
@@ -254,7 +272,7 @@ First generated delta is the TTFT used above. First reasoning and first visible 
 
 ### Passed cache-function workload
 
-All six models completed the bounded rolling-cache sequence: **three user prompts and five actual API responses per model, 30 responses total**. The initial prompt requested one real filesystem read. The model received the real tool result and answered; a later user prompt checked the remembered fact in the live slot. An auxiliary chat-title request then ran. After the model worker was unloaded/reloaded, a third user prompt checked the saved fact again through SSD restore. The tested saved facts were correct and the cache survived that lifecycle.
+The six models in the earlier rolling-cache test completed the bounded sequence: **three user prompts and five actual API responses per model, 30 responses total**. The initial prompt requested one real filesystem read. The model received the real tool result and answered; a later user prompt checked the remembered fact in the live slot. An auxiliary chat-title request then ran. After the model worker was unloaded/reloaded, a third user prompt checked the saved fact again through SSD restore. The tested saved facts were correct and the cache survived that lifecycle.
 
 The main requests included the active persona, nine enabled skill catalogue entries and 123 offered tool definitions. **Offered definitions are not executed tool calls**: this sequence executed one filesystem read per model, rather than exercising every tool. The title response intentionally used its smaller auxiliary setup. Context was 750,000 requested / 750,080 allocated, with roughly 29k–36k input tokens populated, not a filled 750k prompt.
 

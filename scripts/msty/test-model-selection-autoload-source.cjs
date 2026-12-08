@@ -48,4 +48,13 @@ assert.match(first.source, /rdna2Locator\.archivePath/);
 assert.match(first.source, /installAndStartLlamaCppServiceOnce\(args\)/);
 try { new vm.Script(first.source); } catch (error) { console.error(first.source); throw error; }
 assert.equal(patchSource(first.source).alreadyPatched, true, 'patch is idempotent');
+const legacyServiceAnchor = SERVICE_START_ANCHOR.replace(
+  '  async installAndStartLlamaCppService(args) {\n',
+  '  async installAndStartLlamaCppService(args) {\n    // RDNA2_MSTY_SERVICE_START_SINGLEFLIGHT: existing older patch.\n'
+);
+const legacyService = source.replace(SERVICE_START_ANCHOR, legacyServiceAnchor);
+const upgradedLegacyService = patchSource(legacyService);
+assert.match(upgradedLegacyService.source, /RDNA2_MSTY_MEMORY_ARCHIVE_PATH/);
+assert.match(upgradedLegacyService.source, /process\.env\.LLAMA_MEMORY_ARCHIVE_DIR = rdna2Locator\.archivePath/);
+assert.equal(patchSource(upgradedLegacyService.source).alreadyPatched, true, 'partial older Msty patch upgrades idempotently');
 console.log(JSON.stringify({ passed: true, checks: 10, synthetic_source: true, Msty_process_env_configured: true }));

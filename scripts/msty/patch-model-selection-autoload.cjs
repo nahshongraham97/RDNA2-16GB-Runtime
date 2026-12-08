@@ -45,6 +45,20 @@ const SERVICE_START_MARKER = 'RDNA2_MSTY_SERVICE_START_SINGLEFLIGHT';
 const SERVICE_START_ANCHOR = '  async installAndStartLlamaCppService(args) {\n    const storedVariant = this.store.get(LLAMACPP_SERVICE_VARIANT_KEY);';
 const SERVICE_HEALTH_ANCHOR = '    const shouldForceInstall = args?.forceInstall || shouldReinstallForVariantChange;\n';
 const ARCHIVE_ENV_MARKER = 'RDNA2_MSTY_MEMORY_ARCHIVE_PATH';
+const ARCHIVE_ENV_SETUP = [
+  `    // ${ARCHIVE_ENV_MARKER}: pass the durable archive path to the managed runtime worker.`,
+  '    const rdna2AppData = process.env.APPDATA;',
+  '    if (rdna2AppData) {',
+  '      const rdna2LocatorPath = path__namespace.join(rdna2AppData, "MstyStudio", "rdna2-runtime.json");',
+  '      try {',
+  '        const rdna2Locator = JSON.parse((await fs__namespace$1.promises.readFile(rdna2LocatorPath, "utf-8")).replace(/^\\uFEFF/, ""));',
+  '        if (!rdna2Locator || typeof rdna2Locator.archivePath !== "string" || !path__namespace.isAbsolute(rdna2Locator.archivePath)) throw new Error("RDNA2 memory archive path is invalid");',
+  '        process.env.LLAMA_MEMORY_ARCHIVE_DIR = rdna2Locator.archivePath;',
+  '      } catch (rdna2Error) {',
+  '        if (!rdna2Error || rdna2Error.code !== "ENOENT") throw rdna2Error;',
+  '      }',
+  '    }'
+].join('\n');
 const MSTY_301_MAIN_MARKER = 'RDNA2_MSTY_301_SHARED_RUNTIME_MODEL_SELECTION';
 const MSTY_301_RENDERER_MARKER = 'RDNA2_MSTY_301_AUTOLOAD_ON_MODEL_SELECTION';
 const MSTY_301_CHANNEL = 'rdna2:msty:prepare-selected-model';
@@ -221,18 +235,7 @@ function patchSource(source) {
     output = output.replace(SERVICE_START_ANCHOR,
       '  async installAndStartLlamaCppService(args) {\n' +
       '    // ' + SERVICE_START_MARKER + ': autorun and explicit start share one startup operation.\n' +
-      '    // ' + ARCHIVE_ENV_MARKER + ': pass the durable archive path to the managed runtime worker.\n' +
-      '    const rdna2AppData = process.env.APPDATA;\n' +
-      '    if (rdna2AppData) {\n' +
-      '      const rdna2LocatorPath = path__namespace.join(rdna2AppData, "MstyStudio", "rdna2-runtime.json");\n' +
-      '      try {\n' +
-      '        const rdna2Locator = JSON.parse((await fs__namespace$1.promises.readFile(rdna2LocatorPath, "utf-8")).replace(/^\\uFEFF/, ""));\n' +
-      '        if (!rdna2Locator || typeof rdna2Locator.archivePath !== "string" || !path__namespace.isAbsolute(rdna2Locator.archivePath)) throw new Error("RDNA2 memory archive path is invalid");\n' +
-      '        process.env.LLAMA_MEMORY_ARCHIVE_DIR = rdna2Locator.archivePath;\n' +
-      '      } catch (rdna2Error) {\n' +
-      '        if (!rdna2Error || rdna2Error.code !== "ENOENT") throw rdna2Error;\n' +
-      '      }\n' +
-      '    }\n' +
+      ARCHIVE_ENV_SETUP + '\n' +
       '    if (this._rdna2InstallStartPromise != null) return this._rdna2InstallStartPromise;\n' +
       '    this._rdna2InstallStartPromise = this.installAndStartLlamaCppServiceOnce(args);\n' +
       '    try { return await this._rdna2InstallStartPromise; } finally { this._rdna2InstallStartPromise = void 0; }\n' +
@@ -247,12 +250,29 @@ function patchSource(source) {
       '    }\n');
     changed = true;
   }
+  if (!output.includes(ARCHIVE_ENV_MARKER)) {
+    const serviceStart = '  async installAndStartLlamaCppService(args) {\n';
+    if (count(output, serviceStart) !== 1) {
+      throw new Error('Unsupported Msty build: durable archive environment handoff did not match; app unchanged');
+    }
+    output = output.replace(serviceStart, serviceStart + ARCHIVE_ENV_SETUP + '\n');
+    changed = true;
+  } else if (!output.includes('process.env.LLAMA_MEMORY_ARCHIVE_DIR = rdna2Locator.archivePath;') ||
+             !output.includes('path__namespace.join(rdna2AppData, "MstyStudio", "rdna2-runtime.json")')) {
+    throw new Error('Existing Msty archive environment handoff is incomplete; app unchanged');
+  }
   return { source: output, alreadyPatched: !changed };
 }
 
 function patchRendererSource(source) {
   const marker = 'RDNA2_AUTOLOAD_ON_RESTORED_MODEL_SELECTION';
-  if (source.includes(marker)) return { source, alreadyPatched: true };
+  if (source.includes(marker)) {
+    if (!source.includes('_mstyPrepareSelection(C,_mstySequence)') ||
+        !source.includes('descriptiveProviderId==="llamacpp"&&h.value.modelInfo?.id')) {
+      throw new Error('Existing Msty model-selection adapter is incomplete; app unchanged');
+    }
+    return { source, alreadyPatched: true };
+  }
   // Msty 3.0.1 contains an unrelated legacy-shaped return sequence elsewhere
   // in the bundle. Select the adapter by its model-info store seam first.
   if (source.includes(MSTY_301_STORE_ANCHOR)) return patchMsty301RendererSource(source);

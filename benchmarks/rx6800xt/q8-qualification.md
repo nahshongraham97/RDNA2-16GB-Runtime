@@ -2,6 +2,8 @@
 
 ![Q8 long-context qualification chart](q8-qualification.png)
 
+[Vector chart (SVG)](q8-qualification.svg) · [Source data (JSON)](q8-qualification.json)
+
 This report captures three direct 500,000-context load and inference passes using Q8_0 weights and q8_0/q8_0 KV, plus three separate workload smoke-test results. “Three direct 500K passes” applies only to the first three rows. The other rows are not 500K passes, and the two Stage 1 failures are not represented as model-load failures.
 
 ## Test conditions

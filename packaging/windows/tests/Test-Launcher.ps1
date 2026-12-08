@@ -20,11 +20,22 @@ function Write-ModelFixture([string]$File,[bool]$NeedsTemplate) {
  }finally{$writer.Dispose()}
 }
 foreach($file in @('Start-RDNA2.ps1','RDNA2.Launcher.ps1','tests\Test-Launcher.ps1')){$tokens=$null;$errors=$null;[Management.Automation.Language.Parser]::ParseFile((Join-Path $root $file),[ref]$tokens,[ref]$errors)|Out-Null;Check ($errors.Count -eq 0) "syntax:$file"}
+$releaseFixture=Join-Path $work 'release-runtime-fixture';$releaseBin=Join-Path $releaseFixture 'bin';New-Item -ItemType Directory -Force -Path $releaseBin|Out-Null
+$runtimeNames=@('llama-server.exe','llama-server-impl.dll','llama.dll','ggml-base.dll','ggml-hip.dll');$runtimeRows=@()
+foreach($name in $runtimeNames){$path=Join-Path $releaseBin $name;$bytes=[Text.Encoding]::ASCII.GetBytes('fixture-'+$name);[IO.File]::WriteAllBytes($path,$bytes);$runtimeRows+=@{path='bin/'+$name;bytes=$bytes.Length;sha256=(Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()}}
+$releaseCommit='a'*40
+@{schema=1;release='v-test-launcher';packaging_source_commit=$releaseCommit;files=$runtimeRows}|ConvertTo-Json -Depth 6|Set-Content -LiteralPath (Join-Path $releaseFixture 'package-manifest.json') -Encoding UTF8
+@{release='v-test-launcher';release_commit=$releaseCommit}|ConvertTo-Json -Depth 4|Set-Content -LiteralPath (Join-Path $releaseFixture 'build-provenance.json') -Encoding UTF8
+$runtimeIdentity=Test-Rdna2PackageRuntime $releaseFixture;Check ($runtimeIdentity.verified -and $runtimeIdentity.release -eq 'v-test-launcher' -and $runtimeIdentity.native_file_count -eq 5) 'release launcher verifies its colocated runtime'
+[IO.File]::AppendAllText((Join-Path $releaseBin 'llama-server.exe'),'stale')
+Reject {Test-Rdna2PackageRuntime $releaseFixture} 'release launcher refuses stale/mixed runtime binary'
+Check (!(Test-Rdna2PackageRuntime $root).verified) 'development checkout without release manifests remains usable'
 Add-Type -Path (Join-Path $root 'RDNA2.Job.cs');Check ($null -ne ('RDNA2Portable.OwnedJob' -as [type])) 'owned job helper compiles without creating a job'
-$presets=@(Get-Rdna2Presets $root);Check ($presets.Count -eq 6) 'six Q8 presets';Check (@($presets|Where-Object vision).Count -eq 2) 'two vision presets'
+$presets=@(Get-Rdna2Presets $root);Check ($presets.Count -eq 32) 'all configured Q8 presets';Check (@($presets|Where-Object vision).Count -eq 22) 'configured vision presets'
 Check ((Get-Rdna2MemoryArchiveDirectory $work) -eq (Join-Path $work 'memory-archive')) 'persistent archive path is per package user-data directory'
-Check (@($presets|Where-Object {$_.ini.c -eq '500000'}).Count -eq 3) 'three direct 500K profiles'
-Check (@($presets|Where-Object {$_.ini.c -eq '262144'}).Count -eq 3) 'three 262144 workload profiles'
+Check (@($presets|Where-Object {$_.ini.c -eq '500000'}).Count -eq 3) 'three 500K configured profiles'
+Check (@($presets|Where-Object {$_.ini.c -eq '262144'}).Count -eq 28) 'twenty-eight 262144 configured profiles'
+Check (@($presets|Where-Object {$_.ini.c -eq '131072'}).Count -eq 1) 'one 131072 configured profile'
 Check (Test-Rdna2CacheModelId 'LocalModelExplorer-2026-12-05/01-Mellum-Q6_K/model-Q6_K.gguf') 'namespaced cache model ID'
 foreach($id in @('../model.gguf','/model.gguf','sub//model.gguf','sub/../model.gguf','sub/./model.gguf','sub/model.gguf/','C:model.gguf',"bad`nname")){Check (!(Test-Rdna2CacheModelId $id)) 'unsafe cache model ID'}
 $largeContextPreset=@{model_id='LocalModelExplorer-2026-12-05/04-Moon-Beam/model-Q8_0.gguf';ini=@{c=2350000;np=1;'cache-type-k'='q8_0';'cache-type-v'='q8_0';threads=8;'threads-batch'=8;'n-gpu-layers'=99;'flash-attn'='on';'load-mode'='dio'}}
@@ -53,7 +64,7 @@ foreach($preset in $presets){
  if($preset.model_id -like 'glm-*'){$old=$paths.template;$paths.template='';Reject {Test-Rdna2ModelPaths $preset $paths} 'missing GLM template refused';$paths.template=$old}
  $settings.models[$preset.model_id]=$paths
 }
-$file=Join-Path $work 'settings.json';Write-Rdna2Settings $file $settings;$loaded=Read-Rdna2Settings $file;Check ($loaded.models.Count -eq 6) 'local path persistence';Check ($loaded.limits.MinFreeRamMiB -eq 2048) 'limit persistence'
+$file=Join-Path $work 'settings.json';Write-Rdna2Settings $file $settings;$loaded=Read-Rdna2Settings $file;Check ($loaded.models.Count -eq 32) 'local path persistence';Check ($loaded.limits.MinFreeRamMiB -eq 2048) 'limit persistence'
 $legacyFile=Join-Path $work 'settings-v1.json';@{schema=1;lastPreset='';models=@{};limits=@{MaxSystemRamMiB=6144;MinFreeRamMiB=2048};GpuIndex='0';Port=8080}|ConvertTo-Json -Depth 8|Set-Content -LiteralPath $legacyFile -Encoding UTF8;$migrated=Read-Rdna2Settings $legacyFile;Check ($migrated.schema -eq 2 -and $migrated.limits.MaxSystemRamBytes -eq 10000000000) 'v1 default migrates to exact 10 GB';Check ((Get-Content $legacyFile -Raw|ConvertFrom-Json).schema -eq 2) 'versioned migration persists'
 $customLegacy=Join-Path $work 'settings-v1-custom.json';@{schema=1;lastPreset='';models=@{};limits=@{MaxSystemRamMiB=4096;MinFreeRamMiB=2048};GpuIndex='0';Port=8080}|ConvertTo-Json -Depth 8|Set-Content -LiteralPath $customLegacy -Encoding UTF8;$migratedCustom=Read-Rdna2Settings $customLegacy;Check ($migratedCustom.limits.MaxSystemRamBytes -eq (4096*1MB)) 'custom v1 limit preserved'
 Reject {ConvertTo-Rdna2Argument "bad`nargument"} 'argument control characters refused'
