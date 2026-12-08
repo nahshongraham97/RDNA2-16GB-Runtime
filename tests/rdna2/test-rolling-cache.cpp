@@ -14,7 +14,8 @@ int main(int argc,char **argv) {
   fs::create_directories(fs::u8path(argv[1]));
   const json first={{"role","user"},{"content","Read first nonce fixture for chat A"}};
   json a={{"messages",json::array({json{{"role","system"},{"content","Persona, nine skills and tools"}},first})}};
-  CHECK(rolling_kind(a).empty()); // initial request has no evaluated chat history
+  CHECK(rolling_kind(a).empty()); // no stable identity, despite being the first user request
+  CHECK(rolling_kind(a,"stable-chat-A")=="rolling_"+digest("chat-id:stable-chat-A")); // stable identity enables first-turn capture
   a["messages"].push_back({{"role","assistant"},{"tool_calls",json::array({json{{"id","read-a"},{"type","function"}}})}});
   a["messages"].push_back({{"role","tool"},{"tool_call_id","read-a"},{"content","NONCE_A"}});
   const auto kind_a=rolling_kind(a);
@@ -90,6 +91,13 @@ int main(int argc,char **argv) {
   CHECK(callbacks==before_budget);CHECK(read_json(ca.manifest)==current);CHECK(sha_file(current_file)==current_hash);
   CHECK(max_file_limit==80000000000ull);CHECK(process_ram_limit==10000000000ull);
   CHECK(ram_reserve==512ull*1024*1024);
+  const uint64_t admission_floor=ram_reserve+stream_workspace;
+  CHECK(!admit(1,admission_floor-1,0));
+  CHECK(admit(1,admission_floor,0));
+  CHECK(!admit(1,admission_floor,process_ram_limit-stream_workspace+1));
+  CHECK(admit(1,admission_floor,process_ram_limit-stream_workspace));
+  const auto detail=admission_detail(1,admission_floor-1,0);
+  CHECK(detail.find("available_ram_bytes=")!=std::string::npos);
   std::cout<<checked<<" rolling namespace/policy checks passed; no model or server loaded\n";
   return 0;
  }catch(const std::exception &error){std::cerr<<"FAIL after "<<checked<<": "<<error.what()<<"\n";return 1;}

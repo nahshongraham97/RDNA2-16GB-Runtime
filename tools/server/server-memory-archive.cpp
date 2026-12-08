@@ -6,10 +6,12 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cstdlib>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <sstream>
 #include <stdexcept>
@@ -84,6 +86,13 @@ std::string digest(const void * value, size_t size) {
 std::string now_ms() {
     const auto now = std::chrono::system_clock::now().time_since_epoch();
     return std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(now).count());
+}
+
+std::string anonymous_branch_nonce() {
+    static std::atomic<uint64_t> counter{0};
+    const auto thread = std::hash<std::thread::id>{}(std::this_thread::get_id());
+    return now_ms() + ":" + std::to_string(thread) + ":" +
+            std::to_string(counter.fetch_add(1, std::memory_order_relaxed));
 }
 
 bool valid_identity_part(const std::string & value, size_t max_bytes) {
@@ -675,6 +684,8 @@ identity archive::identity_from_request(const std::map<std::string, std::string>
         if (result.profile_id.empty()) result.profile_id = json_string(saved, "profile_id");
         if (result.conversation_id.empty()) result.conversation_id = json_string(saved, "conversation_id");
         if (result.branch_id.empty()) result.branch_id = json_string(saved, "branch_id");
+        result.transcript_scoped = saved.contains("transcript_scoped") &&
+                saved.at("transcript_scoped").is_boolean() && saved.at("transcript_scoped").get<bool>();
     }
     if (request.is_object() && request.contains("metadata") && request.at("metadata").is_object()) {
         const auto & meta = request.at("metadata");
@@ -694,6 +705,23 @@ identity archive::identity_from_request(const std::map<std::string, std::string>
     // clients. Prefer a stable transcript ID from metadata or the request
     // body so the durable archive follows a chat across model switches.
     if (result.conversation_id.empty()) result.conversation_id = header_value(headers, "x-conversation-id");
+    if (result.conversation_id.empty() && request.is_object() && request.contains("messages") && request.at("messages").is_array()) {
+        bool has_user_message = false;
+        for (const auto & message : request.at("messages")) {
+            if (message.is_object() && json_string(message, "role") == "user") {
+                has_user_message = true;
+                break;
+            }
+        }
+        if (has_user_message) {
+            // The identifier is a shared namespace, not an inferred chat ID.
+            // capture_messages separates conversations by exact transcript
+            // lineage and prevents ambiguous shorter prefixes from inheriting
+            // branch-specific derived records.
+            result.conversation_id = "anonymous-transcript-lineage-v1";
+            result.transcript_scoped = true;
+        }
+    }
     if (result.profile_id.empty()) result.profile_id = "default";
     if (result.branch_id.empty()) result.branch_id = "main";
     if (!valid_identity_part(result.profile_id, 512) || !valid_identity_part(result.conversation_id, 1024) || !valid_identity_part(result.branch_id, 512)) return {};
@@ -875,7 +903,10 @@ capture_result archive::capture_messages(const identity & id, const json & messa
             }
         }
         const bool is_compaction_projection = compaction_seq < hashes.size();
+        const bool ambiguous_anonymous_prefix = id.transcript_scoped && parent &&
+                common == hashes.size() && parent->events.size() > hashes.size();
         std::string fork_seed = parent_id + "\n" + std::to_string(common);
+        if (ambiguous_anonymous_prefix) fork_seed += "\nnew-anonymous-prefix:" + anonymous_branch_nonce();
         for (size_t i = common; i < hashes.size(); ++i) fork_seed += "\n" + hashes[i];
         std::string branch = common == 0 && !parent && id.branch_id == "main" ? "main" : "branch-" + digest(fork_seed).substr(0, 32);
         result.branch_id = branch;
@@ -897,7 +928,17 @@ capture_result archive::capture_messages(const identity & id, const json & messa
                 bind_text(copy.value, 3, parent_id);
                 sqlite3_bind_int64(copy.value, 4, static_cast<sqlite3_int64>(common));
                 if (sqlite3_step(copy.value) != SQLITE_DONE) throw std::runtime_error("memory archive branch prefix copy failed");
-                if (is_compaction_projection) {
+                if (ambiguous_anonymous_prefix) {
+                    // Copy only exact transcript events in the common prefix.
+                    // Derived notes/projections from the longer parent branch
+                    // are not evidence that this shorter anonymous transcript
+                    // belongs to the same chat.
+                    for (size_t i = 0; i < common && i < parent->events.size(); ++i) {
+                        link_branch_archive_event(db, id.conversation_id, branch,
+                                parent->events[i].source_id, i);
+                    }
+                    result.is_prefix_only = true;
+                } else if (is_compaction_projection) {
                     statement archive_list(db, "SELECT source_id FROM branch_archive_events WHERE conversation_id=?1 AND branch_id=?2");
                     bind_text(archive_list.value, 1, id.conversation_id);
                     bind_text(archive_list.value, 2, parent_id);
@@ -1092,6 +1133,42 @@ bool archive::get_auxiliary_event(
             linked = sqlite3_step(find.value) == SQLITE_ROW;
         }
         if (!linked) { source_id.clear(); return false; }
+        return get_json(id, branch_id, source_id, payload, error);
+    } catch (const std::exception & e) {
+        error = e.what();
+        source_id.clear();
+        return false;
+    }
+}
+
+bool archive::get_latest_auxiliary_event(
+        const identity & id,
+        const std::string & branch_id,
+        const std::string & kind,
+        json & payload,
+        std::string & source_id,
+        std::string & error) {
+    if (!id || !valid_identity_part(branch_id, 512) || !valid_identity_part(kind, 128)) {
+        error = "profile, conversation, branch and event kind are required";
+        return false;
+    }
+    try {
+        const auto profile = profile_dir(id);
+        if (!fs::is_regular_file(profile / "archive.sqlite")) return false;
+        {
+            sqlite_db db(profile / "archive.sqlite");
+            statement latest(db,
+                "SELECT e.source_id FROM events e JOIN branch_archive_events b ON b.source_id=e.source_id "
+                "WHERE b.conversation_id=?1 AND b.branch_id=?2 AND e.kind=?3 "
+                "ORDER BY b.visible_after_seq DESC,e.created_ms DESC,e.source_id DESC LIMIT 1");
+            bind_text(latest.value, 1, id.conversation_id);
+            bind_text(latest.value, 2, branch_id);
+            bind_text(latest.value, 3, kind);
+            if (sqlite3_step(latest.value) != SQLITE_ROW) return false;
+            const auto * value = sqlite3_column_text(latest.value, 0);
+            source_id = value ? reinterpret_cast<const char *>(value) : std::string();
+        }
+        if (source_id.empty()) return false;
         return get_json(id, branch_id, source_id, payload, error);
     } catch (const std::exception & e) {
         error = e.what();

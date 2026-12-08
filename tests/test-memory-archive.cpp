@@ -115,7 +115,9 @@ int main() {
             const auto anonymous = server_memory_archive::archive::identity_from_request({}, {
                 {"messages", json::array({{{"role", "user"}, {"content", "same first prompt"}}})}
             });
-            require(!anonymous, "the runtime inferred a durable conversation identity from prompt text");
+            require(anonymous && anonymous.transcript_scoped &&
+                    anonymous.conversation_id == "anonymous-transcript-lineage-v1",
+                    "an identityless OpenAI chat did not receive a transcript-lineage identity");
             const std::map<std::string, std::string> stable_header = {
                 {"X-Conversation-Id", "chat-stable::qwen-q8"},
                 {"X-Llama-Profile-Id", "msty-local"},
@@ -134,6 +136,59 @@ int main() {
         }
         {
             server_memory_archive::archive archive(root, 32 * 1024 * 1024, 0);
+            {
+                const server_memory_archive::identity anonymous_chat {
+                    "anonymous-profile", "anonymous-transcript-lineage-v1", "main", true
+                };
+                const json opening = json::array({
+                    {{"role", "system"}, {"content", "Shared system prefix"}},
+                    {{"role", "user"}, {"content", "Shared opening prompt"}},
+                });
+                const auto first = archive.capture_messages(anonymous_chat, opening);
+                require(first.enabled && first.error.empty() && first.branch_id == "main" && first.source_ids.size() == 2,
+                        "identityless first transcript was not captured");
+                std::string error;
+                std::string first_answer;
+                require(archive.append_event(anonymous_chat, first.branch_id, "assistant", "assistant_output", "unknown",
+                        {{"role", "assistant"}, {"content", "PRIVATE_ANSWER_FROM_CHAT_A"}}, first_answer, error),
+                        "identityless first answer was not archived");
+
+                // A new chat containing only the same opening transcript must
+                // fork at that exact prefix and must not inherit later answer
+                // or auxiliary records from the older branch.
+                const auto second = archive.capture_messages(anonymous_chat, opening);
+                require(second.enabled && second.error.empty() && second.is_prefix_only &&
+                        second.branch_id != first.branch_id && second.source_ids.size() == opening.size(),
+                        "ambiguous identityless shorter prefix did not fork safely");
+                error.clear();
+                const auto leaked = archive.search(anonymous_chat, second.branch_id,
+                        "PRIVATE_ANSWER_FROM_CHAT_A", {}, 8, error);
+                require(error.empty() && leaked.empty(), "identityless prefix branch exposed a later answer from another chat");
+                json payload;
+                error.clear();
+                require(!archive.get_json(anonymous_chat, second.branch_id, first_answer, payload, error),
+                        "identityless source lookup crossed a branch boundary");
+
+                std::string second_answer;
+                error.clear();
+                require(archive.append_event(anonymous_chat, second.branch_id, "assistant", "assistant_output", "unknown",
+                        {{"role", "assistant"}, {"content", "PRIVATE_ANSWER_FROM_CHAT_B"}}, second_answer, error),
+                        "identityless second answer was not archived");
+                json continuation = opening;
+                continuation.push_back({{"role", "assistant"}, {"content", "PRIVATE_ANSWER_FROM_CHAT_B"}});
+                continuation.push_back({{"role", "user"}, {"content", "Continue chat B"}});
+                const auto continued = archive.capture_messages(anonymous_chat, continuation);
+                require(continued.enabled && continued.error.empty() && continued.branch_id == second.branch_id,
+                        "identityless exact transcript continuation did not return to its branch");
+                error.clear();
+                const auto chat_a_only = archive.search(anonymous_chat, continued.branch_id,
+                        "PRIVATE_ANSWER_FROM_CHAT_A", {}, 8, error);
+                require(error.empty() && chat_a_only.empty(), "identityless continuation retrieved another branch's answer");
+                error.clear();
+                const auto chat_b_only = archive.search(anonymous_chat, continued.branch_id,
+                        "PRIVATE_ANSWER_FROM_CHAT_B", {}, 8, error);
+                require(error.empty() && !chat_b_only.empty(), "identityless continuation lost its own exact transcript history");
+            }
             const json messages = json::array({
                 {{"role", "user"}, {"content", "The invoice reference is INV-8712 and the caveat is net of tax."}},
                 {{"role", "assistant"}, {"content", "I will verify the invoice before calculating."}},

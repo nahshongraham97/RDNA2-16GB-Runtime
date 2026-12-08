@@ -2,17 +2,29 @@
 
 Windows HIP runtime and automatic SSD prefix caching for compatible 16 GB RDNA 2 GPUs, benchmarked on the RX 6800 XT with a Ryzen 7 7800X3D and 16 GB DDR5 RAM.
 
-The v0.2.0 release adds a durable source archive, context-aware retrieval, and automatic context compaction to the verified runtime. Existing Q8 presets and launcher settings are carried forward unchanged. The v0.1.8 cache-lifecycle and v0.1.9 Q8 measurements remain documented as historical results. Msty proprietary app files, private prompts/tool schemas, model weights and cache payloads are excluded.
+The v0.2.0 release adds a durable source archive, context-aware retrieval, and automatic context compaction to the verified runtime. These are native server behaviors: the server creates its default SSD-cache policy and derives chat identity from the ordinary message transcript when the client supplies no identity headers. No Msty installation or adapter is required for the OpenAI-compatible Chat Completions path. App-specific setup remains optional. Existing Q8 presets and launcher settings are carried forward unchanged. The v0.1.8 cache-lifecycle and v0.1.9 Q8 measurements remain documented as historical results. Msty proprietary app files, private prompts/tool schemas, model weights and cache payloads are excluded.
 
-Download the [v0.2.0 Windows HIP release](https://github.com/nahshongraham97/RDNA2-16GB-Runtime/releases/tag/v0.2.0-HIP-Runtime) and run **Start-RDNA2.cmd**. Optional **Setup-Msty.cmd** installs the supported Msty chat identity, MCP tool guard and model-selection auto-load patch; Python 3.10+ is required only for the tool guard. [v0.2.0 release notes](docs/releases/v0.2.0-windows-hip.md) · [App guides](docs/app-integration.md) · [Build instructions](docs/build-windows-hip.md).
+Download the [v0.2.1 Windows HIP release](https://github.com/nahshongraham97/RDNA2-16GB-Runtime/releases/tag/v0.2.1-HIP-Runtime) and run **Start-RDNA2.cmd**. Optional **Setup-Msty.cmd** installs the Msty chat identity, MCP tool guard and model-selection auto-load patch; Python 3.10+ is required only for the tool guard. The native cache and archive do not require Msty or another app adapter. [v0.2.1 release notes](docs/releases/v0.2.1-windows-hip.md) · [App guides](docs/app-integration.md) · [Build instructions](docs/build-windows-hip.md).
 
 ## Memory archive and automatic compaction
 
-The runtime archives original conversation and tool events on disk, retrieves source-linked evidence on demand, and compacts the active chat projection at the configured context threshold while retaining the stable setup prefix. The 262,144-context report records multi-cycle compaction, checkpoint restore and rolling snapshot measurements, along with the exact planted-fact recall result. Rewritten suffixes are re-evaluated after compaction; cached tokens are reused only where the saved prefix/checkpoint remains compatible.
+The runtime archives original conversation and tool events on disk, retrieves source-linked evidence on demand, and compacts the active chat projection at the configured context threshold while retaining the stable setup prefix. The 262,144-context report records multi-cycle compaction, checkpoint restore and rolling snapshot measurements, along with the exact planted-fact recall result. Focused live tests sent two documents that each exceeded a 32,768-token context and a 37,556-token tool result; the runtime chunked the documents, compacted the tool result, retained the originals in the archive, returned exact planted fields, and restored the document conversation's rolling snapshot after restart. A separate plain OpenAI Chat Completions smoke test used no app, conversation headers, or cache-policy overrides and restored 617 of 691 prompt tokens after a full server restart. Rewritten suffixes are re-evaluated after compaction; cached tokens are reused only where the saved prefix/checkpoint remains compatible.
 
 [Memory archive report (PNG)](benchmarks/rx6800xt/memory-archive-compaction.png) · [SVG](benchmarks/rx6800xt/memory-archive-compaction.svg) · [Measured data (JSON)](benchmarks/rx6800xt/memory-archive-compaction.json) · [Full report](benchmarks/rx6800xt/memory-archive-compaction.md)
 
 ![Memory archive and 262,144-context compaction report](benchmarks/rx6800xt/memory-archive-compaction.png)
+
+[Multiple over-context documents report (PNG)](benchmarks/rx6800xt/oversized-multidoc-2026-12-07.png) · [SVG](benchmarks/rx6800xt/oversized-multidoc-2026-12-07.svg) · [Document metrics](benchmarks/rx6800xt/oversized-multidoc-2026-12-07.json) · [Oversized tool-result metrics](benchmarks/rx6800xt/oversized-tool-result-2026-12-07.json)
+
+![Multiple documents larger than the context window: chunking, exact recall, and restart cache restore](benchmarks/rx6800xt/oversized-multidoc-2026-12-07.png)
+
+[Fresh-reboot rolling-cache report (PNG)](benchmarks/rx6800xt/rolling-cache-reboot-2026-12-07.png) · [SVG](benchmarks/rx6800xt/rolling-cache-reboot-2026-12-07.svg) · [Measured data](benchmarks/rx6800xt/rolling-cache-reboot-2026-12-07.json) · [Full report](benchmarks/rx6800xt/rolling-cache-reboot-2026-12-07.md)
+
+![Fresh-reboot rolling-cache and compaction validation](benchmarks/rx6800xt/rolling-cache-reboot-2026-12-07.png)
+
+[Headerless-client rolling-cache report (PNG)](benchmarks/rx6800xt/client-agnostic-cache-restart-2026-12-07.png) · [SVG](benchmarks/rx6800xt/client-agnostic-cache-restart-2026-12-07.svg) · [Measured data](benchmarks/rx6800xt/client-agnostic-cache-restart-2026-12-07.json) · [Full report](benchmarks/rx6800xt/client-agnostic-cache-restart-2026-12-07.md)
+
+![Headerless OpenAI-compatible client restoring its rolling cache after restart](benchmarks/rx6800xt/client-agnostic-cache-restart-2026-12-07.png)
 
 [Bar chart PNG](benchmarks/rx6800xt/runtime-performance-report.png) | [Bar chart SVG](benchmarks/rx6800xt/runtime-performance-report.svg) | [PNG report](benchmarks/rx6800xt/rolling-response-ttft.png) · [SVG report](benchmarks/rx6800xt/rolling-response-ttft.svg) · [Measured JSON](benchmarks/rx6800xt/rolling-response-ttft.json)
 

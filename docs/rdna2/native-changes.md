@@ -18,7 +18,7 @@ The historical export notes below are retained verbatim. Their D:-only path rest
 
 This update adds q4_0 V support to the existing bounded standard adapter and separately compiled q4_0/q4_0 vector decode, plus independent per-model/conversation rolling snapshots through the last stable input prompt part, with input-minus-one fallback. The stable setup remains separate; a tiny different-schema title request cannot replace a valid larger working snapshot. Client namespace hints never replace causal token-prefix or identity/integrity checks. [New Q4 metrics, capture boundaries and validation status](../q4-and-rolling-cache.md).
 
-New standalone fixture sources are `test-q4-window-gpu.cpp` (32 independent FP64-golden kernel cases) and `test-rolling-cache.cpp` (67 small namespace/policy checks). The rolling fixture accepts a caller-selected scratch directory on any Windows drive. These tests do not imply full750k context quality or a measured 12 GB restore.
+New standalone fixture sources are test-q4-window-gpu.cpp (32 independent FP64-golden kernel cases), test-rolling-cache.cpp (71 namespace/policy checks), and test-rolling-common-json.cpp (28 checks against the actual wrapper). The [fresh-reboot report](../../benchmarks/rx6800xt/rolling-cache-reboot-2026-12-07.md) records the local server restart test. The rolling fixture accepts a caller-selected scratch directory on any Windows drive. These tests do not imply full 750k context quality or a measured 12 GB restore.
 
 ## Historical export notes (retained)
 
@@ -29,11 +29,11 @@ commit `6e10ebe3a87e712911b7c9e0f9f36d7abd2a3552`.
 The existing upstream MIT license and copyright notice are preserved in `LICENSE`.
 
 The twelve production changes are already applied directly to this source tree.
-The [reviewed production patch](../../patches/rdna2-reviewed-runtime.patch) is
-retained for audit and applies to the pinned base or pre-publication fork HEAD
-`56969cd28d56a8a903f9d571a1d6fec66c1ddc0d`. That HEAD contains only subsequent
-CI/test-maintenance changes outside these production files. Do not apply the
-patch again on this branch or replace upstream CMake files wholesale.
+The standalone patch artifact cited in earlier export notes is not included in
+this repository. Review the applied [server request changes](../../tools/server/server-context.cpp)
+and [automatic SSD implementation](../../tools/server/server-auto-ssd.h) here.
+Do not reapply an external patch on this branch or replace upstream CMake files
+wholesale.
 
 ## Included changes
 
@@ -66,9 +66,9 @@ patch again on this branch or replace upstream CMake files wholesale.
 - Native cold-model readiness retirement and strict compatibility admission for
   the original seven-model policy or the retained six-model policy.
 
-## Deliberately retained local-integration constraints
+## Historical local-integration constraints (superseded)
 
-The deployed native automatic-cache code is **not generalized** in this export:
+The following paragraphs document the earlier deployed export and are retained as historical scope. They are superseded for the current native server by the 2026-12-07 runtime-default-policy and anonymous-transcript implementation described in [the current SSD scope](../auto-ssd-limitations.md) and [memory archive status](../memory-archive-adapter-status.md):
 
 - It is Windows-specific and restricts owned automatic cache locations to `D:`.
 - `server-auto-ssd.h` and `server-auto-ssd-readiness.h` enforce reviewed exact
@@ -104,11 +104,12 @@ the source hashes and the four locally deployed module hashes for provenance,
 not as a binary distribution or a reproducible-build guarantee.
 
 Eight sanitized C++/CPU test sources plus a synthetic-data generator are under
-[`tests/rdna2/`](../../tests/rdna2/). Attention-only timing instrumentation is
-already applied to `tests/test-kvarn.cpp` and is required by
-`test-kvarn-rdna2-window.cpp`. The [test-only patch](../../patches/rdna2-test-kvarn-timing.patch)
-is retained for source review; do not apply it again on this branch. It does not
-change the runtime. The local out-of-tree CMake include was excluded.
+[`tests/rdna2/`](../../tests/rdna2/). Attention-only timing instrumentation is already applied to the
+[KVarN test source](../../tests/test-kvarn.cpp) and is required by the
+[RDNA2 window fixture](../../tests/rdna2/test-kvarn-rdna2-window.cpp). The
+standalone test-only patch artifact cited in earlier export notes is not
+included here; inspect the checked-in sources instead. The timing instrumentation
+does not change the runtime. The local out-of-tree CMake include was excluded.
 
 The policy-count fixture creates synthetic tiny GGUF-header and module files in
 an explicit short D: test directory and writes `policy-six.json` and

@@ -17,6 +17,10 @@ struct identity {
     std::string profile_id;
     std::string conversation_id;
     std::string branch_id;
+    // Set only when a client supplied no durable chat ID. The archive then
+    // follows exact ordered transcript prefixes and isolates ambiguous shorter
+    // prefixes into a new branch instead of guessing that they are one chat.
+    bool transcript_scoped = false;
 
     explicit operator bool() const {
         return !profile_id.empty() && !conversation_id.empty() && !branch_id.empty();
@@ -86,6 +90,13 @@ public:
             const std::string & branch_id,
             const std::string & kind,
             const std::string & dedupe_key,
+            json & payload,
+            std::string & source_id,
+            std::string & error);
+    bool get_latest_auxiliary_event(
+            const identity & id,
+            const std::string & branch_id,
+            const std::string & kind,
             json & payload,
             std::string & source_id,
             std::string & error);

@@ -9,6 +9,7 @@ extern "C" {
 #include <cctype>
 #include <chrono>
 #include <cctype>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -43,8 +44,10 @@ inline bool disk_admit(uint64_t bytes,uint64_t available) {
 // the former 2.5 GiB reserve when the runtime is still within its 10 GB cap.
 constexpr uint64_t ram_reserve = 512ull*1024*1024;
 constexpr uint64_t legacy_ram_reserve = 2560ull*1024*1024;
-// Includes the 8 MiB transfer chunk, bounded I/O descriptors and token envelopes.
-constexpr uint64_t stream_workspace = 192ull*1024*1024;
+// Bound the actual restore workspace: 32 MiB transfer descriptors, 16 MiB
+// token envelope, 8 MiB transfer buffer, 1 MiB spool buffer, plus allocator
+// and parser headroom. Keep this separate from the 512 MiB emergency floor.
+constexpr uint64_t stream_workspace = 96ull*1024*1024;
 constexpr uint64_t max_token_envelope_bytes = 16ull*1024*1024;
 constexpr uint64_t process_ram_limit = 10000000000ull;
 constexpr size_t max_policy_entries = 256;
@@ -85,11 +88,57 @@ inline uint64_t process_ram() {
  return 0;
 #endif
 }
+inline fs::path default_policy_file(std::string &reason) {
+#if defined(_WIN32)
+ std::array<wchar_t,32768> local{};const DWORD n=GetEnvironmentVariableW(L"LOCALAPPDATA",local.data(),DWORD(local.size()));
+ fs::path base;
+ if(n>0 && n<local.size())base=fs::path(std::wstring(local.data(),n));
+ if(base.empty()) {
+  std::array<wchar_t,32768> user{};const DWORD u=GetEnvironmentVariableW(L"USERPROFILE",user.data(),DWORD(user.size()));
+  if(u>0 && u<user.size())base=fs::path(std::wstring(user.data(),u))/L"AppData"/L"Local";
+ }
+ if(base.empty()){reason="LOCALAPPDATA and USERPROFILE are unavailable";return {};}
+ try {
+  const auto root=cache_io_path(base/L"llama.cpp"/L"auto-ssd-cache");
+  const auto data=root/L"data";fs::create_directories(data);
+  const auto policy=root/L"policy.json";
+  const json initial={{"schema",policy_schema},{"prefix_mode",prefix_mode},
+      {"cache_dir",data.u8string()},{"max_file_bytes",max_file_limit},
+      {"max_model_bytes",max_model_limit},{"reserve_ram_bytes",ram_reserve},{"entries",json::array()}};
+  const auto bytes=initial.dump(2);
+  HANDLE file=CreateFileW(policy.c_str(),GENERIC_WRITE,FILE_SHARE_READ,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
+  if(file==INVALID_HANDLE_VALUE){if(GetLastError()==ERROR_FILE_EXISTS || GetLastError()==ERROR_ALREADY_EXISTS)return policy;throw std::runtime_error("could not create default SSD policy");}
+  DWORD written=0;const bool ok=WriteFile(file,bytes.data(),DWORD(bytes.size()),&written,nullptr)!=0 && written==bytes.size() && FlushFileBuffers(file)!=0;
+  CloseHandle(file);
+  if(!ok){DeleteFileW(policy.c_str());throw std::runtime_error("could not flush default SSD policy");}
+  reason.clear();return policy;
+ }catch(const std::exception &e){reason=e.what();return {};}
+#else
+ (void)reason;return {};
+#endif
+}
+inline std::string runtime_policy_path(std::string &reason) {
+ const char *configured=std::getenv("LLAMA_AUTO_SSD_CACHE_POLICY");
+ if(configured && *configured){reason.clear();return configured;}
+ // Backward compatibility for previously packaged launchers; the runtime
+ // itself no longer depends on an Msty-specific environment variable.
+ configured=std::getenv("MSTY_AUTO_SSD_CACHE_POLICY");
+ if(configured && *configured){reason.clear();return configured;}
+ return default_policy_file(reason).u8string();
+}
 inline const char * admission_reason(uint64_t bytes,uint64_t free_ram,uint64_t resident=0) {
  if(bytes==0 || bytes>max_file_limit)return "snapshot exceeds the 80 GB file limit or is empty";
  if(free_ram<stream_workspace+ram_reserve)return "bounded SSD workspace would violate the available-RAM reserve";
  if(resident>process_ram_limit-stream_workspace)return "bounded SSD workspace would exceed the process RAM allowance";
  return nullptr;
+}
+inline std::string admission_detail(uint64_t bytes,uint64_t free_ram,uint64_t resident=0) {
+ const auto *reason=admission_reason(bytes,free_ram,resident);if(!reason)return {};
+ return std::string(reason)+" (snapshot_bytes="+std::to_string(bytes)+
+  ", available_ram_bytes="+std::to_string(free_ram)+
+  ", required_available_ram_bytes="+std::to_string(ram_reserve+stream_workspace)+
+  ", process_working_set_bytes="+std::to_string(resident)+
+  ", process_allowance_bytes="+std::to_string(process_ram_limit-stream_workspace)+")";
 }
 inline bool admit(uint64_t bytes,uint64_t free_ram,uint64_t resident=0) { return admission_reason(bytes,free_ram,resident)==nullptr; }
 inline bool saved_size_matches(uint64_t wrote,uint64_t bytes,uint64_t estimated) { return wrote>0 && bytes==wrote && bytes<=estimated && bytes<=max_file_limit; }
@@ -232,10 +281,11 @@ inline bool allowed_kind(const std::string &k) {
 // A separate durable generation for each model/conversation. The namespace is
 // only a lookup hint; restore still validates the actual causal token prefix.
 // Never infer identity from prompt text: clients without a stable conversation
-// ID get ordinary exact-prefix reuse but no chat-specific rolling checkpoint.
+// ID, a stable chat identity can create the first rolling checkpoint as soon
+// as the first user request arrives. Never infer identity from prompt text.
 template<class Json> inline std::string rolling_kind(const Json &request,const std::string &chat_id={}) {
  if(!request.contains("messages") || !request.at("messages").is_array())return {};
- bool have_user=false,history=false;
+ bool have_user=false;
  for(const auto &message:request.at("messages")) {
   if(!message.is_object())continue;
   const auto role=message.value("role",std::string());
@@ -247,9 +297,8 @@ template<class Json> inline std::string rolling_kind(const Json &request,const s
    }
   }
   if(role=="user")have_user=true;
-  if(have_user && (role=="assistant" || role=="tool"))history=true;
  }
- if(!have_user || !history)return {};
+ if(!have_user)return {};
  std::string identity;
  if(!chat_id.empty() && chat_id.size()<=1024)identity="chat-id:"+chat_id;
  if(identity.empty() && request.contains("metadata") && request.at("metadata").is_object()) {
@@ -262,6 +311,7 @@ template<class Json> inline std::string rolling_kind(const Json &request,const s
   }
  }
  if(identity.empty())return {};
+ // Without a stable chat identity, only exact ordinary prompt-prefix reuse is available.
  return "rolling_"+digest(identity);
 }
 inline json read_json(const fs::path & p,size_t cap=1024*1024) { if(fs::file_size(p)>cap)throw std::runtime_error("JSON exceeds limit");std::ifstream f(p,std::ios::binary);if(!f)throw std::runtime_error("JSON unavailable");json j;f>>j;return j; }
@@ -381,7 +431,7 @@ struct policy {
  }
  bool cached_metadata(json &meta,std::string &reason,const std::string &tools="") {
   (void)tools; // Soft signature: unchanged causal prefixes remain reusable after tool edits.
-  try{meta=read_json(manifest);const auto h=meta.at("state_sha256").get<std::string>();const std::string name="auto-v3-"+model_slot+"-"+h+".bin";if(!hex64(h) || meta.at("model_id")!=model_id || meta.at("state_file")!=name)throw std::runtime_error("snapshot generation name mismatch");const auto owned=dir/name;const auto bytes=fs::file_size(owned);if(meta.at("schema")!=3 || meta.at("prefix_mode")!=prefix_mode || meta.at("kind")!=kind || meta.at("fingerprint")!=fingerprint || meta.at("tokens").get<uint64_t>()==0 || meta.at("tokens").get<uint64_t>()>max_prefix_count || meta.at("state_bytes")!=bytes || bytes>max_file)throw std::runtime_error("snapshot header mismatch");if(const auto refused=admission_reason(bytes,available_ram(),process_ram()))throw std::runtime_error(refused);if(sha_file(owned)!=h)throw std::runtime_error("snapshot hash mismatch");state=owned;return true;}catch(const std::exception&e){reason=e.what();return false;}
+  try{meta=read_json(manifest);const auto h=meta.at("state_sha256").get<std::string>();const std::string name="auto-v3-"+model_slot+"-"+h+".bin";if(!hex64(h) || meta.at("model_id")!=model_id || meta.at("state_file")!=name)throw std::runtime_error("snapshot generation name mismatch");const auto owned=dir/name;const auto bytes=fs::file_size(owned);if(meta.at("schema")!=3 || meta.at("prefix_mode")!=prefix_mode || meta.at("kind")!=kind || meta.at("fingerprint")!=fingerprint || meta.at("tokens").get<uint64_t>()==0 || meta.at("tokens").get<uint64_t>()>max_prefix_count || meta.at("state_bytes")!=bytes || bytes>max_file)throw std::runtime_error("snapshot header mismatch");const auto refusal=admission_detail(bytes,available_ram(),process_ram());if(!refusal.empty())throw std::runtime_error(refusal);if(sha_file(owned)!=h)throw std::runtime_error("snapshot hash mismatch");state=owned;return true;}catch(const std::exception&e){reason=e.what();return false;}
  }
  bool budget_model(uint64_t newbytes) const {
   uint64_t total=0;for(const auto &f:fs::directory_iterator(dir)){const auto n=f.path().filename().u8string();if(n.rfind("auto-v3-",0)==0 && f.path().extension()==".bin" && f.path()!=state){const auto size=f.file_size();if(size>max_model-total)return false;total+=size;}}return newbytes<=max_model-total;
@@ -394,7 +444,7 @@ struct policy {
   };
   if(!enabled || tokens==0 || tokens>max_prefix_count || !hex64(prefix) || !hex64(tools)){reason="save metadata refused";return false;}
   if(estimated>max_file){reason="snapshot exceeds this policy's per-file limit";return false;}
-  if(const auto refused=admission_reason(estimated,available_ram(),process_ram())){reason=refused;return false;}
+  if(const auto refusal=admission_detail(estimated,available_ram(),process_ram());!refusal.empty()){reason=refusal;return false;}
   lock owned(dir/"auto-v3.lock");if(!owned){reason="cache I/O busy";return false;}
   // Auxiliary requests (for example title generation without tools) must not
   // evict a larger complete setup belonging to the user's full tool schema.

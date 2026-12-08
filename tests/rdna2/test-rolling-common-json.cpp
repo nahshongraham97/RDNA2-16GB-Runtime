@@ -41,7 +41,7 @@ int main(int argc,char **argv) {
   CHECK(rolling_kind(metadata,"header-ID")=="rolling_"+server_auto_ssd::digest("chat-id:header-ID"));
   CHECK(rolling_kind(a,std::string(1025,'x')).empty());
   const auto initial=common_json::parse("{\"messages\":[{\"role\":\"system\",\"content\":\"setup\"},{\"role\":\"user\",\"content\":\"hi\"}]}");
-  CHECK(rolling_kind(initial).empty());CHECK(rolling_kind(initial,"stable-A").empty());
+  CHECK(rolling_kind(initial).empty());CHECK(rolling_kind(initial,"stable-A")==kind);
   const auto no_user=common_json::parse("{\"messages\":[{\"role\":\"assistant\",\"content\":\"title\"}]}");
   CHECK(rolling_kind(no_user).empty());
   const auto reordered=common_json::parse("{\"messages\":[{\"content\":\"same\",\"role\":\"user\"},{\"content\":\"answer\",\"role\":\"assistant\"}]}");
