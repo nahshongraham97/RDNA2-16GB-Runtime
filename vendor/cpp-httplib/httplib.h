@@ -8,8 +8,8 @@
 #ifndef CPPHTTPLIB_HTTPLIB_H
 #define CPPHTTPLIB_HTTPLIB_H
 
-#define CPPHTTPLIB_VERSION "0.68.0"
-#define CPPHTTPLIB_VERSION_NUM "0x004400"
+#define CPPHTTPLIB_VERSION "0.70.0"
+#define CPPHTTPLIB_VERSION_NUM "0x004600"
 
 #ifdef _WIN32
 #if defined(_WIN32_WINNT) && _WIN32_WINNT < 0x0A00
@@ -125,6 +125,10 @@
 
 #ifndef CPPHTTPLIB_HEADER_MAX_LENGTH
 #define CPPHTTPLIB_HEADER_MAX_LENGTH 8192
+#endif
+
+#ifndef CPPHTTPLIB_RESPONSE_HEADER_MAX_LENGTH
+#define CPPHTTPLIB_RESPONSE_HEADER_MAX_LENGTH 32768
 #endif
 
 #ifndef CPPHTTPLIB_HEADER_MAX_COUNT
@@ -243,6 +247,8 @@ static_assert(CPPHTTPLIB_REQUEST_URI_MAX_LENGTH > 0,
               "CPPHTTPLIB_REQUEST_URI_MAX_LENGTH must be positive");
 static_assert(CPPHTTPLIB_HEADER_MAX_LENGTH > 0,
               "CPPHTTPLIB_HEADER_MAX_LENGTH must be positive");
+static_assert(CPPHTTPLIB_RESPONSE_HEADER_MAX_LENGTH > 0,
+              "CPPHTTPLIB_RESPONSE_HEADER_MAX_LENGTH must be positive");
 static_assert(CPPHTTPLIB_HEADER_MAX_COUNT > 0,
               "CPPHTTPLIB_HEADER_MAX_COUNT must be positive");
 static_assert(CPPHTTPLIB_MAX_LINE_LENGTH > 0,
@@ -563,6 +569,13 @@ using socket_t = int;
 #endif
 #if MBEDTLS_VERSION_MAJOR >= 3
 #define CPPHTTPLIB_MBEDTLS_V3
+#endif
+
+// SSLServer (and SSLClients on several threads) use Mbed TLS concurrently.
+#if !defined(MBEDTLS_THREADING_C) &&                                           \
+    !defined(CPPHTTPLIB_MBEDTLS_SINGLE_THREADED)
+#error                                                                         \
+    "Mbed TLS must be built with MBEDTLS_THREADING_C. Define CPPHTTPLIB_MBEDTLS_SINGLE_THREADED if it is only ever used from one thread."
 #endif
 
 #endif // CPPHTTPLIB_MBEDTLS_SUPPORT
@@ -3885,7 +3898,7 @@ struct FileStat {
 
 private:
 #if defined(_WIN32)
-  struct _stat st_;
+  struct _stat64 st_;
 #else
   struct stat st_;
 #endif
@@ -4174,6 +4187,10 @@ public:
 
 private:
   bool is_valid_ = false;
+  // RFC 1952 2.2: a gzip body is a series of members. After one ends, the next
+  // starts with ID1 ID2, and anything else is ignored.
+  enum class State { Inflating, MemberEnded, SawId1, Ignoring };
+  State state_ = State::Inflating;
   z_stream strm_;
 };
 #endif

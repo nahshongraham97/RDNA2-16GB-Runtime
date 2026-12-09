@@ -933,6 +933,7 @@ extern "C" {
             struct ggml_tensor  * a);
 
     // argmax along rows
+    // note: on ties the returned index is implementation-dependent
     GGML_API struct ggml_tensor * ggml_argmax(
             struct ggml_context * ctx,
             struct ggml_tensor  * a);
@@ -1364,15 +1365,16 @@ extern "C" {
             struct ggml_tensor  * a,
             struct ggml_tensor  * b);
 
-    // scale_weight is F32, either a scalar or one value per output channel.
-    // scale_activations is an optional F32 scalar for activation quantization.
-    // Divide activations by the scale before quantization, then multiply the matmul result by the scale.
+    // matrix multiplication with optional quantization scales
+    // scale_a is F32, either a scalar or one value per output channel.
+    // scale_b is an optional F32 scalar, the quantization scale of b.
+    // Divide b by the scale before quantization, then multiply the matmul result by the scale.
     GGML_API struct ggml_tensor * ggml_mul_mat_ext(
             struct ggml_context * ctx,
             struct ggml_tensor  * a,
             struct ggml_tensor  * b,
-            struct ggml_tensor  * scale_weight,
-            struct ggml_tensor  * scale_activations);
+            struct ggml_tensor  * scale_a,
+            struct ggml_tensor  * scale_b);
 
     // change the hint of a matrix multiplication
     GGML_API void ggml_mul_mat_set_hint(
@@ -1387,15 +1389,16 @@ extern "C" {
             struct ggml_tensor  * b,
             struct ggml_tensor  * ids);
 
-    // scale_weight:      [1], [n_as] or [n_out, n_as], selected by ids
-    // scale_activations: [1] or [n_as], selected by ids
+    // indirect matrix multiplication with optional quantization scales
+    // scale_as: F32, [1], [n_as] or [n_out, n_as], selected by ids
+    // scale_b:  F32, [1] or [n_as], selected by ids
     GGML_API struct ggml_tensor * ggml_mul_mat_id_ext(
             struct ggml_context * ctx,
             struct ggml_tensor  * as,
             struct ggml_tensor  * b,
             struct ggml_tensor  * ids,
-            struct ggml_tensor  * scale_weight,
-            struct ggml_tensor  * scale_activations);
+            struct ggml_tensor  * scale_as,
+            struct ggml_tensor  * scale_b);
 
     // A: m columns, n rows,
     // B: p columns, n rows,
@@ -2376,65 +2379,32 @@ extern "C" {
             struct ggml_tensor * a,
             int32_t              n_kv_max);
 
-    GGML_API void ggml_flash_attn_ext_add_sinks(
+    GGML_API void ggml_flash_attn_ext_set_sinks(
             struct ggml_tensor * a,
             struct ggml_tensor * sinks);
 
-    // Attach per-sequence exact-KV arenas to an existing body FlashAttention
-    // operation. query_order packs caller queries in sequence-major order and
-    // run_desc records { arena, packed start, query count, consecutive run }.
-    // Backends compute both partials privately and publish one normalized dst.
-    GGML_API void ggml_flash_attn_ext_add_kv_tail(
+    GGML_DEPRECATED(GGML_API void ggml_flash_attn_ext_add_sinks(
             struct ggml_tensor * a,
-            struct ggml_tensor * k_tail,
-            struct ggml_tensor * v_tail,
-            struct ggml_tensor * mask_tail,
-            struct ggml_tensor * query_order,
-            struct ggml_tensor * run_desc);
+            struct ggml_tensor * sinks),
+            "use ggml_flash_attn_ext_set_sinks instead");
 
-    // Declare that the attached exact tail is the complete attention source.
-    // Backends may skip the masked dummy body and execute the packed exact
-    // source as one ordinary FlashAttention pass.
-    GGML_API void ggml_flash_attn_ext_set_kv_tail_bodyless(
-            struct ggml_tensor * a);
-
-    // Set the logical persistent-history boundary for segmented exact tails.
-    // The physical tensor may include backend execution padding beyond it.
-    GGML_API void ggml_flash_attn_ext_set_kv_tail_history_slots(
+    // Add bias[bias_idxs[key, query], head, query] to the mask, in F32.
+    // The bias is added after the KQ scaling.
+    // Queries from all streams are flattened in stream order. Indices must be in [0, bias->ne[0]).
+    // If bias_idxs is NULL, bias is a dense K*Q bias with shape [n_kv, n_batch, n_head_kv, n_stream].
+    GGML_API void ggml_flash_attn_ext_set_bias(
             struct ggml_tensor * a,
-            int32_t              history_slots);
+            struct ggml_tensor * bias,
+            struct ggml_tensor * bias_idxs);
 
-    GGML_API struct ggml_tensor * ggml_kv_tail_attention_merge(
-            struct ggml_context * ctx,
-            struct ggml_tensor  * body_attn,
-            struct ggml_tensor  * k_tail,
-            struct ggml_tensor  * v_tail,
-            struct ggml_tensor  * mask_tail,
-            struct ggml_tensor  * query_order,
-            struct ggml_tensor  * run_desc);
+    GGML_DEPRECATED(GGML_API bool ggml_flash_attn_ext_has_indexed_bias(const struct ggml_tensor * a),
+            "use ggml_flash_attn_ext_bias_is_indexed instead");
 
-    // Attach a compact exact source without materializing history and current
-    // rows into one tensor. Tail indices address history first and then the
-    // graph-local current rows.
-    GGML_API struct ggml_tensor * ggml_kv_tail_attention_merge_segmented(
-            struct ggml_context * ctx,
-            struct ggml_tensor  * body_attn,
-            struct ggml_tensor  * k_history,
-            struct ggml_tensor  * v_history,
-            struct ggml_tensor  * k_current,
-            struct ggml_tensor  * v_current,
-            struct ggml_tensor  * mask_tail,
-            struct ggml_tensor  * query_order,
-            struct ggml_tensor  * run_desc);
-    GGML_API bool ggml_flash_attn_ext_has_indexed_bias(const struct ggml_tensor * a);
-
-    // Add table[indices[key, query], head, query] to the mask, in F32.
-    // Queries from all streams are flattened in stream order. Indices must be in [0, table->ne[0]).
-    // Indexed bias and attached exact K/V tails use the same sources and cannot be combined.
-    GGML_API void ggml_flash_attn_ext_add_indexed_bias(
+    GGML_DEPRECATED(GGML_API void ggml_flash_attn_ext_add_indexed_bias(
             struct ggml_tensor * a,
-            struct ggml_tensor * table,
-            struct ggml_tensor * indices);
+            struct ggml_tensor * bias,
+            struct ggml_tensor * bias_idxs),
+            "use ggml_flash_attn_ext_set_bias instead");
 
     // TODO: needs to be adapted to ggml_flash_attn_ext
     GGML_API struct ggml_tensor * ggml_flash_attn_back(
@@ -2799,6 +2769,17 @@ extern "C" {
             void                * userdata);
 
     typedef void (*ggml_custom_op_t)(struct ggml_tensor * dst, int ith, int nth, void * userdata);
+
+    // Internal ops
+    //
+    // With fun == NULL the node is an internal op: userdata must point to a null-terminated string that identifies
+    // an op implemented in the backends (e.g. "ggml_internal_saxpy"). The string must outlive the graph.
+    //
+    // Internal ops work like the regular ops: the CPU backend implements all of them, the other backends report
+    // the ones they implement in supports_op. They are not part of the API and can change or be removed at any time.
+
+#define GGML_INTERNAL_OP_PARAMS 8
+    // the params of an internal op are stored in the op_params of the node, starting at this index
 
     GGML_API struct ggml_tensor * ggml_custom_4d(
             struct ggml_context * ctx,

@@ -1213,7 +1213,7 @@ bool is_path_within_base(const std::string &resolved_path,
 FileStat::FileStat(const std::string &path) {
 #if defined(_WIN32)
   auto wpath = u8string_to_wstring(path.c_str());
-  ret_ = _wstat(wpath.c_str(), &st_);
+  ret_ = _wstat64(wpath.c_str(), &st_);
 #else
   ret_ = stat(path.c_str(), &st_);
 #endif
@@ -3638,6 +3638,8 @@ bool gzip_decompressor::decompress(const char *data, size_t data_length,
                                           Callback callback) {
   assert(is_valid_);
 
+  if (state_ == State::Ignoring) { return true; }
+
   auto ret = Z_OK;
 
   do {
@@ -3656,6 +3658,37 @@ bool gzip_decompressor::decompress(const char *data, size_t data_length,
       strm_.avail_out = static_cast<uInt>(buff.size());
       strm_.next_out = reinterpret_cast<Bytef *>(buff.data());
 
+      if (state_ != State::Inflating) {
+        static const Bytef id[] = {0x1f, 0x8b};
+        auto i = state_ == State::MemberEnded ? 0 : 1;
+        if (*strm_.next_in != id[i]) {
+          state_ = State::Ignoring;
+          return true;
+        }
+        strm_.next_in++;
+        strm_.avail_in--;
+        if (i == 0) {
+          state_ = State::SawId1;
+          continue;
+        }
+
+        // The ID bytes may have come split across calls, so feed them from id
+        inflateReset(&strm_);
+        auto next_in = strm_.next_in;
+        auto avail_in = strm_.avail_in;
+        strm_.next_in = const_cast<Bytef *>(id);
+        strm_.avail_in = sizeof(id);
+        ret = inflate(&strm_, Z_NO_FLUSH);
+        strm_.next_in = next_in;
+        strm_.avail_in = avail_in;
+        state_ = State::Inflating;
+        if (ret != Z_OK) {
+          inflateEnd(&strm_);
+          return false;
+        }
+        continue;
+      }
+
       ret = inflate(&strm_, Z_NO_FLUSH);
 
       assert(ret != Z_STREAM_ERROR);
@@ -3667,6 +3700,11 @@ bool gzip_decompressor::decompress(const char *data, size_t data_length,
 
       if (!callback(buff.data(), buff.size() - strm_.avail_out)) {
         return false;
+      }
+
+      if (ret == Z_STREAM_END) {
+        state_ = State::MemberEnded;
+        ret = Z_OK;
       }
     }
 
@@ -3979,7 +4017,8 @@ void erase_invalid_fields(Headers &headers) {
   }
 }
 
-bool read_headers(Stream &strm, Headers &headers) {
+bool read_headers(Stream &strm, Headers &headers,
+                         size_t max_field_length) {
   const auto bufsiz = 2048;
   char buf[bufsiz];
   stream_line_reader line_reader(strm, buf, bufsiz);
@@ -4004,7 +4043,7 @@ bool read_headers(Stream &strm, Headers &headers) {
 #endif
     }
 
-    if (line_reader.size() > CPPHTTPLIB_HEADER_MAX_LENGTH) { return false; }
+    if (line_reader.size() > max_field_length) { return false; }
 
     // Check header count limit
     if (header_count >= CPPHTTPLIB_HEADER_MAX_COUNT) { return false; }
@@ -4089,7 +4128,7 @@ bool read_response_head(Stream &strm, int &status, Headers &headers) {
   if (!parse_status_line(line_reader.ptr(), version, status, reason)) {
     return true;
   }
-  return read_headers(strm, headers);
+  return read_headers(strm, headers, CPPHTTPLIB_RESPONSE_HEADER_MAX_LENGTH);
 }
 
 bool
@@ -5264,14 +5303,17 @@ public:
 
               it = params.find("filename*");
               if (it != params.end()) {
-                // RFC 5987: only UTF-8 encoding is allowed
+                // RFC 8187: UTF-8'[language]'value-chars
                 const auto &val = it->second;
-                constexpr const char utf8_prefix[] = "UTF-8''";
+                constexpr const char utf8_prefix[] = "UTF-8'";
                 constexpr size_t prefix_len = str_len(utf8_prefix);
-                if (val.size() > prefix_len &&
-                    start_with_case_ignore(val, utf8_prefix)) {
+                const auto value_pos = start_with_case_ignore(val, utf8_prefix)
+                                           ? val.find('\'', prefix_len)
+                                           : std::string::npos;
+                if (value_pos != std::string::npos &&
+                    value_pos + 1 < val.size()) {
                   file_.filename = decode_path_component(
-                      val.substr(prefix_len)); // override...
+                      val.substr(value_pos + 1)); // override...
                 } else {
                   is_valid_ = false;
                   return false;
@@ -5749,7 +5791,7 @@ bool range_error(Request &req, Response &res) {
     ssize_t content_len = static_cast<ssize_t>(
         res.content_length_ ? res.content_length_ : res.body.size());
 
-    std::vector<std::pair<ssize_t, ssize_t>> processed_ranges;
+    Ranges satisfiable_ranges;
     size_t overwrapping_count = 0;
 
     // NOTE: The following Range check is based on '14.2. Range' in RFC 9110
@@ -5762,7 +5804,9 @@ bool range_error(Request &req, Response &res) {
       return true;
     }
 
-    for (auto &r : req.ranges) {
+    satisfiable_ranges.reserve(req.ranges.size());
+
+    for (auto r : req.ranges) {
       auto &first_pos = r.first;
       auto &last_pos = r.second;
 
@@ -5791,24 +5835,27 @@ bool range_error(Request &req, Response &res) {
         last_pos = content_len - 1;
       }
 
-      // Range must be within content length
+      // Skip an unsatisfiable range (RFC 9110 14.1.1)
       if (!(0 <= first_pos && first_pos <= last_pos &&
             last_pos <= content_len - 1)) {
-        return true;
+        continue;
       }
 
       // Request must not have more than two overlapping ranges
-      for (const auto &processed_range : processed_ranges) {
-        if (!(last_pos < processed_range.first ||
-              first_pos > processed_range.second)) {
+      for (const auto &prev : satisfiable_ranges) {
+        if (!(last_pos < prev.first || first_pos > prev.second)) {
           overwrapping_count++;
           if (overwrapping_count > 2) { return true; }
           break; // Only count once per range
         }
       }
 
-      processed_ranges.emplace_back(first_pos, last_pos);
+      satisfiable_ranges.push_back(r);
     }
+
+    // 416 only when no range is satisfiable (RFC 9110 15.5.17)
+    if (satisfiable_ranges.empty()) { return true; }
+    req.ranges = std::move(satisfiable_ranges);
 
     // After validation, coalesce overlapping ranges as per RFC 9110
     coalesce_ranges(req.ranges, static_cast<size_t>(content_len));
@@ -5984,75 +6031,6 @@ std::string escape_quoted_pairs(const std::string &s) {
     out += c;
   }
   return out;
-}
-
-// RFC 9110 Section 11.6.1 defines a challenge list as
-//   WWW-Authenticate = #challenge
-//   challenge        = auth-scheme [ 1*SP ( token68 / [ #auth-param ] ) ]
-//   auth-param       = token BWS "=" BWS ( token / quoted-string )
-// so a server may offer several schemes, each with its own comma-separated
-// auth-param list, in either order and either as separate field lines or
-// packed into one. Splitting on every comma would break apart a challenge's
-// own param list; splitting only on the first space would miss a Digest
-// challenge that isn't first. Split on commas that aren't inside a
-// quoted-string instead (split_unquoted), then track which scheme each
-// resulting segment belongs to: a segment whose text before "=" contains
-// whitespace (or that has no "=" at all) starts a new challenge named by its
-// leading token.
-bool parse_www_authenticate(const Response &res,
-                                   std::map<std::string, std::string> &auth,
-                                   bool is_proxy) {
-  auto auth_key = is_proxy ? "Proxy-Authenticate" : "WWW-Authenticate";
-  auto combined = get_combined_header_value(res.headers, auth_key);
-  if (combined.empty()) { return false; }
-
-  auto found_digest = false;
-  auto in_digest_challenge = false;
-  split_unquoted(
-      combined.data(), combined.data() + combined.size(), ',',
-      [&](const char *b, const char *e) {
-        std::string segment(b, e);
-        auto eq_pos = segment.find('=');
-        // BWS is allowed on both sides of "=", so the text naming the key (or,
-        // for the first segment of a challenge, "<scheme> <key>") must be
-        // trimmed before its boundaries are inspected.
-        auto key_part = trim_copy(
-            eq_pos == std::string::npos ? segment : segment.substr(0, eq_pos));
-        auto space_pos = key_part.find_last_of(" \t");
-        if (space_pos != std::string::npos || eq_pos == std::string::npos) {
-          // "<scheme>[ <key>]" starts a new challenge.
-          auto scheme_end =
-              space_pos == std::string::npos ? key_part.size() : space_pos;
-          // RFC 7616 Section 3.7: a server may offer more than one Digest
-          // challenge (e.g. SHA-256 and MD5); keep only the first so a nonce
-          // from one challenge is never paired with another's algorithm.
-          in_digest_challenge =
-              !found_digest &&
-              case_ignore::equal(key_part.substr(0, scheme_end), "Digest");
-          if (in_digest_challenge) { found_digest = true; }
-          if (space_pos == std::string::npos) {
-            // Bare scheme (or a token68), no auth-param on this segment.
-            return;
-          }
-          key_part = key_part.substr(space_pos + 1);
-        }
-
-        if (!in_digest_challenge) { return; }
-
-        auto val = trim_copy(segment.substr(eq_pos + 1));
-        auto unquoted = trim_double_quotes_copy(val);
-        if (unquoted.size() != val.size()) {
-          unquoted = unescape_quoted_pairs(unquoted);
-        }
-        auth[std::move(key_part)] = std::move(unquoted);
-      });
-
-  // RFC 7616 Section 3.3 requires realm and nonce on every Digest challenge;
-  // make_digest_authentication_header() dereferences both unconditionally, so
-  // a challenge missing either can't produce a usable Authorization header.
-  // Treat it the same as no Digest challenge at all.
-  return found_digest && auth.find("realm") != auth.end() &&
-         auth.find("nonce") != auth.end();
 }
 
 class ContentProviderAdapter {
@@ -6523,6 +6501,121 @@ bool process_client_socket_ssl(
   return callback(strm);
 }
 
+using DigestHash = std::string (*)(const std::string &);
+
+// The Digest algorithms the client implements, matched case-insensitively;
+// nullptr for any other.
+DigestHash digest_hash(const std::string &algorithm) {
+  if (case_ignore::equal(algorithm, "MD5")) { return detail::MD5; }
+  if (case_ignore::equal(algorithm, "SHA-256")) { return detail::SHA_256; }
+  if (case_ignore::equal(algorithm, "SHA-512")) { return detail::SHA_512; }
+  return nullptr;
+}
+
+// Picks auth over auth-int from the qop options a server offers, as curl does:
+// auth-int hashes req.body, which is empty when a content provider streams the
+// body. Empty when it offers neither.
+std::string select_digest_qop(const std::string &options) {
+  std::string qop;
+  split(options.data(), options.data() + options.size(), ',',
+        [&](const char *b, const char *e) {
+          std::string option(b, e);
+          if (case_ignore::equal(option, "auth")) {
+            qop = "auth";
+          } else if (qop.empty() && case_ignore::equal(option, "auth-int")) {
+            qop = "auth-int";
+          }
+        });
+  return qop;
+}
+
+// RFC 9110 Section 11.6.1 defines a challenge list as
+//   WWW-Authenticate = #challenge
+//   challenge        = auth-scheme [ 1*SP ( token68 / [ #auth-param ] ) ]
+//   auth-param       = token BWS "=" BWS ( token / quoted-string )
+// so a server may offer several schemes, each with its own comma-separated
+// auth-param list, in either order and either as separate field lines or
+// packed into one. Splitting on every comma would break apart a challenge's
+// own param list; splitting only on the first space would miss a Digest
+// challenge that isn't first. Split on commas that aren't inside a
+// quoted-string instead (split_unquoted), then track which scheme each
+// resulting segment belongs to: a segment whose text before "=" contains
+// whitespace (or that has no "=" at all) starts a new challenge named by its
+// leading token.
+bool parse_www_authenticate(const Response &res,
+                                   std::map<std::string, std::string> &auth,
+                                   bool is_proxy) {
+  auto auth_key = is_proxy ? "Proxy-Authenticate" : "WWW-Authenticate";
+  auto combined = get_combined_header_value(res.headers, auth_key);
+  if (combined.empty()) { return false; }
+
+  // RFC 7616 Section 3.7: a server may offer more than one Digest challenge
+  // (e.g. SHA-256 and MD5), and the client uses the first one it supports.
+  // A challenge whose algorithm the client doesn't implement is ignored
+  // (Section 3.3), as is one whose qop offers neither auth nor auth-int, and
+  // one without realm and nonce can't be answered. Params are collected per
+  // challenge, so a nonce from one is never paired with another's algorithm.
+  auto answerable = [](const std::map<std::string, std::string> &c) {
+    if (c.find("realm") == c.end() || c.find("nonce") == c.end()) {
+      return false;
+    }
+    auto algo_it = c.find("algorithm");
+    if (algo_it != c.end() && !digest_hash(algo_it->second)) { return false; }
+    auto qop_it = c.find("qop");
+    return qop_it == c.end() || !select_digest_qop(qop_it->second).empty();
+  };
+
+  auto found = false;
+  auto in_digest_challenge = false;
+  std::map<std::string, std::string> challenge;
+  auto take_challenge_if_answerable = [&] {
+    if (!found && in_digest_challenge && answerable(challenge)) {
+      auth = std::move(challenge);
+      found = true;
+    }
+    challenge.clear();
+  };
+
+  split_unquoted(
+      combined.data(), combined.data() + combined.size(), ',',
+      [&](const char *b, const char *e) {
+        std::string segment(b, e);
+        auto eq_pos = segment.find('=');
+        // BWS is allowed on both sides of "=", so the text naming the key (or,
+        // for the first segment of a challenge, "<scheme> <key>") must be
+        // trimmed before its boundaries are inspected.
+        auto key_part = trim_copy(
+            eq_pos == std::string::npos ? segment : segment.substr(0, eq_pos));
+        auto space_pos = key_part.find_first_of(" \t");
+        if (space_pos != std::string::npos || eq_pos == std::string::npos) {
+          // "<scheme>[ <key>]" starts a new challenge.
+          take_challenge_if_answerable();
+          auto scheme_end =
+              space_pos == std::string::npos ? key_part.size() : space_pos;
+          in_digest_challenge =
+              case_ignore::equal(key_part.substr(0, scheme_end), "Digest");
+          if (space_pos == std::string::npos) {
+            // Bare scheme (or a token68), no auth-param on this segment.
+            return;
+          }
+          key_part = trim_copy(key_part.substr(space_pos + 1));
+        }
+
+        if (!in_digest_challenge) { return; }
+
+        auto val = trim_copy(segment.substr(eq_pos + 1));
+        auto unquoted = trim_double_quotes_copy(val);
+        if (unquoted.size() != val.size()) {
+          unquoted = unescape_quoted_pairs(unquoted);
+        }
+        // auth-param names are case-insensitive (RFC 9110 Section 11.2)
+        challenge[case_ignore::to_lower(key_part)] = std::move(unquoted);
+      });
+  take_challenge_if_answerable();
+
+  return found;
+}
+
 // `uri` is req's request-target in origin form, as curl sends it, also when
 // the request line carries the absolute form for a proxy.
 std::pair<std::string, std::string> make_digest_authentication_header(
@@ -6537,33 +6630,21 @@ std::pair<std::string, std::string> make_digest_authentication_header(
     nc = ss.str();
   }
 
-  std::string qop;
-  if (auth.find("qop") != auth.end()) {
-    qop = auth.at("qop");
-    if (qop.find("auth-int") != std::string::npos) {
-      qop = "auth-int";
-    } else if (qop.find("auth") != std::string::npos) {
-      qop = "auth";
-    } else {
-      qop.clear();
-    }
-  }
+  // Without qop, the RFC 2069 form is used.
+  auto qop_it = auth.find("qop");
+  auto qop =
+      qop_it == auth.end() ? std::string() : select_digest_qop(qop_it->second);
+  assert(qop_it == auth.end() || !qop.empty());
 
-  std::string algo = "MD5";
-  if (auth.find("algorithm") != auth.end()) {
-    // algorithm is an unquoted token (RFC 7616 §3.4). A server value that is
-    // not a token would otherwise be emitted verbatim and could carry commas
-    // or quotes that inject further auth-params into the header below.
-    const auto &a = auth.at("algorithm");
-    if (fields::is_token(a)) { algo = a; }
-  }
+  // Sent back as the server wrote it (RFC 7616 Section 3.4).
+  // parse_www_authenticate() accepts only one digest_hash() knows.
+  auto algo_it = auth.find("algorithm");
+  auto algo = algo_it == auth.end() ? std::string("MD5") : algo_it->second;
+  auto H = digest_hash(algo);
+  assert(H);
 
   std::string response;
   {
-    auto H = algo == "SHA-256"   ? detail::SHA_256
-             : algo == "SHA-512" ? detail::SHA_512
-                                 : detail::MD5;
-
     auto A1 = username + ":" + auth.at("realm") + ":" + password;
 
     auto A2 = req.method + ":" + uri;
@@ -7058,15 +7139,16 @@ bool set_socket_opt(socket_t sock, int level, int optname, int optval) {
 }
 
 std::string get_bearer_token_auth(const Request &req) {
-  // The auth scheme is case-insensitive (RFC 9110 11.1), and a value shorter
-  // than the prefix carries no token.
+  // The auth scheme is case-insensitive (RFC 9110 11.1) and followed by 1*SP,
+  // and a value shorter than the prefix carries no token.
   constexpr const char bearer_prefix[] = "Bearer ";
   constexpr auto bearer_prefix_len = detail::str_len(bearer_prefix);
   auto value = req.get_header_value("Authorization");
   if (value.size() >= bearer_prefix_len &&
       detail::case_ignore::equal(value.substr(0, bearer_prefix_len),
                                  bearer_prefix)) {
-    return value.substr(bearer_prefix_len);
+    auto pos = value.find_first_not_of(' ', bearer_prefix_len);
+    if (pos != std::string::npos) { return value.substr(pos); }
   }
   return "";
 }
@@ -10356,9 +10438,9 @@ bool Server::check_if_range(Request &req, const std::string &etag,
         // Weak ETags are not valid for If-Range (RFC 9110 Section 13.1.5)
         return false;
       } else {
-        // HTTP-date comparison
+        // HTTP-date must exactly match Last-Modified (RFC 9110 Section 13.1.5)
         auto t = detail::parse_http_date(val);
-        return (t != static_cast<time_t>(-1) && mtime <= t);
+        return (t != static_cast<time_t>(-1) && mtime == t);
       }
     };
 
@@ -10763,8 +10845,9 @@ void Server::apply_ranges(const Request &req, Response &res,
                    "multipart/byteranges; boundary=" + boundary);
   }
 
-  auto type =
-      compress_ ? detail::encoding_type(req, res) : detail::EncodingType::None;
+  auto type = compress_ && !detail::is_partial_content(req, res)
+                  ? detail::encoding_type(req, res)
+                  : detail::EncodingType::None;
 
   if (res.body.empty()) {
     if (res.content_length_ > 0 && req.ranges.size() == 1 &&
@@ -10936,7 +11019,7 @@ Server::process_request(Stream &strm, const std::string &remote_addr,
   }
 
   // Request headers
-  if (!detail::read_headers(strm, req.headers)) {
+  if (!detail::read_headers(strm, req.headers, CPPHTTPLIB_HEADER_MAX_LENGTH)) {
     connection_closed = true;
     res.status = StatusCode::BadRequest_400;
     output_error_log(Error::InvalidHeaders, &req);
@@ -11740,7 +11823,10 @@ bool ClientImpl::read_response_line(Stream &strm, const Request &req,
       return false;
     }
     Headers interim_headers;
-    if (!detail::read_headers(strm, interim_headers)) { return false; }
+    if (!detail::read_headers(strm, interim_headers,
+                              CPPHTTPLIB_RESPONSE_HEADER_MAX_LENGTH)) {
+      return false;
+    }
     if (!line_reader.getline()) { return false; } // next response line
 
     if (!detail::parse_status_line(line_reader.ptr(), res.version, res.status,
@@ -12030,7 +12116,8 @@ ClientImpl::StreamHandle ClientImpl::open_stream_(Request &req) {
   }
 
   if (!read_response_line(strm, req, *handle.response) ||
-      !detail::read_headers(strm, handle.response->headers)) {
+      !detail::read_headers(strm, handle.response->headers,
+                            CPPHTTPLIB_RESPONSE_HEADER_MAX_LENGTH)) {
     handle.error = Error::Read;
     handle.response.reset();
     return handle;
@@ -12121,6 +12208,14 @@ ssize_t ClientImpl::StreamHandle::read_with_decompression(char *buf,
   constexpr size_t kDecompressionBufferSize = 8192;
   char compressed_buf[kDecompressionBufferSize];
 
+  auto limit = body_reader_.payload_max_length;
+  auto counted = decompressed_bytes_read_;
+  if (limit == 0) {
+    // The stream is unbounded, but one read holds all it inflates at once
+    limit = CPPHTTPLIB_PAYLOAD_MAX_LENGTH;
+    counted = 0;
+  }
+
   while (true) {
     auto n = detail::read_body_content(stream_, body_reader_, compressed_buf,
                                        sizeof(compressed_buf));
@@ -12132,10 +12227,7 @@ ssize_t ClientImpl::StreamHandle::read_with_decompression(char *buf,
         compressed_buf, static_cast<size_t>(n),
         [&](const char *data, size_t data_len) {
           decompress_buffer_.append(data, data_len);
-          auto limit = body_reader_.payload_max_length;
-          exceeded =
-              limit > 0 &&
-              decompressed_bytes_read_ + decompress_buffer_.size() > limit;
+          exceeded = limit > 0 && counted + decompress_buffer_.size() > limit;
           return !exceeded;
         });
 
@@ -12445,10 +12537,12 @@ bool ClientImpl::redirect(Request &req, Response &res, Error &error) {
 
   auto path = std::move(next_path) + next_query;
 
-  // A Unix socket client sends "Host: localhost", so a Location naming
-  // localhost names this client too.
-  auto is_same_host = next_host == host_ ||
-                      (address_family_ == AF_UNIX && next_host == "localhost");
+  // Host names are case-insensitive (RFC 3986 3.2.2). A Unix socket client
+  // sends "Host: localhost", so a Location naming localhost names this client
+  // too.
+  auto is_same_host = detail::case_ignore::equal(next_host, host_) ||
+                      (address_family_ == AF_UNIX &&
+                       detail::case_ignore::equal(next_host, "localhost"));
 
   // Same host redirect - use current client
   if (next_scheme == scheme && is_same_host && next_port == port_) {
@@ -13064,7 +13158,8 @@ bool ClientImpl::process_request(Stream &strm, Request &req,
   // When using Expect: 100-continue, don't auto-skip `100 Continue` response
   if ((!status_line_read &&
        !read_response_line(strm, req, res, !expect_100_continue)) ||
-      !detail::read_headers(strm, res.headers)) {
+      !detail::read_headers(strm, res.headers,
+                            CPPHTTPLIB_RESPONSE_HEADER_MAX_LENGTH)) {
     if (write_request_success) { error = Error::Read; }
     return false;
   }
@@ -13081,7 +13176,8 @@ bool ClientImpl::process_request(Stream &strm, Request &req,
       res.headers.clear();
       res.body.clear();
       if (!read_response_line(strm, req, res) ||
-          !detail::read_headers(strm, res.headers)) {
+          !detail::read_headers(strm, res.headers,
+                                CPPHTTPLIB_RESPONSE_HEADER_MAX_LENGTH)) {
         error = Error::Read;
         return false;
       }

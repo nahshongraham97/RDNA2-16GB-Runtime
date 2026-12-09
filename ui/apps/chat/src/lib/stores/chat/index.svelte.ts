@@ -9,10 +9,13 @@
  * Uses ChatService for the API layer and conversationsStore for persistence.
  */
 
+import { type ContextOverflowError, isContextOverflowError } from '@ggml-org/llama-harness';
 import {
 	COMPACTION,
 	CWD_CLEARED_TEXT,
+	MS_PER_SECOND,
 	REASONING_EFFORT_TOKENS,
+	SETTINGS_KEYS,
 	SYSTEM_MESSAGE_PLACEHOLDER,
 	TITLE_GENERATION
 } from '#lib/constants/index.ts';
@@ -23,18 +26,18 @@ import {
 	ReasoningEffort,
 	StreamConnectionState
 } from '#lib/enums/index.ts';
+import { extensions } from '#lib/extensions/index.ts';
 import { ChatService } from '#lib/services/chat.service.ts';
 import { DatabaseService } from '#lib/services/database.service.ts';
-import { agenticStore } from '#lib/stores/agentic/index.svelte.ts';
 // direct imports between stores, not via the barrel, to avoid circular deps
-import { agenticMode } from '#lib/stores/agentic-mode.svelte.ts';
+import { agentMode } from '#lib/stores/agent-mode.svelte.ts';
+import { agenticStore } from '#lib/stores/agentic/index.svelte.ts';
 import { chatActivityStore } from '#lib/stores/chat/activity.svelte.ts';
 import { type ChatFlowsHost, ChatMessageFlows } from '#lib/stores/chat/flows.svelte.ts';
 import { chatProcessingStore } from '#lib/stores/chat/processing.svelte.ts';
 import { type ChatStreamHost, ChatStreamManager } from '#lib/stores/chat/streams.svelte.ts';
 import { conversationsStore } from '#lib/stores/conversations/index.svelte.ts';
 import { serverStore } from '#lib/stores/llama-server.svelte.ts';
-import { mcpStore } from '#lib/stores/mcp/index.svelte.ts';
 import { modelsStore } from '#lib/stores/models/index.svelte.ts';
 import { settingsStore } from '#lib/stores/settings/index.svelte.ts';
 import { toolsStore } from '#lib/stores/tools.svelte.ts';
@@ -54,14 +57,22 @@ import { hasLargeToolResult } from '#lib/utils/compaction.ts';
 import {
 	canCompactMessages,
 	compactionCut,
+	compactionThreshold,
+	contextTokensOf,
+	estimateTokens,
 	filterByLeafNodeId,
 	findMessageById,
 	formatCwdMessage,
 	generateConversationTitle,
 	getConversationModel,
 	isAbortError,
+	keptSteps,
 	normalizeModelName,
-	sliceAtLastCompaction
+	overflowKeptSteps,
+	shouldAutoCompact,
+	sliceAtLastCompaction,
+	timingsTokens,
+	toolActivityOf
 } from '#lib/utils/index.ts';
 import { SvelteMap } from 'svelte/reactivity';
 
@@ -89,12 +100,16 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 	// message flows: edit, regenerate, continue, delete
 	private flows = new ChatMessageFlows(this);
 	private isEditModeActive = $state(false);
+	/** Conversations whose run goes again after the context overflowed it: once each. */
+	private overflowRetries = new Set<string>();
 	/** Reactive: queued pending messages for non-agentic streaming */
 	private pendingMessages = new SvelteMap<
 		string,
 		{ content: string; extras?: DatabaseMessageExtra[] }
 	>();
 	private preEncodeAbortController: AbortController | null = null;
+	/** Conversations whose send waited for a compaction: it goes out without measuring again. */
+	private sendsAfterCompaction = new Set<string>();
 
 	// server-side stream sessions: discovery, attach/replay, resume retry, remote sync
 	private streams = new ChatStreamManager(this);
@@ -256,7 +271,7 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 	 * compaction preserves.
 	 */
 	canCompact(messages: DatabaseMessage[]): boolean {
-		return canCompactMessages(messages, this.compactionPreserve());
+		return canCompactMessages(messages, this.stepsToKeep(sliceAtLastCompaction(messages)));
 	}
 
 	/**
@@ -293,56 +308,29 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 	}
 
 	/**
-	 * Compacts the active branch: the model summarizes every turn since the
-	 * last compaction boundary and the summary is stored in a new compaction
-	 * node appended to the branch. Later requests slice the branch at that
-	 * node, so the full history stays visible and navigable while the model
-	 * context restarts from the summary.
+	 * Compacts the active branch, then sends a message that waited for it. Resolves whether a
+	 * summary was stored.
 	 */
-	async compactConversation(): Promise<void> {
+	async compactConversation(): Promise<boolean> {
 		const activeConv = conversationsStore.activeConversation;
 
-		if (!activeConv) return;
+		if (!activeConv) return false;
 
 		const convId = activeConv.id;
 
-		if (this.isChatLoadingInternal(convId) || agenticStore.isRunning(convId)) return;
+		if (this.isChatLoadingInternal(convId) || agenticStore.isRunning(convId)) return false;
 
-		// Snapshot of the reactive branch: the compaction node created below
-		// must not leak into the summarization request.
-		const source = sliceAtLastCompaction([...conversationsStore.activeMessages]);
-		const preserve = this.compactionPreserve();
-		const cut = compactionCut(source, preserve);
-
-		if (cut === null) return;
+		if (!this.canCompact([...conversationsStore.activeMessages])) return false;
 
 		this.showErrorDialog(null);
 		this.setChatLoading(convId, true);
 
-		const node = await this.addMessage(
-			MessageRole.USER,
-			'',
-			MessageType.COMPACTION,
-			'-1',
-			undefined,
-			true
-		);
-
-		// An interrupted compaction leaves no summary behind, so the node goes
-		// along with the request instead of lingering empty in the branch.
-		await this.summarizeIntoNode(convId, node, source, async () => {
-			const idx = conversationsStore.findMessageIndex(node.id);
-
-			if (idx >= 0) conversationsStore.removeMessageAtIndex(idx);
-
-			await DatabaseService.deleteMessage(node.id);
-
-			if (node.parent) await conversationsStore.updateCurrentNode(node.parent);
-		});
-
+		const node = await this.compactBranch(convId);
 		const pending = this.consumePendingMessage(convId);
 
 		if (pending) await this.sendQueuedMessage(convId, pending);
+
+		return node !== null;
 	}
 
 	consumePendingMessage(
@@ -540,10 +528,6 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 		return apiOptions;
 	}
 
-	getChatStreaming(convId: string): { response: string; messageId: string } | undefined {
-		return this.getChatStreamingState(convId);
-	}
-
 	/** Node id of the summary running for the conv, or null when none runs. */
 	getCompactingNodeId(convId: string): string | null {
 		return this.activity.getCompactingNodeId(convId);
@@ -671,7 +655,7 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 		this.showErrorDialog(null);
 		this.setChatLoading(convId, true);
 
-		const previous = { content: node.content, model: node.model };
+		const previous = { content: node.content, model: node.model, toolActivity: node.toolActivity };
 
 		await this.summarizeIntoNode(convId, node, source, async () => {
 			const idx = conversationsStore.findMessageIndex(node.id);
@@ -785,6 +769,10 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 
 		const activeConv = conversationsStore.activeConversation;
 
+		// writing in a filed-away chat brings it back to the sidebar, with or without its tab
+		if (activeConv?.archived)
+			await conversationsStore.setConversationArchived(activeConv.id, false);
+
 		// If agentic loop is running, inject as a steering message instead of starting a new flow
 		if (activeConv && agenticStore.isRunning(activeConv.id)) {
 			agenticStore.injectSteeringMessage(activeConv.id, content, extras);
@@ -799,12 +787,17 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 			return;
 		}
 
+		// a conversation at its threshold is compacted first, and the message goes out after it
+		if (activeConv && (await this.compactBeforeSend(activeConv.id, content, extras))) return;
+
 		// Cancel any in-flight pre-encode request
 		this.cancelPreEncode();
 
-		// Consume MCP resource attachments - converts them to extras and clears the live store
-		const resourceExtras = mcpStore.consumeResourceAttachmentsAsExtras();
-		const allExtras = resourceExtras.length > 0 ? [...(extras || []), ...resourceExtras] : extras;
+		// Attachments an extension holds outside the form go with this message, and are cleared at their source
+		const pendingExtras = extensions
+			.contributions('composerAttachments')
+			.flatMap((source) => source.consume());
+		const allExtras = pendingExtras.length > 0 ? [...(extras || []), ...pendingExtras] : extras;
 
 		let isNewConversation = false;
 
@@ -1025,10 +1018,7 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 
 		const convId = assistantMessage.convId;
 
-		// Tracks the last message created in this flow. Used as the parent for the next
-		// turn's assistant message so createAssistantMessage does not have to read
-		// conversationsStore.activeMessages, which may belong to a different conversation
-		// after the user navigates while the loop is still running.
+		// Keep appending to this flow even if the user switches conversations.
 		let lastCreatedInFlow = currentMessageId;
 
 		// freeze the POST identity from t0 so a stop cancels with the exact session key,
@@ -1145,7 +1135,7 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 						toolCwd,
 						type: MessageType.TEXT
 					},
-					currentMessageId
+					lastCreatedInFlow
 				);
 
 				// mirror into the active store and move the node pointer only when this
@@ -1218,6 +1208,14 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 					return;
 				}
 
+				// a run the context overflowed is compacted and runs again once it ends
+				if (this.canRecoverFromOverflow(convId, error)) {
+					cleanupStreamingState();
+					this.clearPendingMessage(convId);
+
+					return;
+				}
+
 				console.error('Streaming error:', error);
 				// keep whatever was streamed so far, the message stays in memory and in DB
 				await this.savePartialResponseIfNeeded(convId);
@@ -1285,6 +1283,22 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 
 				conversationsStore.updateMessageAtIndex(idx, { timings: intermediateTimings });
 			},
+			prepareTurn: async (lastTimings?: ChatMessageTimings) => {
+				// the first step's request was measured before the send
+				if (lastCreatedInFlow === assistantMessage.id) return undefined;
+
+				const node = await this.compactBeforeStep(convId, lastTimings, effectiveModel);
+
+				if (!node) return undefined;
+
+				// the next step's message goes under the node, and its request reads from it
+				lastCreatedInFlow = node.id;
+
+				return ChatService.normalizeMessagesForApi(
+					sliceAtLastCompaction([...conversationsStore.activeMessages]),
+					effectiveModel
+				);
+			},
 			updateToolResultMessage: async (
 				messageId: string,
 				content: string,
@@ -1316,7 +1330,7 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 		const toolPolicy = this.toolPolicy();
 
 		// a plain chat sends the classic request below
-		if (agenticMode.enabled) {
+		if (agentMode.enabled) {
 			const agenticResult = await agenticStore.runAgenticFlow({
 				callbacks: streamCallbacks,
 				conversationId: convId,
@@ -1341,6 +1355,18 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 				// Generate LLM based title for new conversations after agentic flow completes
 				if (firstUserMessageContent) {
 					await this.generateTitleWithLLM(firstUserMessageContent, streamedContent, convId);
+				}
+
+				if (this.canRecoverFromOverflow(convId, agenticResult.error)) {
+					await this.recoverFromOverflow(convId, currentMessageId, agenticResult.error);
+
+					return;
+				}
+
+				// the run filled its budget of the context: summarize it before the next turn reads it,
+				// unless it failed or was stopped
+				if (!agenticResult.error && !abortController.signal.aborted) {
+					await this.autoCompactAfterRun(convId, effectiveModel);
 				}
 
 				// Check if there's a pending steering message to re-send
@@ -1481,254 +1507,146 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 		}
 	}
 
-	/** The steps a compaction keeps as written, as the settings set them. */
-	private compactionPreserve(): number {
-		const configured = Number(settingsStore.config.compactionPreservedSteps);
+	/**
+	 * What the end of an agentic run does about the context: with the conversation at its
+	 * threshold, what the run just answered is summarized into a compaction node, so the next turn
+	 * starts from the summary. Only a run that ended on its own terms is compacted - a stopped or
+	 * failed one leaves the branch as it was shown - and only the conversation on screen, which is
+	 * the one compaction works on.
+	 */
+	private async autoCompactAfterRun(convId: string, model?: string | null): Promise<void> {
+		if (conversationsStore.activeConversation?.id !== convId) return;
 
-		return Number.isFinite(configured) && configured >= 0
-			? Math.floor(configured)
-			: COMPACTION.DEFAULT_PRESERVED_STEPS;
-	}
+		const messages = [...conversationsStore.activeMessages];
 
-	private contextLimitFor(model?: string | null): number | null {
-		if (serverStore.isRouterMode && model) return modelsStore.props.getModelContextSize(model);
+		if (!shouldAutoCompact(contextTokensOf(messages), this.autoCompactThreshold(model))) return;
 
-		return serverStore.contextSize;
-	}
+		if (!this.canCompact(messages)) return;
 
-	private async branchForConversation(convId: string): Promise<DatabaseMessage[]> {
-		if (conversationsStore.activeConversation?.id === convId) {
-			return [...conversationsStore.activeMessages];
-		}
-
-		const conversation = conversationsStore.conversations.find((item) => item.id === convId);
-
-		if (!conversation?.currNode) return [];
-
-		const allMessages = await conversationsStore.getConversationMessages(convId);
-
-		return [...filterByLeafNodeId(allMessages, conversation.currNode, false)];
+		await this.compactConversation();
 	}
 
 	/**
-	 * Resolves the target model for the branch, ensures router metadata/model
-	 * readiness, and runs archive recall plus 85% automatic compaction before
-	 * creating the assistant response node. Shared across send, edit, branch,
-	 * regenerate, and continue flows.
+	 * The context, in tokens, at which an agentic conversation is compacted on its own: its budget
+	 * of the window of `model`, the run's, or else the active conversation's, leaving room for a
+	 * response of max_tokens. Null while auto-compact is off or the window is unknown.
 	 */
-	async prepareContextForFlow(
-		convId: string,
-		initialBranch: DatabaseMessage[],
-		modelOverride?: string | null
-	): Promise<{ leafId?: string; messages: DatabaseMessage[] }> {
-		const contextModel = serverStore.isRouterMode
-			? modelOverride || modelsStore.selectedModelName || getConversationModel(initialBranch)
-			: undefined;
+	private autoCompactThreshold(model?: string | null): number | null {
+		const config = settingsStore.config;
 
-		if (serverStore.isRouterMode && contextModel) {
-			await modelsStore.status.ensureLoaded(contextModel);
+		if (config[SETTINGS_KEYS.AGENTIC_AUTO_COMPACT] !== true) return null;
 
-			if (!modelsStore.props.getModelProps(contextModel)) {
-				await modelsStore.props.fetchModelProps(contextModel);
-			}
-		}
-
-		const abortController = this.getOrCreateAbortController(convId);
-
-		return this.prepareAutomaticContext(convId, initialBranch, contextModel, abortController.signal);
+		return compactionThreshold(
+			model ? modelsStore.contextSizeOf(model) : modelsStore.activeContextSize,
+			Number(config[SETTINGS_KEYS.AGENTIC_AUTO_COMPACT_BUDGET_PERCENT]),
+			Number(config.max_tokens) || 0
+		);
 	}
 
 	/**
-	 * Builds the model-visible branch, retrieves relevant evidence from messages
-	 * already folded behind a compaction node, and checks the exact rendered
-	 * prompt against the selected model's context. The full branch remains in
-	 * IndexedDB as the durable archive.
+	 * Whether a run the context overflowed is compacted and run again: with auto-compact on, for
+	 * the conversation on screen, once.
 	 */
-	private async prepareAutomaticContext(
+	private canRecoverFromOverflow(convId: string, error: unknown): error is ContextOverflowError {
+		return (
+			isContextOverflowError(error) &&
+			this.autoCompactThreshold() !== null &&
+			conversationsStore.activeConversation?.id === convId &&
+			!this.overflowRetries.has(convId)
+		);
+	}
+
+	/**
+	 * Before a message goes out in an agentic conversation: when the conversation and the message
+	 * together reach the threshold, the conversation is compacted first and the message goes out
+	 * after it. Resolves whether the send waits for that.
+	 */
+	private async compactBeforeSend(
 		convId: string,
-		initialBranch: DatabaseMessage[],
-		model: string | null | undefined,
-		signal?: AbortSignal
-	): Promise<{ leafId?: string; messages: DatabaseMessage[] }> {
-		let branch = [...initialBranch];
-		const contextLimit = this.contextLimitFor(model);
-		let compactionStarted = false;
-		let lastCount = Number.POSITIVE_INFINITY;
+		content: string,
+		extras?: DatabaseMessageExtra[]
+	): Promise<boolean> {
+		if (this.sendsAfterCompaction.delete(convId) || !agentMode.enabled) return false;
 
-		for (let pass = 0; pass < 4; pass++) {
-			if (signal?.aborted) throw new DOMException('The operation was aborted', 'AbortError');
+		const messages = [...conversationsStore.activeMessages];
+		const context = contextTokensOf(messages);
 
-			const modelView = sliceAtLastCompaction([...branch]);
-			const modelViewIds = new Set(modelView.map((message) => message.id));
-			const archived = branch.filter((message) => !modelViewIds.has(message.id));
-			const currentUser = [...modelView]
-				.reverse()
-				.find(
-					(message) =>
-						message.role === MessageRole.USER &&
-						message.type !== MessageType.COMPACTION &&
-						!message.isSynthetic
-				);
-			let preparedMessages = modelView;
+		if (context === null) return false;
 
-			if (currentUser && archived.length > 0) {
-				const evidence = buildArchiveRecall(archived, currentUser.content);
+		if (
+			!shouldAutoCompact(
+				context + estimateTokens([{ content, extra: extras }]),
+				this.autoCompactThreshold()
+			)
+		)
+			return false;
 
-				if (evidence) {
-					preparedMessages = modelView.map((message) =>
-						message.id === currentUser.id
-							? { ...message, content: `${message.content}\n\n${evidence}` }
-							: message
-					);
-				}
-			}
+		if (!this.canCompact(messages)) return false;
 
-			// Keep a large tool result intact until it reaches the server. The
-			// server archives the original first, then compacts the request into a
-			// bounded pointer plus retrieved source-linked evidence.
-			if (hasLargeToolResult(modelView)) {
-				return { leafId: branch.at(-1)?.id, messages: preparedMessages };
-			}
+		this.sendsAfterCompaction.add(convId);
+		this.injectPendingMessage(convId, content, extras);
+		await this.compactConversation();
 
-			if (!contextLimit || contextLimit <= 0) {
-				return { leafId: branch.at(-1)?.id, messages: preparedMessages };
-			}
+		// a stop drops the parked message with the compaction, yet the message was sent: it goes out
+		if (this.sendsAfterCompaction.has(convId) && !this.hasPendingMessage(convId))
+			await this.sendQueuedMessage(convId, { content, extras });
 
-			const normalized = await ChatService.normalizeMessagesForApi(preparedMessages, model);
-			const request = agenticMode.enabled
-				? await agenticStore.requestFor(normalized, this.toolPolicy())
-				: { messages: normalized, tools: [] };
-			const countOptions = {
-				...this.getApiOptions(),
-				model: model ?? undefined,
-				tools: request.tools
-			} as Parameters<typeof ChatService.countInputTokens>[1];
-			const tokenCount = await ChatService.countInputTokens(request.messages, countOptions, signal);
+		return true;
+	}
 
-			if (tokenCount === null) {
-				throw new Error(
-					'Automatic compaction could not count the rendered prompt. Check the server connection and retry.'
-				);
-			}
+	/**
+	 * Before a step of an agentic run: with the conversation at its threshold, what the run read so
+	 * far is summarized into a compaction node and the step reads from it. The last request's
+	 * timings measure the context, plus the tool results added since. Only the conversation on
+	 * screen is compacted. Resolves the node, or null when the step goes on as it is.
+	 */
+	private async compactBeforeStep(
+		convId: string,
+		lastTimings: ChatMessageTimings | undefined,
+		model?: string | null
+	): Promise<DatabaseMessage | null> {
+		if (!lastTimings || conversationsStore.activeConversation?.id !== convId) return null;
 
-			const triggerAt = contextLimit * COMPACTION.AUTO_TRIGGER_RATIO;
-			const targetAt = contextLimit * COMPACTION.AUTO_TARGET_RATIO;
+		const messages = [...conversationsStore.activeMessages];
+		const lastAssistant = messages.findLastIndex((m) => m.role === MessageRole.ASSISTANT);
+		const used = timingsTokens(lastTimings) + estimateTokens(messages.slice(lastAssistant + 1));
 
-			if (
-				(!compactionStarted && tokenCount < triggerAt) ||
-				(compactionStarted && tokenCount <= targetAt)
-			) {
-				return { leafId: branch.at(-1)?.id, messages: preparedMessages };
-			}
+		if (!shouldAutoCompact(used, this.autoCompactThreshold(model))) return null;
 
-			if (!compactionStarted && tokenCount < lastCount) lastCount = tokenCount;
+		if (!this.canCompact(messages)) return null;
 
-			if (pass === 3 || (tokenCount >= lastCount && compactionStarted)) {
-				const error = new Error(
-					'Automatic compaction could not reduce this prompt below the context target. Reduce the current attachment or tool output.'
-				);
+		return this.compactBranch(convId, true);
+	}
 
-				(
-					error as Error & { contextInfo?: { n_prompt_tokens: number; n_ctx: number } }
-				).contextInfo = {
-					n_prompt_tokens: tokenCount,
-					n_ctx: contextLimit
-				};
+	/**
+	 * Summarizes the active branch into a compaction node appended to it. Later requests slice the
+	 * branch at that node, so the full history stays visible and navigable while the model context
+	 * restarts from the summary. During a run the run keeps its loading state. Resolves the node,
+	 * or null when no summary was stored.
+	 */
+	private async compactBranch(convId: string, duringRun = false): Promise<DatabaseMessage | null> {
+		// Snapshot of the reactive branch: the compaction node created below
+		// must not leak into the summarization request.
+		const source = sliceAtLastCompaction([...conversationsStore.activeMessages]);
+		const node = await this.addMessage(
+			MessageRole.USER,
+			'',
+			MessageType.COMPACTION,
+			'-1',
+			undefined,
+			true
+		);
+		// An interrupted compaction leaves no summary behind, so the node goes
+		// along with the request instead of lingering empty in the branch.
+		const stored = await this.summarizeIntoNode(
+			convId,
+			node,
+			source,
+			() => this.removeTipMessage(node),
+			duringRun
+		);
 
-				throw error;
-			}
-
-			const source = sliceAtLastCompaction([...branch]);
-			let preserve = compactionStarted
-				? Math.min(1, this.compactionPreserve())
-				: this.compactionPreserve();
-			let cut = compactionCut(source, preserve);
-
-			while (cut === null && preserve > 0) {
-				preserve--;
-				cut = compactionCut(source, preserve);
-			}
-
-			if (cut === null) {
-				const error = new Error(
-					'The prompt reached the automatic compaction threshold, but the branch has no completed turn that can be compacted.'
-				);
-
-				(
-					error as Error & { contextInfo?: { n_prompt_tokens: number; n_ctx: number } }
-				).contextInfo = {
-					n_prompt_tokens: tokenCount,
-					n_ctx: contextLimit
-				};
-
-				throw error;
-			}
-
-			this.cancelPreEncode();
-			this.setChatLoading(convId, true);
-			const parentId = branch.at(-1)?.id ?? null;
-			const node = await DatabaseService.createMessageBranch(
-				{
-					children: [],
-					content: '',
-					convId,
-					isSynthetic: true,
-					role: MessageRole.USER,
-					timestamp: Date.now(),
-					toolCalls: '',
-					type: MessageType.COMPACTION
-				},
-				parentId
-			);
-
-			if (conversationsStore.activeConversation?.id === convId) {
-				conversationsStore.addMessageToActive(node);
-				await conversationsStore.updateCurrentNode(node.id);
-			} else {
-				await DatabaseService.updateCurrentNode(convId, node.id);
-			}
-
-			const rollback = async () => {
-				if (conversationsStore.activeConversation?.id === convId) {
-					const index = conversationsStore.findMessageIndex(node.id);
-
-					if (index >= 0) conversationsStore.removeMessageAtIndex(index);
-				}
-
-				await DatabaseService.deleteMessage(node.id);
-
-				if (parentId) {
-					if (conversationsStore.activeConversation?.id === convId) {
-						await conversationsStore.updateCurrentNode(parentId);
-					} else {
-						await DatabaseService.updateCurrentNode(convId, parentId);
-					}
-				}
-			};
-
-			const summarized = await this.summarizeIntoNode(convId, node, source, rollback, {
-				keepOuterActivity: true,
-				maxTokens: COMPACTION.AUTO_SUMMARY_MAX_TOKENS,
-				memorySearchQuery: currentUser?.content,
-				preserve,
-				waitForPreEncode: true
-			});
-
-			if (!summarized) {
-				throw new Error(
-					'Automatic compaction did not produce a usable summary. The saved transcript is intact; retry the request.'
-				);
-			}
-
-			// Re-read the persisted branch so the next pass sees the completed
-			// summary content and kept-step boundary, not the empty node object
-			// that was created before the summary request started.
-			branch = await this.branchForConversation(convId);
-			compactionStarted = true;
-			lastCount = tokenCount;
-		}
-
-		throw new Error('Automatic compaction stopped before reaching its target context size.');
+		return stored ? node : null;
 	}
 
 	private async generateTitleWithLLM(
@@ -1812,6 +1730,60 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 		);
 	}
 
+	/**
+	 * A run whose request, or response, did not fit the context: the attempt that failed goes, the
+	 * branch is compacted, and the run goes on from the summary. With nothing to compact the error
+	 * shows as it would have.
+	 */
+	private async recoverFromOverflow(
+		convId: string,
+		failedMessageId: string,
+		error: ContextOverflowError
+	): Promise<void> {
+		const failed = conversationsStore.activeMessages.find((m) => m.id === failedMessageId);
+		const remaining = conversationsStore.activeMessages.filter((m) => m !== failed);
+
+		// marked first: while it is, a compaction keeps fewer steps as written
+		this.overflowRetries.add(convId);
+
+		try {
+			if (!this.canCompact(remaining)) {
+				this.showErrorDialog({
+					contextInfo: error.contextInfo,
+					message: error.message,
+					type: ErrorDialogType.SERVER
+				});
+
+				return;
+			}
+
+			if (failed) await this.removeTipMessage(failed);
+
+			if (!(await this.compactConversation())) return;
+
+			const assistant = await this.createAssistantMessage(
+				conversationsStore.activeMessages.at(-1)?.id
+			);
+
+			conversationsStore.addMessageToActive(assistant);
+			this.setChatLoading(convId, true);
+			await this.streamChatCompletion(conversationsStore.activeMessages.slice(0, -1), assistant);
+		} finally {
+			this.overflowRetries.delete(convId);
+		}
+	}
+
+	/** Removes the branch's last message: the branch ends at its parent again. */
+	private async removeTipMessage(message: DatabaseMessage): Promise<void> {
+		const idx = conversationsStore.findMessageIndex(message.id);
+
+		if (idx >= 0) conversationsStore.removeMessageAtIndex(idx);
+
+		await DatabaseService.deleteMessage(message.id);
+
+		if (message.parent) await conversationsStore.updateCurrentNode(message.parent);
+	}
+
 	private async savePartialResponseIfNeeded(convId?: string): Promise<void> {
 		const conversationId = convId || conversationsStore.activeConversation?.id;
 
@@ -1865,7 +1837,7 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 					cache_n: lastKnownState.cacheTokens || 0,
 					predicted_ms:
 						lastKnownState.tokensPerSecond && lastKnownState.tokensDecoded
-							? (lastKnownState.tokensDecoded / lastKnownState.tokensPerSecond) * 1000
+							? (lastKnownState.tokensDecoded / lastKnownState.tokensPerSecond) * MS_PER_SECOND
 							: undefined,
 					predicted_n: lastKnownState.tokensDecoded || 0,
 					prompt_ms: lastKnownState.promptMs,
@@ -1907,6 +1879,26 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 	}
 
 	/**
+	 * The steps a compaction of `view` keeps as written: as many as the settings allow, within the
+	 * model context's share for them.
+	 */
+	private stepsToKeep(view: DatabaseMessage[]): number {
+		const contextTotal = modelsStore.activeContextSize;
+		const kept = keptSteps(
+			view,
+			Number(settingsStore.config[SETTINGS_KEYS.COMPACTION_PRESERVED_STEPS]),
+			contextTotal === null
+				? null
+				: Math.floor((contextTotal * COMPACTION.RETAINED_CONTEXT_PERCENT) / 100)
+		);
+		const convId = conversationsStore.activeConversation?.id;
+
+		// sizes not measured yet are guessed, too low for some text (numbers): once the context
+		// overflowed a run, fewer steps stay as written
+		return convId && this.overflowRetries.has(convId) ? overflowKeptSteps(view, kept) : kept;
+	}
+
+	/**
 	 * Streams a fresh summary of `source` into the compaction node and re-stamps
 	 * the reduced context afterwards. `rollback` restores the row when nothing
 	 * usable came back, so an empty or aborted summary never replaces what the
@@ -1917,13 +1909,7 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 		node: DatabaseMessage,
 		source: DatabaseMessage[],
 		rollback: () => Promise<void>,
-		options: {
-			keepOuterActivity?: boolean;
-			maxTokens?: number;
-			memorySearchQuery?: string;
-			preserve?: number;
-			waitForPreEncode?: boolean;
-		} = {}
+		duringRun = false
 	): Promise<boolean> {
 		const abortController = this.getOrCreateAbortController(convId);
 		const compactionStreamId = COMPACTION.STREAM_ID_PREFIX + convId;
@@ -1947,18 +1933,10 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 
 			if (idx >= 0) conversationsStore.updateMessageAtIndex(idx, updates);
 		};
-
-		// The node is the row that reports this run's progress, so the turns it
-		// summarizes stay quiet for as long as it runs.
-		this.activity.markCompacting(convId, node.id);
-		// Clearing the stored summary first hands the row over to the pending
-		// state, where it reports the prompt progress instead of the stale text.
-		writeNode({ content: '' });
-
 		// The steps the compaction keeps are part of the source the caller
 		// handed over; the summarization itself reads only what lies before
 		// them, so the summary describes the steps the model will still see.
-		const preserve = options.preserve ?? this.compactionPreserve();
+		const preserve = this.stepsToKeep(source);
 		const cut = compactionCut(source, preserve);
 
 		if (cut === null) {
@@ -1966,6 +1944,13 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 
 			return false;
 		}
+
+		// The node is the row that reports this run's progress, so the turns it
+		// summarizes stay quiet for as long as it runs.
+		this.activity.markCompacting(convId, node.id);
+		// Clearing the stored summary first hands the row over to the pending
+		// state, where it reports the prompt progress instead of the stale text.
+		writeNode({ content: '' });
 
 		try {
 			// The request is the one the chat sends, its options, tools and
@@ -2036,7 +2021,14 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 				return false;
 			}
 
-			const stored: Partial<DatabaseMessage> = { content: summary, kept: preserve };
+			const stored: Partial<DatabaseMessage> = {
+				content: summary,
+				kept: preserve,
+				toolActivity: toolActivityOf(source.slice(0, cut), {
+					cwd: conversationsStore.activeConversation?.cwd,
+					home: await toolsStore.resolveServerHome()
+				})
+			};
 
 			if (summaryModel) stored.model = summaryModel;
 
@@ -2046,10 +2038,9 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 			// Re-encoding the reduced prefix is part of the compaction
 			// itself: it rebuilds the server KV cache on the summary and
 			// stamps the true context size on the node for the gauge,
-			// independently of the per-turn pre-fill setting.
-			if (options.waitForPreEncode) {
-				await this.triggerCompactionPreEncode(convId, node.id, effectiveModel, summaryTimings);
-			} else {
+			// independently of the per-turn pre-fill setting. A run's next
+			// request reads the reduced prefix itself.
+			if (!duringRun) {
 				void this.triggerCompactionPreEncode(convId, node.id, effectiveModel, summaryTimings);
 			}
 
@@ -2062,21 +2053,29 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 				void ChatService.cancelServerStream(compactionStreamId, effectiveModel);
 			} else {
 				console.error('Failed to compact conversation:', error);
-				this.showErrorDialog({
-					message: error instanceof Error ? error.message : 'Unknown error',
-					type: ErrorDialogType.SERVER
-				});
+
+				// a run goes on without the summary: its next request may still fit
+				if (!duringRun) {
+					this.showErrorDialog({
+						message: error instanceof Error ? error.message : 'Unknown error',
+						type: ErrorDialogType.SERVER
+					});
+				}
 			}
 
 			return false;
 		} finally {
-			if (!options.keepOuterActivity) this.abortControllers.delete(convId);
+			// a run keeps its abort controller and loading state until it ends
+			if (!duringRun) this.abortControllers.delete(convId);
+
 			// Nothing infers for this conversation anymore: the summarization
 			// progress reported above must not outlive the request, or a
 			// skipped pre-encode would leave the gauge on a live state that
 			// describes the pre-compaction prompt.
 			this.processing.setState(convId, null);
-			if (!options.keepOuterActivity) this.setChatLoading(convId, false);
+
+			if (!duringRun) this.setChatLoading(convId, false);
+
 			// Released last: ending it after the loading flag keeps the chat
 			// turns from flashing their own indicator for a tick.
 			this.activity.endCompacting(convId);

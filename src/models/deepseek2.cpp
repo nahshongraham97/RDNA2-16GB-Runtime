@@ -1,9 +1,15 @@
 #include "models.h"
 
-bool llama_model_deepseek2::graph_consumes_exact_kv_tail() const {
-    // The MLA path stores only compressed K and has no standard K/V overlay
-    // merge. Non-MLA variants continue through the ordinary MHA graph.
-    return !hparams.is_mla();
+float llama_model_deepseek2::get_yarn_attn_factor(const llama_cparams & cparams) const {
+    // [TAG_DEEPSEEK2_YARN_LOG_MUL_FIX]
+    // mscale == mscale_all_dim in the HF configs (yarn_apply_mscale in modeling_deepseek_v2.py), so the cos/sin magnitude cancels out to 1.0
+    // ref: https://huggingface.co/deepseek-ai/DeepSeek-V2-Lite-Chat/blob/main/config.json#L42-L43
+    const float mscale_all_dims = hparams.rope_yarn_log_mul;
+    if (arch != LLM_ARCH_DEEPSEEK2 || cparams.yarn_ext_factor == 0.0f || mscale_all_dims == 0.0f || mscale_all_dims == 1.0f) {
+        return llama_model::get_yarn_attn_factor(cparams);
+    }
+
+    return 1.0f;
 }
 
 void llama_model_deepseek2::load_arch_hparams(llama_model_loader & ml) {

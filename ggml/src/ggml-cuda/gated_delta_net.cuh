@@ -18,14 +18,25 @@ void ggml_cuda_op_gated_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor *
 void ggml_cuda_op_gated_delta_net_fused_cache(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
                                               ggml_cuda_gated_delta_net_fused_cache cache);
 
-// fused Qwen3.5 GDN gate & beta computation:
-// gate = softplus(cur @ w_alpha^T + dt_bias) * ssm_a, beta = sigmoid(cur @ w_beta^T)
-void ggml_cuda_op_fused_gdn_gate_beta(
-        ggml_backend_cuda_context & ctx,
-        const ggml_tensor * cur,
-        const ggml_tensor * w_alpha,
-        const ggml_tensor * dt_bias,
-        const ggml_tensor * ssm_a,
-        const ggml_tensor * w_beta,
-        ggml_tensor *       gate_dst,
-        ggml_tensor *       beta_dst);
+// the inputs that the kernel computes itself: q and k as rms_norm + scale of the raw rows, beta as the sigmoid of
+// the logits, the gate as softplus(alpha + dt)*a. alpha has the strides of beta
+struct ggml_cuda_gated_delta_net_prologue {
+    const float * q;
+    const float * k;
+    int64_t       sq1, sq2, sq3; // head, token and seq strides of q and k in elements
+    float         eps;           // of the rms_norm
+    float         qk_scale;      // of the scale after it
+    const float * beta;
+    int64_t       sb1, sb2, sb3;
+    const float * alpha;
+    const float * dt;            // [H]
+    const float * a;             // [H]
+};
+
+// whether dst with these fused stores runs the kernel that takes the tokens one by one, the only one with a prologue
+bool ggml_cuda_gated_delta_net_prologue_supported(int device, const ggml_tensor * dst, const ggml_cuda_gated_delta_net_fused_cache & cache);
+
+// the gdn with the fused stores and the prologue (see ggml_cuda_try_fuse_gdn_prologue)
+void ggml_cuda_op_gated_delta_net_prologue(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
+                                           ggml_cuda_gated_delta_net_fused_cache cache,
+                                           ggml_cuda_gated_delta_net_prologue pro);
