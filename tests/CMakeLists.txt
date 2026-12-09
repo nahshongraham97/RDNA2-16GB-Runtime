@@ -762,6 +762,9 @@ endif()
 # Bee backend coverage uses the canonical cache-type registry from common/arg.cpp.
 llama_build(test-backend-ops.cpp LINK llama-common Threads::Threads)
 
+# the internal ops of the MoE expert cache, on the devices that have them
+llama_build_and_test(test-moe-cache-ops.cpp LINK ggml)
+
 llama_build_and_test(test-backend-tensor.cpp LINK ggml)
 
 if (GGML_CUDA)
