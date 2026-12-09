@@ -1,5 +1,10 @@
 #include "models.h"
 
+bool llama_model_deepseek2::graph_consumes_exact_kv_tail() const {
+    // MLA uses a K-only cache and does not consume the standard exact-tail overlay.
+    return !hparams.is_mla();
+}
+
 float llama_model_deepseek2::get_yarn_attn_factor(const llama_cparams & cparams) const {
     // [TAG_DEEPSEEK2_YARN_LOG_MUL_FIX]
     // mscale == mscale_all_dim in the HF configs (yarn_apply_mscale in modeling_deepseek_v2.py), so the cos/sin magnitude cancels out to 1.0

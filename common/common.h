@@ -690,6 +690,28 @@ struct common_params {
     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
 
+    // Kept unresolved until the target model's canonical cache groups are known.
+    std::string kv_tail_tokens = "0";
+    ggml_type   kv_tail_type   = GGML_TYPE_COUNT;
+
+    // Preserve KVarN cache intent separately from its backing ggml types.
+    int32_t cache_kvarn_bits_k = 0;
+    int32_t cache_kvarn_bits_v = 0;
+    int32_t cache_kvarn_swa_bits_k = 0;
+    int32_t cache_kvarn_swa_bits_v = 0;
+    llama_kvarn_params kvarn = {
+        /*.type                =*/ LLAMA_KVARN_TYPE_DISABLED,
+        /*.key_bits            =*/ 0,
+        /*.value_bits          =*/ 0,
+        /*.swa_key_bits        =*/ 0,
+        /*.swa_value_bits      =*/ 0,
+        /*.group               =*/ 128,
+        /*.sinkhorn_iters      =*/ 16,
+        /*.sink_tokens         =*/ 128,
+        /*.window_chunk        =*/ 0,
+        /*.fail_if_unsupported =*/ true,
+    };
+
     size_t moe_cache_size      = 0;     // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
     float  moe_cache_cpu_share = 0.0f;  // share of the MoE cache misses computed on the CPU instead of uploaded
 

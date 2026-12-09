@@ -8799,7 +8799,7 @@ static void test_template_generation_prompt() {
         std::string input_text;
         for (const auto & part : params.prompt.parts) {
             reconstructed += part.text;
-            if (part.is_input) {
+            if (part.is_input()) {
                 input_text += part.text;
             }
         }

@@ -1489,30 +1489,10 @@ struct ggml_tensor * llama_model_loader::create_tensor(
 
         ggml_backend_buffer_type_t buft = nullptr;
 
-        // check overrides
-        if (tensor_buft_overrides) {
-            std::string tensor_name = tn.str();
-            for (const auto * overrides = tensor_buft_overrides; overrides->pattern != nullptr; ++overrides) {
-                std::regex pattern(overrides->pattern);
-                if (std::regex_search(tensor_name, pattern)) {
-                    if (overrides->buft == ggml_backend_cpu_buffer_type()) {
-                        // when overriding to a CPU buffer, consider the extra buffer types
-                        buft = select_weight_buft(hparams, t_meta, scale_meta, op, buft_list_cpu);
-                        if (use_mmap) {
-                            static std::once_flag once;
-                            std::call_once(once, [] {
-                                LLAMA_LOG_WARN("llama_model_loader: tensor overrides to CPU are used with mmap enabled - consider using --load-mode none for better performance\n");
-                            });
-                        }
-                    } else {
-                        buft = overrides->buft;
-                    }
-
-                    LLAMA_LOG_DEBUG("tensor %s (%zu MiB %s) buffer type overridden to %s\n",
-                            tensor_name.c_str(),
-                            ggml_nbytes(t_meta) / 1024 / 1024, ggml_type_name(t_meta->type),
-                            buft ? ggml_backend_buft_name(buft) : "none");
-                    break;
+        auto find_override = [&](const std::string & name) -> ggml_backend_buffer_type_t {
+            for (const auto * override = tensor_buft_overrides; override && override->pattern; ++override) {
+                if (std::regex_search(name, std::regex(override->pattern))) {
+                    return override->buft;
                 }
             }
             return nullptr;

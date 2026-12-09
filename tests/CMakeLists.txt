@@ -965,11 +965,16 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     endif()
 endif()
 
-add_executable(test-qk-sinq-graph test-qk-sinq-graph.cpp)
-target_include_directories(test-qk-sinq-graph PRIVATE ../src)
-target_compile_features(test-qk-sinq-graph PRIVATE cxx_std_17)
-target_link_libraries(test-qk-sinq-graph PRIVATE llama)
-add_test(NAME test-qk-sinq-graph COMMAND test-qk-sinq-graph)
+if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+    # This test directly exercises non-exported llama graph/model internals.
+    # A Windows shared-lib build intentionally exports only LLAMA_API symbols;
+    # compiling this internal test there cannot link by design.
+    add_executable(test-qk-sinq-graph test-qk-sinq-graph.cpp)
+    target_include_directories(test-qk-sinq-graph PRIVATE ../src)
+    target_compile_features(test-qk-sinq-graph PRIVATE cxx_std_17)
+    target_link_libraries(test-qk-sinq-graph PRIVATE llama)
+    add_test(NAME test-qk-sinq-graph COMMAND test-qk-sinq-graph)
+endif()
 add_executable(test-qk-sinq-backend test-qk-sinq-backend.cpp)
 target_include_directories(test-qk-sinq-backend PRIVATE ../src ../ggml/src)
 target_compile_features(test-qk-sinq-backend PRIVATE cxx_std_17)

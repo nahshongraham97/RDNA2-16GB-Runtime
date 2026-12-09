@@ -1290,7 +1290,7 @@ bool server_build_mtmd_part_layout(
     size_t total = 0;
     for (const auto & part : parts) {
         if (!part.text.empty()) {
-            ranges.push_back({total, part.is_input});
+            ranges.push_back({total, part.is_input()});
             total += part.text.size();
         }
     }
@@ -1792,7 +1792,7 @@ static json msty_autossd_pre_prompt_metadata(
                 for (const auto & part : actual.parts) {
                     if (!remaining) break;
                     const size_t take = std::min(remaining, part.text.size());
-                    if (take) parts.push_back({{"text", part.text.substr(0, take)}, {"is_input", part.is_input}});
+                    if (take) parts.push_back({{"text", part.text.substr(0, take)}, {"is_input", part.is_input()}});
                     remaining -= take;
                 }
                 if (remaining || parts.empty()) continue;
@@ -1832,7 +1832,7 @@ static json msty_autossd_pre_prompt_metadata(
                       for (const auto & part : actual.parts) {
                           if (!remaining) break;
                           const size_t take = std::min(remaining, part.text.size());
-                          if (take) parts.push_back({{"text", part.text.substr(0, take)}, {"is_input", part.is_input}});
+                          if (take) parts.push_back({{"text", part.text.substr(0, take)}, {"is_input", part.is_input()}});
                           remaining -= take;
                       }
                       if (!remaining && !parts.empty() && !duplicate)
@@ -2049,7 +2049,7 @@ json oaicompat_chat_params_parse(
     if (!out_session.prompt().parts.empty()) {
         json parts_arr = json::array();
         for (const auto & part : out_session.prompt().parts) {
-            parts_arr.push_back({{"is_input", part.is_input}, {"text", part.text}});
+            parts_arr.push_back({{"is_input", part.is_input()}, {"text", part.text}});
         }
         llama_params["prompt_parts"] = std::move(parts_arr);
     }

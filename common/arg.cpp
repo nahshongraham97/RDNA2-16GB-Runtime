@@ -333,6 +333,10 @@ const std::vector<ggml_type> kv_cache_types = {
     GGML_TYPE_Q2_1,
 };
 
+const std::vector<ggml_type> & common_kv_cache_types() {
+    return kv_cache_types;
+}
+
 ggml_type common_parse_kv_cache_type(const std::string & s) {
     for (const auto & type : kv_cache_types) {
         if (kv_cache_type_name(type) == s) {

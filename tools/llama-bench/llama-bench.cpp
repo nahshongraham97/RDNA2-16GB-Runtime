@@ -535,6 +535,155 @@ static void print_usage(int /* argc */, char ** argv) {
         "'first-last' or 'first-last+step' or 'first-last*mult'.\n");
 }
 
+static ggml_type ggml_type_from_name(const std::string & s) {
+    if (s == "f16") {
+        return GGML_TYPE_F16;
+    }
+    if (s == "bf16") {
+        return GGML_TYPE_BF16;
+    }
+    if (s == "f8_e4m3") {
+        return GGML_TYPE_F8_E4M3;
+    }
+    if (s == "q8_0") {
+        return GGML_TYPE_Q8_0;
+    }
+    if (s == "q4_0") {
+        return GGML_TYPE_Q4_0;
+    }
+    if (s == "q4_1") {
+        return GGML_TYPE_Q4_1;
+    }
+    if (s == "q5_0") {
+        return GGML_TYPE_Q5_0;
+    }
+    if (s == "q5_1") {
+        return GGML_TYPE_Q5_1;
+    }
+    if (s == "q6_0") {
+        return GGML_TYPE_Q6_0;
+    }
+    if (s == "q6_1") {
+        return GGML_TYPE_Q6_1;
+    }
+    if (s == "q3_0") {
+        return GGML_TYPE_Q3_0;
+    }
+    if (s == "q3_1") {
+        return GGML_TYPE_Q3_1;
+    }
+    if (s == "q2_0") {
+        return GGML_TYPE_Q2_0S;
+    }
+    if (s == "q2_1") {
+        return GGML_TYPE_Q2_1;
+    }
+    if (s == "iq4_nl") {
+        return GGML_TYPE_IQ4_NL;
+    }
+    return GGML_TYPE_COUNT;
+}
+
+static int32_t kvarn_bits_from_cache_type(const std::string & value) {
+    if (value == "kvarn2") {
+        return 2;
+    }
+    if (value == "kvarn3") {
+        return 3;
+    }
+    if (value == "kvarn4") {
+        return 4;
+    }
+    if (value == "kvarn5") {
+        return 5;
+    }
+    if (value == "kvarn6") {
+        return 6;
+    }
+    if (value == "kvarn8") {
+        return 8;
+    }
+    return 0;
+}
+
+static llama_kvarn_type kvarn_type_from_bits(int32_t key_bits, int32_t value_bits) {
+    return llama_kvarn_type_from_name(string_format("kvarn_k%dv%d_g128", key_bits, value_bits).c_str());
+}
+
+// layers that cannot use structured KVarN records (e.g. iSWA SWA layers) fall back to a
+// normal KV cache with this type; match the requested KVarN bit width instead of f16 so
+// the fallback layers do not dominate memory use (same mapping as common/arg.cpp)
+static ggml_type kvarn_fallback_cache_type(int32_t bits) {
+    switch (bits) {
+        case 2:  return GGML_TYPE_Q2_0S;
+        case 3:  return GGML_TYPE_Q3_0;
+        case 4:  return GGML_TYPE_Q4_0;
+        case 5:  return GGML_TYPE_Q5_0;
+        case 6:  return GGML_TYPE_Q6_0;
+        case 8:  return GGML_TYPE_Q8_0;
+        default: return GGML_TYPE_F16;
+    }
+}
+
+static bench_cache_type bench_cache_type_from_name(const std::string & s) {
+    if (s == "turbo2") {
+        fprintf(stderr, "cache type 'turbo2' was removed in v0.4.0; redirecting to 'kvarn2'\n");
+        return { kvarn_fallback_cache_type(2), 2 };
+    }
+    if (s == "turbo2_tcq") {
+        fprintf(stderr, "cache type 'turbo2_tcq' was removed in v0.4.0; redirecting to 'kvarn2'\n");
+        return { kvarn_fallback_cache_type(2), 2 };
+    }
+    if (s == "turbo3") {
+        fprintf(stderr, "cache type 'turbo3' was removed in v0.4.0; redirecting to 'kvarn3'\n");
+        return { kvarn_fallback_cache_type(3), 3 };
+    }
+    if (s == "turbo3_tcq") {
+        fprintf(stderr, "cache type 'turbo3_tcq' was removed in v0.4.0; redirecting to 'kvarn3'\n");
+        return { kvarn_fallback_cache_type(3), 3 };
+    }
+    if (s == "turbo4") {
+        fprintf(stderr, "cache type 'turbo4' was removed in v0.4.0; redirecting to 'kvarn4'\n");
+        return { kvarn_fallback_cache_type(4), 4 };
+    }
+    if (s == "turbo4_tcq") {
+        fprintf(stderr, "cache type 'turbo4_tcq' was removed in v0.4.0; redirecting to 'kvarn4'\n");
+        return { kvarn_fallback_cache_type(4), 4 };
+    }
+
+    if (const int32_t kvarn_bits = kvarn_bits_from_cache_type(s)) {
+        return { kvarn_fallback_cache_type(kvarn_bits), kvarn_bits };
+    }
+
+    return { ggml_type_from_name(s), 0 };
+}
+
+static void normalize_kvarn_cache_pair(bench_cache_type & key, bench_cache_type & value) {
+    if (key.kvarn_bits == 0 && value.kvarn_bits == 0) {
+        return;
+    }
+
+    if (key.kvarn_bits == 0) {
+        key = value;
+    } else if (value.kvarn_bits == 0) {
+        value = key;
+    }
+}
+
+static llama_kvarn_params kvarn_params_from_cache_pair(const bench_cache_type & key, const bench_cache_type & value) {
+    if (key.kvarn_bits == 0 && value.kvarn_bits == 0) {
+        return llama_kvarn_default_params();
+    }
+
+    const llama_kvarn_type type = kvarn_type_from_bits(key.kvarn_bits, value.kvarn_bits);
+    if (type == LLAMA_KVARN_TYPE_INVALID) {
+        throw std::invalid_argument(string_format("invalid KVarN cache type combination: kvarn%d/kvarn%d",
+                key.kvarn_bits, value.kvarn_bits));
+    }
+
+    return llama_kvarn_params_for_type(type);
+}
+
 static cmd_params parse_cmd_params(int argc, char ** argv) {
     cmd_params        params;
     std::string       arg;
@@ -655,8 +804,8 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
 
                 std::vector<bench_cache_type> types;
                 for (const auto & t : p) {
-                    ggml_type gt = common_parse_kv_cache_type(t);
-                    if (gt == GGML_TYPE_COUNT) {
+                    bench_cache_type type = bench_cache_type_from_name(t);
+                    if (type.ggml == GGML_TYPE_COUNT) {
                         invalid_param = true;
                         break;
                     }
@@ -675,8 +824,8 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
 
                 std::vector<bench_cache_type> types;
                 for (const auto & t : p) {
-                    ggml_type gt = common_parse_kv_cache_type(t);
-                    if (gt == GGML_TYPE_COUNT) {
+                    bench_cache_type type = bench_cache_type_from_name(t);
+                    if (type.ggml == GGML_TYPE_COUNT) {
                         invalid_param = true;
                         break;
                     }

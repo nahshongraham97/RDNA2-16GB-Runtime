@@ -1286,6 +1286,7 @@ struct llama_model_deepseek2 : public llama_model_base {
     llama_model_deepseek2(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
+    bool graph_consumes_exact_kv_tail() const override;
     float get_yarn_attn_factor(const llama_cparams & cparams) const override;
 
     struct graph : public llm_graph_context {
