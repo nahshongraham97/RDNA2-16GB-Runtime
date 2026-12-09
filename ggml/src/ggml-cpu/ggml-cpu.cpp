@@ -457,9 +457,6 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
     }
 
     switch (op->op) {
-        case GGML_OP_FLASH_ATTN_EXT:
-            // Q is read as F32 (a BF16 Q is not supported yet)
-            return op->src[0]->type == GGML_TYPE_F32 && (!ggml_flash_attn_ext_has_bias(op) || ggml_flash_attn_ext_bias_is_indexed(op));
         case GGML_OP_CUSTOM: {
             const char * id = ggml_internal_op_id(op);
             return id == NULL || ggml_cpu_internal_op_supported(id);
@@ -544,7 +541,11 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
             ggml_vec_dot_t    const kq_vec_dot     = ggml_get_type_traits_cpu(src1->type)->vec_dot;
             ggml_to_float_t   const v_to_float     = ggml_get_type_traits(src2->type)->to_float;
 
-            return q_to_vec_dot && kq_vec_dot && (src2->type == GGML_TYPE_F32 || v_to_float);
+            // Match the upstream CPU reference constraints for ordinary Flash Attention;
+            // KVarN inputs have already passed their dedicated validation above.
+            return src0->type == GGML_TYPE_F32 &&
+                   (!ggml_flash_attn_ext_has_bias(op) || ggml_flash_attn_ext_bias_is_indexed(op)) &&
+                   q_to_vec_dot && kq_vec_dot && (src2->type == GGML_TYPE_F32 || v_to_float);
         }
         case GGML_OP_OUT_PROD:
             return (

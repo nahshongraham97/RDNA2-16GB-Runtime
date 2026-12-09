@@ -3645,7 +3645,27 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                float   kq_scale,
                  int   il,
          ggml_tensor * k_scale,
-         ggml_tensor * v_scale) const {
+         ggml_tensor * v_scale,
+         ggml_tensor * k_tail,
+         ggml_tensor * v_tail,
+         ggml_tensor * kq_mask_tail,
+         ggml_tensor * kq_b_tail,
+         ggml_tensor * tail_read_idxs,
+         ggml_tensor * tail_query_order,
+         ggml_tensor * tail_run_desc,
+         llama_kv_tail_route tail_route,
+         enum ggml_flash_attn_ext_kvarn_domain kvarn_domain,
+         ggml_tensor * k_tail_current,
+         ggml_tensor * v_tail_current,
+         uint32_t tail_history_slots,
+         bool tail_bodyless,
+         ggml_tensor ** final_attn_op) const {
+    // Upstream represents dense and indexed relative-position bias through
+    // one table/index pair. The fork's exact-tail graph still needs to tell
+    // those apart when assembling the fallback mask.
+    ggml_tensor * kq_b = bias_idxs ? nullptr : bias;
+    ggml_tensor * bias_table = bias_idxs ? bias : nullptr;
+    ggml_tensor * bias_indices = bias_idxs;
     const bool v_trans = v->nb[1] > v->nb[2];
 
     // split the batch into streams if needed
@@ -3684,7 +3704,11 @@ ggml_tensor * llm_graph_context::build_attn_mha(
 
     ggml_tensor * cur;
 
-    const bool use_flash_attn = cparams.flash_attn && (!bias || bias_idxs);
+    const bool use_native_tail = k_tail != nullptr && tail_route == LLAMA_KV_TAIL_ROUTE_NATIVE;
+    GGML_ASSERT(!k_tail || tail_route != LLAMA_KV_TAIL_ROUTE_NONE);
+    GGML_ASSERT(!tail_read_idxs || use_native_tail);
+    const bool use_flash_attn = cparams.flash_attn && kq_b == nullptr &&
+            (k_tail == nullptr || use_native_tail);
     GGML_ASSERT(use_flash_attn || kv_rows == nullptr);
     GGML_ASSERT(!kv_rows || !k_tail);
     GGML_ASSERT(!bias_table || !k_tail);
@@ -3735,6 +3759,9 @@ ggml_tensor * llm_graph_context::build_attn_mha(
             if (k_tail_current) {
                 ggml_flash_attn_ext_set_kv_tail_history_slots(cur, int32_t(tail_history_slots));
             }
+        }
+        if (final_attn_op) {
+            *final_attn_op = cur;
         }
         res->add_fused_node({kv_rows ? LLM_FUSED_OP_FLASH_ATTN_KV_ROWS : LLM_FUSED_OP_FLASH_ATTN, cur, il});
 
@@ -4413,6 +4440,16 @@ ggml_tensor * llm_graph_context::build_attn(
         v = use_kvarn ? kvarn_ctx->get_v_for_attention(ctx0, il, kvarn_plan.native_attention) : mctx_cur->get_v(ctx0, il);
     }
 
+    ggml_tensor * q = q_cur;
+    ggml_tensor * kvarn_rot = use_kvarn ? llm_kvarn_rot_for_dim(
+            inp->self_kvarn_rot_64, inp->self_kvarn_rot_128,
+            inp->self_kvarn_rot_256, inp->self_kvarn_rot_512, q->ne[0]) : nullptr;
+    if (use_kvarn_q_rot) {
+        GGML_ASSERT(q->type == GGML_TYPE_F32);
+        GGML_ASSERT(kvarn_rot != nullptr);
+        q = ggml_kvarn_wht_aux(ctx0, q, kvarn_rot->ne[0]);
+    }
+
     // An explicit selection is in physical cache order, not the per-slice row-list order.
     ggml_tensor * kv_rows = kq_mask_override ? nullptr : inp->self_attn_mask.rows;
     ggml_tensor * kq_mask = kq_mask_override ? kq_mask_override : inp->get_kq_mask();
@@ -4422,8 +4459,129 @@ ggml_tensor * llm_graph_context::build_attn(
         kq_mask = ggml_add(ctx0, kq_mask_override, inp->get_kq_mask());
     }
 
-    ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il,
-            mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
+    ggml_tensor * k_tail = k_tail_written ? k_tail_written : mctx_cur->get_k_tail(ctx0, il);
+    ggml_tensor * v_tail = v_tail_written ? v_tail_written : mctx_cur->get_v_tail(ctx0, il);
+    const bool gather_k_tail = k_tail != nullptr;
+    const bool gather_v_tail = v_tail != nullptr;
+    ggml_tensor * tail_read_idxs = inp->get_tail_read_idxs();
+    llama_kv_tail_route tail_route = mctx_cur->get_tail_route(il);
+    if (use_kvarn && tail_route == LLAMA_KV_TAIL_ROUTE_NATIVE &&
+            !kvarn_plan.native_attention && q->ne[0] != 64 &&
+            (arch != LLM_ARCH_DFLASH || cparams.causal_attn)) {
+        tail_route = LLAMA_KV_TAIL_ROUTE_GENERIC;
+    }
+    if (tail_route != LLAMA_KV_TAIL_ROUTE_NONE) {
+        GGML_ASSERT(mctx_cur->get_tail_explicit_bias(il) == (kq_b != nullptr) &&
+                "KV tail route bias contract does not match the model graph");
+    }
+
+    ggml_tensor * k_tail_current = nullptr;
+    ggml_tensor * v_tail_current = nullptr;
+    if (compact_tail && k_cur && v_cur) {
+        k_tail_current = prepare_compact_tail_current(ctx0, k_tail, k_cur);
+        v_tail_current = prepare_compact_tail_current(ctx0, v_tail, v_cur);
+        if (tail_route != LLAMA_KV_TAIL_ROUTE_NATIVE) {
+            k_tail = ggml_concat(ctx0, k_tail, k_tail_current, 2);
+            v_tail = ggml_concat(ctx0, v_tail, v_tail_current, 2);
+            k_tail_current = nullptr;
+            v_tail_current = nullptr;
+        }
+    }
+
+    const bool use_indexed_tail = gather_k_tail && gather_v_tail && tail_read_idxs &&
+            tail_route == LLAMA_KV_TAIL_ROUTE_NATIVE;
+    if (!use_indexed_tail && !use_kvarn && mctx_cur->get_tail_tokens() > 0) {
+        if (!k_tail) {
+            k_tail = mctx_cur->get_k_tail_fallback(ctx0, il, inp->self_tail_body_read_idxs);
+        }
+        if (!v_tail) {
+            v_tail = mctx_cur->get_v_tail_fallback(ctx0, il, inp->self_tail_body_read_idxs);
+        }
+    }
+    if (k_tail && !use_indexed_tail) {
+        GGML_ASSERT(v_tail && tail_read_idxs);
+        auto gather_tail = [&](ggml_tensor * value) {
+            const int64_t n_embd_head = value->ne[0];
+            const int64_t n_heads = value->ne[1];
+            value = ggml_reshape_2d(ctx0, value, n_embd_head*n_heads, value->ne[2]);
+            ggml_tensor * read_idxs = ggml_reshape_1d(ctx0, tail_read_idxs,
+                    tail_read_idxs->ne[0]*ubatch.n_tokens);
+            value = ggml_get_rows_as(ctx0, value, read_idxs, value->type);
+            return ggml_reshape_4d(ctx0, value, n_embd_head, n_heads,
+                    tail_read_idxs->ne[0], ubatch.n_tokens);
+        };
+        if (gather_k_tail) {
+            k_tail = gather_tail(k_tail);
+        }
+        if (gather_v_tail) {
+            v_tail = gather_tail(v_tail);
+        }
+    }
+
+    if (use_kvarn && k_tail) {
+        GGML_ASSERT(v_tail && kvarn_rot);
+        k_tail = ggml_kvarn_wht_aux(ctx0, k_tail, kvarn_rot->ne[0]);
+        if (use_kvarn_rotated_domain) {
+            v_tail = ggml_kvarn_wht_aux(ctx0, v_tail, kvarn_rot->ne[0]);
+        }
+        if (k_tail_current) {
+            k_tail_current = ggml_kvarn_wht_aux(ctx0, k_tail_current, kvarn_rot->ne[0]);
+            if (use_kvarn_rotated_domain) {
+                v_tail_current = ggml_kvarn_wht_aux(ctx0, v_tail_current, kvarn_rot->ne[0]);
+            }
+        }
+    }
+
+    ggml_tensor * kq_mask_tail = tail_route == LLAMA_KV_TAIL_ROUTE_NONE ? nullptr : inp->get_kq_mask_tail();
+    ggml_tensor * kq_b_tail = build_attn_bias_tail(
+            kq_b, inp->get_tail_bias_read_idxs(), kq_mask_tail);
+    if (kq_mask_override && kq_mask_tail) {
+        ggml_tensor * selected = build_attn_bias_tail(
+                kq_mask_override, inp->get_tail_bias_read_idxs(), kq_mask_tail);
+        selected = ggml_cast(ctx0, selected, kq_mask_tail->type);
+        GGML_ASSERT(ggml_are_same_shape(selected, kq_mask_tail));
+        kq_mask_tail = ggml_add(ctx0, kq_mask_tail, selected);
+    }
+
+    ggml_tensor * body_mask = kq_mask;
+    ggml_tensor * body_bias = kq_b;
+    if (!mctx_cur->has_kv_body(il)) {
+        GGML_ASSERT(compact_tail && !use_kvarn);
+        const auto * route = mctx_cur->get_tail_layer_route(il);
+        GGML_ASSERT(route);
+        build_empty_kv_body(ctx0, k_cur ? k_cur : k_tail, v_cur ? v_cur : v_tail,
+                route->body_type_k, route->body_type_v, kq_mask, kq_b,
+                k, v, body_mask, body_bias);
+    }
+
+    ggml_tensor * final_tail_op = nullptr;
+    ggml_tensor * cur = build_attn_mha(q, k, v, body_mask, kv_rows, body_bias, nullptr,
+            sinks, v_mla, 0, kq_scale, il,
+            mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il),
+            k_tail, v_tail, kq_mask_tail, kq_b_tail,
+            use_indexed_tail ? tail_read_idxs : nullptr,
+            (use_indexed_tail || use_kvarn) ? inp->get_tail_query_order() : nullptr,
+            (use_indexed_tail || use_kvarn) ? inp->get_tail_run_desc() : nullptr,
+            tail_route, kvarn_domain, k_tail_current, v_tail_current,
+            mctx_cur->get_tail_slots(), !mctx_cur->has_kv_body(il), &final_tail_op);
+    if (use_kvarn) {
+        llm_flash_attn_ext_set_kvarn_domain(cur, kvarn_domain);
+    }
+    if (use_kvarn && arch == LLM_ARCH_DFLASH && !cparams.causal_attn &&
+            kvarn_plan.native_attention) {
+        validate_native_kvarn_noncausal_operation(mctx_cur, il, final_tail_op);
+    }
+    if (tail_route == LLAMA_KV_TAIL_ROUTE_NATIVE) {
+        validate_native_tail_operation(mctx_cur, il, final_tail_op);
+    }
+    if (compact_tail && k_cur && v_cur) {
+        if (ggml_tensor * written = mctx_cur->cpy_k_tail(ctx0, k_cur, inp->self_tail_idxs, il, cur)) {
+            ggml_build_forward_expand(gf, written);
+        }
+        if (ggml_tensor * written = mctx_cur->cpy_v_tail(ctx0, v_cur, inp->self_tail_idxs, il, cur)) {
+            ggml_build_forward_expand(gf, written);
+        }
+    }
     cb(cur, "kqv_out", il);
 
     if (use_kvarn_rotated_domain) {
@@ -4675,7 +4833,7 @@ static ggml_tensor * build_attn_iswa_impl(
     const auto * route_mask = is_swa ? inp->get_kq_mask_swa() : inp->get_kq_mask();
     GGML_ASSERT(route_mask->ne[3] > 0 && q_cur->ne[2] % route_mask->ne[3] == 0);
     const uint32_t query_tokens_per_stream = uint32_t(q_cur->ne[2] / route_mask->ne[3]);
-    const bool kvarn_native_attention = !bias_table && llm_kvarn_native_attention_for(
+    const bool kvarn_native_attention = !bias_idxs && llm_kvarn_native_attention_for(
         kvarn_ctx, arch, cparams.causal_attn, is_swa, il, (int) q_cur->ne[0]) &&
         (!is_swa || route_mask->ne[3] == 1 || query_tokens_per_stream == 1);
     const auto kvarn_plan = use_kvarn ? llama_kvarn_plan_attention(
@@ -4801,8 +4959,144 @@ static ggml_tensor * build_attn_iswa_impl(
             inp->self_kvarn_rot_64, inp->self_kvarn_rot_128,
             inp->self_kvarn_rot_256, inp->self_kvarn_rot_512, q->ne[0]) : nullptr;
 
-    ggml_tensor * cur = gctx.build_attn_mha(q, k, v, kq_mask, kv_rows, bias, bias_idxs, sinks, v_mla, 0, kq_scale, il,
-            mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
+    if (use_kvarn_q_rot) {
+        GGML_ASSERT(q->type == GGML_TYPE_F32);
+        GGML_ASSERT(kvarn_rot != nullptr);
+        q = ggml_kvarn_wht_aux(ctx0, q, kvarn_rot->ne[0]);
+    }
+
+    ggml_tensor * kq_b = bias_idxs ? nullptr : bias;
+    ggml_tensor * bias_table = bias_idxs ? bias : nullptr;
+    ggml_tensor * bias_indices = bias_idxs;
+    ggml_tensor * k_tail = k_tail_written ? k_tail_written : mctx_cur->get_k_tail(ctx0, il);
+    ggml_tensor * v_tail = v_tail_written ? v_tail_written : mctx_cur->get_v_tail(ctx0, il);
+    const bool gather_k_tail = k_tail != nullptr;
+    const bool gather_v_tail = v_tail != nullptr;
+    ggml_tensor * tail_read_idxs = inp->get_tail_read_idxs(is_swa);
+    llama_kv_tail_route tail_route = mctx_cur->get_tail_route(il);
+    if (use_kvarn && tail_route == LLAMA_KV_TAIL_ROUTE_NATIVE &&
+            !kvarn_plan.native_attention && q->ne[0] != 64 &&
+            (arch != LLM_ARCH_DFLASH || cparams.causal_attn)) {
+        tail_route = LLAMA_KV_TAIL_ROUTE_GENERIC;
+    }
+    if (bias_table && tail_route != LLAMA_KV_TAIL_ROUTE_NONE) {
+        // Indexed bias and exact-tail attention share source slots. Materialize
+        // the relative bias for both score branches before the common softmax.
+        GGML_ASSERT(tail_route == LLAMA_KV_TAIL_ROUTE_GENERIC);
+        kq_b = ggml_scale(ctx0,
+                build_indexed_bias_dense(ctx0, bias_table, bias_indices, kq_mask),
+                1.0f/kq_scale);
+        bias_table = nullptr;
+        bias_indices = nullptr;
+    }
+    if (tail_route != LLAMA_KV_TAIL_ROUTE_NONE) {
+        GGML_ASSERT(mctx_cur->get_tail_explicit_bias(il) == (kq_b != nullptr) &&
+                "KV tail route bias contract does not match the model graph");
+    }
+
+    ggml_tensor * k_tail_current = nullptr;
+    ggml_tensor * v_tail_current = nullptr;
+    if (compact_tail && k_cur && v_cur) {
+        k_tail_current = prepare_compact_tail_current(ctx0, k_tail, k_cur);
+        v_tail_current = prepare_compact_tail_current(ctx0, v_tail, v_cur);
+        if (tail_route != LLAMA_KV_TAIL_ROUTE_NATIVE) {
+            k_tail = ggml_concat(ctx0, k_tail, k_tail_current, 2);
+            v_tail = ggml_concat(ctx0, v_tail, v_tail_current, 2);
+            k_tail_current = nullptr;
+            v_tail_current = nullptr;
+        }
+    }
+
+    const bool use_indexed_tail = gather_k_tail && gather_v_tail && tail_read_idxs &&
+            tail_route == LLAMA_KV_TAIL_ROUTE_NATIVE;
+    if (!use_indexed_tail && !use_kvarn && mctx_cur->get_tail_tokens() > 0) {
+        if (!k_tail) {
+            k_tail = mctx_cur->get_k_tail_fallback(ctx0, il, inp->get_tail_body_read_idxs(is_swa));
+        }
+        if (!v_tail) {
+            v_tail = mctx_cur->get_v_tail_fallback(ctx0, il, inp->get_tail_body_read_idxs(is_swa));
+        }
+    }
+    if (k_tail && !use_indexed_tail) {
+        GGML_ASSERT(v_tail && tail_read_idxs);
+        const auto gather_tail = [&](ggml_tensor * value) {
+            const int64_t n_embd_head = value->ne[0];
+            const int64_t n_heads = value->ne[1];
+            value = ggml_reshape_2d(ctx0, value, n_embd_head*n_heads, value->ne[2]);
+            ggml_tensor * read_idxs = ggml_reshape_1d(ctx0, tail_read_idxs,
+                    tail_read_idxs->ne[0]*ubatch.n_tokens);
+            value = ggml_get_rows_as(ctx0, value, read_idxs, value->type);
+            return ggml_reshape_4d(ctx0, value, n_embd_head, n_heads,
+                    tail_read_idxs->ne[0], ubatch.n_tokens);
+        };
+        if (gather_k_tail) {
+            k_tail = gather_tail(k_tail);
+        }
+        if (gather_v_tail) {
+            v_tail = gather_tail(v_tail);
+        }
+    }
+    if (use_kvarn && k_tail) {
+        GGML_ASSERT(v_tail && kvarn_rot);
+        k_tail = ggml_kvarn_wht_aux(ctx0, k_tail, kvarn_rot->ne[0]);
+        if (use_kvarn_rotated_domain) {
+            v_tail = ggml_kvarn_wht_aux(ctx0, v_tail, kvarn_rot->ne[0]);
+        }
+        if (k_tail_current) {
+            k_tail_current = ggml_kvarn_wht_aux(ctx0, k_tail_current, kvarn_rot->ne[0]);
+            if (use_kvarn_rotated_domain) {
+                v_tail_current = ggml_kvarn_wht_aux(ctx0, v_tail_current, kvarn_rot->ne[0]);
+            }
+        }
+    }
+
+    ggml_tensor * kq_mask_tail = tail_route == LLAMA_KV_TAIL_ROUTE_NONE ? nullptr :
+            inp->get_kq_mask_tail(is_swa);
+    ggml_tensor * kq_b_tail = gctx.build_attn_bias_tail(
+            kq_b, inp->get_tail_bias_read_idxs(is_swa), kq_mask_tail);
+    ggml_tensor * body_mask = kq_mask;
+    ggml_tensor * body_bias = kq_b;
+    if (!mctx_cur->has_kv_body(il)) {
+        GGML_ASSERT(compact_tail && !use_kvarn && is_swa);
+        const auto * route = mctx_cur->get_tail_layer_route(il);
+        GGML_ASSERT(route);
+        build_empty_kv_body(ctx0, k_cur ? k_cur : k_tail, v_cur ? v_cur : v_tail,
+                route->body_type_k, route->body_type_v, kq_mask, kq_b,
+                k, v, body_mask, body_bias);
+    }
+
+    ggml_tensor * mha_bias = bias_table ? bias_table : body_bias;
+    ggml_tensor * mha_bias_idxs = bias_table ? bias_indices : nullptr;
+    ggml_tensor * final_tail_op = nullptr;
+    ggml_tensor * cur = gctx.build_attn_mha(q, k, v, body_mask, kv_rows,
+            mha_bias, mha_bias_idxs, sinks, v_mla, 0, kq_scale, il,
+            mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il),
+            k_tail, v_tail, kq_mask_tail, kq_b_tail,
+            use_indexed_tail ? tail_read_idxs : nullptr,
+            (use_indexed_tail || use_kvarn) ? inp->get_tail_query_order(is_swa) : nullptr,
+            (use_indexed_tail || use_kvarn) ? inp->get_tail_run_desc(is_swa) : nullptr,
+            tail_route, kvarn_domain, k_tail_current, v_tail_current,
+            mctx_cur->get_tail_slots(), !mctx_cur->has_kv_body(il), &final_tail_op);
+    if (use_kvarn) {
+        llm_flash_attn_ext_set_kvarn_domain(cur, kvarn_domain);
+    }
+    if (use_kvarn && arch == LLM_ARCH_DFLASH && !cparams.causal_attn &&
+            kvarn_plan.native_attention) {
+        validate_native_kvarn_noncausal_operation(mctx_cur, il, final_tail_op);
+    }
+    if (tail_route == LLAMA_KV_TAIL_ROUTE_NATIVE) {
+        validate_native_tail_operation(mctx_cur, il, final_tail_op);
+    }
+    if (compact_tail && k_cur && v_cur) {
+        if (ggml_tensor * written = mctx_cur->cpy_k_tail(
+                    ctx0, k_cur, inp->get_tail_idxs(is_swa), il, cur)) {
+            ggml_build_forward_expand(gf, written);
+        }
+        if (ggml_tensor * written = mctx_cur->cpy_v_tail(
+                    ctx0, v_cur, inp->get_tail_idxs(is_swa), il, cur)) {
+            ggml_build_forward_expand(gf, written);
+        }
+    }
     gctx.cb(cur, "kqv_out", il);
 
     if (use_kvarn_rotated_domain) {

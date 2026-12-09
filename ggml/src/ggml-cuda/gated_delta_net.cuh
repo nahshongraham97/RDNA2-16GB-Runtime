@@ -40,3 +40,15 @@ bool ggml_cuda_gated_delta_net_prologue_supported(int device, const ggml_tensor 
 void ggml_cuda_op_gated_delta_net_prologue(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
                                            ggml_cuda_gated_delta_net_fused_cache cache,
                                            ggml_cuda_gated_delta_net_prologue pro);
+
+// fused Qwen3.5 GDN gate & beta computation:
+ // gate = softplus(cur @ w_alpha^T + dt_bias) * ssm_a, beta = sigmoid(cur @ w_beta^T)
+ void ggml_cuda_op_fused_gdn_gate_beta(
+         ggml_backend_cuda_context & ctx,
+         const ggml_tensor * cur,
+         const ggml_tensor * w_alpha,
+         const ggml_tensor * dt_bias,
+         const ggml_tensor * ssm_a,
+         const ggml_tensor * w_beta,
+         ggml_tensor *       gate_dst,
+         ggml_tensor *       beta_dst);

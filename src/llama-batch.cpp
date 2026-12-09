@@ -33,7 +33,8 @@ std::vector<llama_ubatch_span> llama_ubatch_get_spans(const llama_ubatch & ubatc
     return res;
 }
 
-llama_batch_allocr::llama_batch_allocr(uint32_t n_pos_per_embd, bool allow_mixed) : n_pos_per_embd(n_pos_per_embd), allow_mixed(allow_mixed) {
+llama_batch_allocr::llama_batch_allocr(uint32_t n_pos_per_embd, bool allow_sparse_positions, bool allow_mixed) :
+    n_pos_per_embd(n_pos_per_embd), allow_sparse_positions(allow_sparse_positions), allow_mixed(allow_mixed) {
     const char * LLAMA_BATCH_DEBUG = getenv("LLAMA_BATCH_DEBUG");
     debug = LLAMA_BATCH_DEBUG ? atoi(LLAMA_BATCH_DEBUG) : 0;
 

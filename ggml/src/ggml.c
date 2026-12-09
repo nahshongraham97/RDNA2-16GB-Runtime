@@ -5759,9 +5759,114 @@ void ggml_flash_attn_ext_add_sinks(
     ggml_flash_attn_ext_set_sinks(a, sinks);
 }
 
+void ggml_flash_attn_ext_add_kv_tail(
+        struct ggml_tensor * a,
+        struct ggml_tensor * k_tail,
+        struct ggml_tensor * v_tail,
+        struct ggml_tensor * mask_tail,
+        struct ggml_tensor * query_order,
+        struct ggml_tensor * run_desc) {
+    GGML_ASSERT(a != NULL && a->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT(k_tail != NULL && v_tail != NULL && mask_tail != NULL && query_order != NULL && run_desc != NULL);
+    GGML_ASSERT(a->src[5] == NULL && a->src[6] == NULL && a->src[7] == NULL && a->src[8] == NULL && a->src[9] == NULL);
+    GGML_ASSERT((k_tail->type == GGML_TYPE_F32 || k_tail->type == GGML_TYPE_F16 || k_tail->type == GGML_TYPE_BF16) &&
+                (v_tail->type == GGML_TYPE_F32 || v_tail->type == GGML_TYPE_F16 || v_tail->type == GGML_TYPE_BF16));
+    GGML_ASSERT(mask_tail->type == GGML_TYPE_F16);
+    GGML_ASSERT(query_order->type == GGML_TYPE_I32 && query_order->ne[1] == run_desc->ne[1]);
+    GGML_ASSERT(run_desc->type == GGML_TYPE_I32 &&
+            run_desc->ne[0] >= 6 + mask_tail->ne[0] && run_desc->ne[1] > 0);
+
+    a->src[5] = k_tail;
+    a->src[6] = v_tail;
+    a->src[7] = mask_tail;
+    a->src[8] = query_order;
+    a->src[9] = run_desc;
+}
+
+void ggml_flash_attn_ext_set_kv_tail_bodyless(struct ggml_tensor * a) {
+    GGML_ASSERT(a != NULL && a->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT(a->src[5] != NULL && a->src[6] != NULL && a->src[7] != NULL &&
+                a->src[8] != NULL && a->src[9] != NULL);
+    ggml_set_op_params_i32(a, GGML_FLASH_ATTN_EXT_OP_PARAM_TAIL_BODYLESS, 1);
+}
+
+void ggml_flash_attn_ext_set_kv_tail_history_slots(
+        struct ggml_tensor * a,
+        int32_t              history_slots) {
+    GGML_ASSERT(a != NULL && a->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT(a->src[5] != NULL && a->src[6] != NULL && a->src[10] != NULL && a->src[11] != NULL);
+    GGML_ASSERT(history_slots > 0 && history_slots <= a->src[5]->ne[1] &&
+            history_slots <= a->src[6]->ne[1]);
+    ggml_set_op_params_i32(a, GGML_FLASH_ATTN_EXT_OP_PARAM_TAIL_HISTORY_SLOTS, history_slots);
+}
+
+struct ggml_tensor * ggml_kv_tail_attention_merge(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * body_attn,
+        struct ggml_tensor  * k_tail,
+        struct ggml_tensor  * v_tail,
+        struct ggml_tensor  * mask_tail,
+        struct ggml_tensor  * query_order,
+        struct ggml_tensor  * run_desc) {
+    GGML_UNUSED(ctx);
+    GGML_ASSERT(body_attn != NULL && body_attn->op == GGML_OP_FLASH_ATTN_EXT);
+    ggml_flash_attn_ext_add_kv_tail(body_attn, k_tail, v_tail, mask_tail, query_order, run_desc);
+    return body_attn;
+}
+
+struct ggml_tensor * ggml_kv_tail_attention_merge_segmented(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * body_attn,
+        struct ggml_tensor  * k_history,
+        struct ggml_tensor  * v_history,
+        struct ggml_tensor  * k_current,
+        struct ggml_tensor  * v_current,
+        struct ggml_tensor  * mask_tail,
+        struct ggml_tensor  * query_order,
+        struct ggml_tensor  * run_desc) {
+    GGML_UNUSED(ctx);
+    GGML_ASSERT(k_current != NULL && v_current != NULL);
+    GGML_ASSERT(k_history->type == k_current->type && v_history->type == v_current->type);
+    GGML_ASSERT(k_history->ne[0] == k_current->ne[0] && k_history->ne[2] == k_current->ne[2]);
+    GGML_ASSERT(v_history->ne[0] == v_current->ne[0] && v_history->ne[2] == v_current->ne[2]);
+    ggml_flash_attn_ext_add_kv_tail(
+            body_attn, k_history, v_history, mask_tail, query_order, run_desc);
+    GGML_ASSERT(body_attn->src[10] == NULL && body_attn->src[11] == NULL);
+    body_attn->src[10] = k_current;
+    body_attn->src[11] = v_current;
+    return body_attn;
+}
+
 // deprecated
 bool ggml_flash_attn_ext_has_indexed_bias(const struct ggml_tensor * a) {
     return ggml_flash_attn_ext_bias_is_indexed(a);
+}
+
+bool ggml_validate_flash_attn_ext_indexed_bias(const struct ggml_tensor * a) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+    const struct ggml_tensor * table   = a->src[6];
+    const struct ggml_tensor * indices = a->src[7];
+    const struct ggml_tensor * rows    = a->src[5];
+    const bool has_tail = rows && rows->type != GGML_TYPE_I32;
+    if (!ggml_flash_attn_ext_has_indexed_bias(a)) {
+        return has_tail || (!table && !indices);
+    }
+    if (has_tail) {
+        return false;
+    }
+
+    const struct ggml_tensor * q    = a->src[0];
+    const struct ggml_tensor * k    = a->src[1];
+    const struct ggml_tensor * mask = a->src[3];
+    return q && k && a->src[2] && mask && table && indices &&
+        mask->type == GGML_TYPE_F16 && ggml_is_contiguous(mask) &&
+        mask->ne[0] == (rows ? rows->ne[0] : k->ne[1]) && mask->ne[1] == q->ne[1] &&
+        mask->ne[2] == 1 && mask->ne[3] == q->ne[3] &&
+        (!rows || (rows->type == GGML_TYPE_I32 && ggml_is_contiguous(rows) && ggml_is_matrix(rows) && rows->ne[1] == q->ne[3])) &&
+        table->type == GGML_TYPE_F32 && ggml_is_contiguous(table) && table->ne[0] > 0 && table->ne[1] == q->ne[2] &&
+        (q->ne[1] == 0 || q->ne[3] <= INT64_MAX/q->ne[1]) && table->ne[2] == q->ne[1]*q->ne[3] && table->ne[3] == 1 &&
+        indices->type == GGML_TYPE_I32 && ggml_is_contiguous(indices) && ggml_is_matrix(indices) &&
+        indices->ne[0] == mask->ne[0] && indices->ne[1] == table->ne[2];
 }
 
 static bool ggml_flash_attn_ext_set_bias_validate(const struct ggml_tensor * a) {

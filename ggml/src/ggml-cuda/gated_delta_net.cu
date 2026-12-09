@@ -40,7 +40,7 @@ static __device__ __forceinline__ float gdn_rms_norm_scale(const float * row, co
 }
 
 // prologue: q and k are the raw rows, beta the logits and g the alpha of the gate (see ggml_cuda_gated_delta_net_prologue)
-template <int S_v, bool KDA, bool keep_rs_t, bool replay = false, int cols_per_warp = gdn_cols_per_warp, bool prologue = false>
+template <int S_v, bool KDA, bool keep_rs_t, bool replay = false, int cols_per_warp = gdn_cols_per_warp, bool vec4_col = false, bool prologue = false>
 __global__ void __launch_bounds__((ggml_cuda_get_physical_warp_size() < S_v ? ggml_cuda_get_physical_warp_size() : S_v) * 4, 2)
 gated_delta_net_cuda(const float * q,
                                      const float * k,
@@ -373,7 +373,7 @@ static void launch_gated_delta_net(
             (sq1 % 4 == 0) && (sq2 % 4 == 0) && (sq3 % 4 == 0) &&
             (!replay || (((uintptr_t(rep.pk) & 15) == 0) && (rep.sk1 % 4 == 0) && (rep.sk2 % 4 == 0) && (rep.sk3 % 4 == 0) &&
                 (rep.st[0] == nullptr || (((uintptr_t(rep.st[0]) & 15) == 0) && (rep.st2[0] % 4 == 0) && (rep.st3[0] % 4 == 0)))));
-        if (can_vec4) {
+        if (can_vec4 && !prologue) {
             const int target_cu = 2 * nsm;
             int num_warps = 4;
             while (num_warps > 1 && H * n_seqs * (S_v / num_warps) < target_cu) {
@@ -411,7 +411,7 @@ static void launch_gated_delta_net(
     if constexpr (!KDA && !keep_rs_t) {
         if (prologue) {
             GGML_ASSERT(S_v == 128);
-            ggml_cuda_kernel_launch(gated_delta_net_cuda<128, false, false, replay, gdn_cols_per_warp, true>, launch_params,
+            ggml_cuda_kernel_launch(gated_delta_net_cuda<128, false, false, replay, gdn_cols_per_warp, true, true>, launch_params,
                 q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
                 n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
                 sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep);
@@ -693,4 +693,142 @@ void ggml_cuda_op_gated_delta_net_prologue(
         ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_cuda_gated_delta_net_fused_cache cache,
         ggml_cuda_gated_delta_net_prologue pro) {
     ggml_cuda_op_gated_delta_net_impl(ctx, dst, &cache, &pro);
+}
+
+// Qwen3.5 gate/beta fusion retained from the RDNA2 fork.
+template <int B_TILE, bool CHECK_BOUNDS>
+__launch_bounds__(256)
+static __global__ void fused_gdn_gate_beta_f32(
+        const float * __restrict__ cur,
+        const float * __restrict__ w_alpha,
+        const float * __restrict__ dt_bias,
+        const float * __restrict__ ssm_a,
+        const float * __restrict__ w_beta,
+        float * __restrict__       gate_dst,
+        float * __restrict__       beta_dst,
+        const int                  K2,
+        const int                  H_v,
+        const int                  B_total) {
+    const int tid     = threadIdx.x;
+    const int warp_id = tid / WARP_SIZE;
+    const int lane_id = tid % WARP_SIZE;
+
+    const bool is_beta = (int) blockIdx.x >= H_v;
+    const int  h       = is_beta ? ((int) blockIdx.x - H_v) : (int) blockIdx.x;
+    const int  b0      = (int) blockIdx.y * B_TILE;
+
+    const float2 * __restrict__ x2 = (const float2 *) ((is_beta ? w_beta : w_alpha) + int64_t(h) * (2 * int64_t(K2)));
+    const float2 * __restrict__ y2 = (const float2 *) (cur + int64_t(b0) * (2 * int64_t(K2)));
+
+    float sumf[B_TILE];
+#pragma unroll
+    for (int j = 0; j < B_TILE; ++j) {
+        sumf[j] = 0.0f;
+    }
+
+    for (int col2 = tid; col2 < K2; col2 += 256) {
+        const float2 tmpx = x2[col2];
+#pragma unroll
+        for (int j = 0; j < B_TILE; ++j) {
+            if (!CHECK_BOUNDS || b0 + j < B_total) {
+                const float2 tmpy = y2[int64_t(j) * K2 + col2];
+                ggml_cuda_mad(sumf[j], tmpx.x, tmpy.x);
+                ggml_cuda_mad(sumf[j], tmpx.y, tmpy.y);
+            }
+        }
+    }
+
+    constexpr int nwarps = 256 / WARP_SIZE;
+    __shared__ float buf_iw[B_TILE][nwarps];
+
+#pragma unroll
+    for (int j = 0; j < B_TILE; ++j) {
+        const float wsum = warp_reduce_sum<WARP_SIZE>(sumf[j]);
+        if (lane_id == 0) {
+            buf_iw[j][warp_id] = wsum;
+        }
+    }
+    __syncthreads();
+
+    if (warp_id == 0) {
+        const float bias_val = is_beta ? 0.0f : dt_bias[h];
+        const float a_val    = is_beta ? 0.0f : ssm_a[h];
+        float * __restrict__ out_ptr = is_beta ? beta_dst : gate_dst;
+
+#pragma unroll
+        for (int j = 0; j < B_TILE; ++j) {
+            if (!CHECK_BOUNDS || b0 + j < B_total) {
+                float val = (lane_id < nwarps) ? buf_iw[j][lane_id] : 0.0f;
+                val = warp_reduce_sum<nwarps>(val);
+                if (lane_id == 0) {
+                    if (is_beta) {
+                        out_ptr[int64_t(b0 + j) * H_v + h] = 1.0f / (1.0f + expf(-val));
+                    } else {
+                        const float x_sp = val + bias_val;
+                        const float sp   = (x_sp > 20.0f) ? x_sp : log1pf(expf(x_sp));
+                        out_ptr[int64_t(b0 + j) * H_v + h] = sp * a_val;
+                    }
+                }
+            }
+        }
+    }
+}
+
+void ggml_cuda_op_fused_gdn_gate_beta(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * cur,
+        const ggml_tensor * w_alpha,
+        const ggml_tensor * dt_bias,
+        const ggml_tensor * ssm_a,
+        const ggml_tensor * w_beta,
+        ggml_tensor *       gate_dst,
+        ggml_tensor *       beta_dst) {
+    GGML_ASSERT(cur->type == GGML_TYPE_F32 && w_alpha->type == GGML_TYPE_F32 && w_beta->type == GGML_TYPE_F32);
+    GGML_ASSERT(dt_bias->type == GGML_TYPE_F32 && ssm_a->type == GGML_TYPE_F32);
+    GGML_ASSERT(gate_dst->type == GGML_TYPE_F32 && beta_dst->type == GGML_TYPE_F32);
+
+    const int K       = (int) w_alpha->ne[0];
+    const int H_v     = (int) w_alpha->ne[1];
+    const int B_total = (int) ggml_nrows(cur);
+    GGML_ASSERT(K % 2 == 0);
+    GGML_ASSERT(B_total > 0);
+    GGML_ASSERT(w_beta->ne[0] == K && w_beta->ne[1] == H_v);
+    GGML_ASSERT(ggml_nelements(dt_bias) == H_v && ggml_nelements(ssm_a) == H_v);
+    GGML_ASSERT(ggml_nelements(gate_dst) == int64_t(H_v) * B_total);
+    GGML_ASSERT(ggml_nelements(beta_dst) == int64_t(H_v) * B_total);
+
+    const int K2 = K / 2;
+    const float * cur_d     = (const float *) cur->data;
+    const float * wa_d      = (const float *) w_alpha->data;
+    const float * dt_d      = (const float *) dt_bias->data;
+    const float * a_d       = (const float *) ssm_a->data;
+    const float * wb_d      = (const float *) w_beta->data;
+    float *       gate_d    = (float *) gate_dst->data;
+    float *       beta_d    = (float *) beta_dst->data;
+    cudaStream_t  stream    = ctx.stream();
+
+    const dim3 block_dims(256, 1, 1);
+    auto launch = [&](auto b_tile_c, auto check_c) {
+        constexpr int  B_TILE = decltype(b_tile_c)::value;
+        constexpr bool CHECK  = decltype(check_c)::value;
+        const int      gy     = (B_total + B_TILE - 1) / B_TILE;
+        const dim3     grid_dims(2 * H_v, gy, 1);
+        const ggml_cuda_kernel_launch_params lp(grid_dims, block_dims, 0, stream);
+        ggml_cuda_kernel_launch(fused_gdn_gate_beta_f32<B_TILE, CHECK>, lp,
+            cur_d, wa_d, dt_d, a_d, wb_d, gate_d, beta_d, K2, H_v, B_total);
+    };
+
+    if (B_total == 1) {
+        launch(std::integral_constant<int, 1>{}, std::false_type{});
+    } else if (B_total == 2) {
+        launch(std::integral_constant<int, 2>{}, std::false_type{});
+    } else if (B_total == 3) {
+        launch(std::integral_constant<int, 3>{}, std::false_type{});
+    } else if (B_total == 4) {
+        launch(std::integral_constant<int, 4>{}, std::false_type{});
+    } else if (B_total % 8 == 0) {
+        launch(std::integral_constant<int, 8>{}, std::false_type{});
+    } else {
+        launch(std::integral_constant<int, 8>{}, std::true_type{});
+    }
 }

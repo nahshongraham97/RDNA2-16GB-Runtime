@@ -322,6 +322,7 @@ static __global__ void flash_attn_ext_rdna2(
         const int    * KV_rows_ptr,
         float        * dst_ptr,
         float2       * dst_meta_ptr,
+        float2       * dst_final_meta_ptr,
         const float scale,
         const float max_bias,
         const float m0,
@@ -335,7 +336,7 @@ static __global__ void flash_attn_ext_rdna2(
                             const int32_t s21,  const int32_t s22,  const int64_t s23,
                             const int32_t ne31, const int32_t ne32, const int32_t ne33,
                             const int32_t s31,  const int64_t s32,  const int64_t s33,
-        const fattn_indexed_bias bias) {
+        const fattn_bias_indexed bias) {
 #if defined(FLASH_ATTN_AVAILABLE) && defined(GGML_USE_HIP) && defined(RDNA2)
     GGML_UNUSED_VARS(KV_rows_ptr, ne00, ne03, ne10, ne13, ne31, bias);
 
@@ -387,6 +388,7 @@ static __global__ void flash_attn_ext_rdna2(
     const int    * GGML_CUDA_RESTRICT KV_max = KV_max_ptr;
     float        * GGML_CUDA_RESTRICT dst      = dst_ptr;
     float2       * GGML_CUDA_RESTRICT dst_meta = dst_meta_ptr;
+    float2       * GGML_CUDA_RESTRICT dst_final_meta = dst_final_meta_ptr;
 
     const float slope = ncols2 == 1 ? get_alibi_slope(max_bias, head0, n_head_log2, m0, m1) : 1.0f;
 
@@ -775,12 +777,16 @@ static __global__ void flash_attn_ext_rdna2(
             }
         }
 
-        if (gridDim.y != 1 && threadIdx.x == 0) {
-            dst_meta[j_dst_unrolled] = make_float2(KQ_max[jc0], KQ_sum[jc0]);
+        if (threadIdx.x == 0) {
+            if (gridDim.y != 1 && dst_meta != nullptr) {
+                dst_meta[j_dst_unrolled] = make_float2(KQ_max[jc0], KQ_sum[jc0]);
+            } else if (gridDim.y == 1 && dst_final_meta != nullptr) {
+                dst_final_meta[j_dst_unrolled] = make_float2(KQ_max[jc0], KQ_sum[jc0]);
+            }
         }
     }
 #else
-    GGML_UNUSED_VARS(Q_ptr, K_ptr, V_ptr, mask_ptr, sinks_ptr, KV_max_ptr, KV_rows_ptr, dst_ptr, dst_meta_ptr, scale,
+    GGML_UNUSED_VARS(Q_ptr, K_ptr, V_ptr, mask_ptr, sinks_ptr, KV_max_ptr, KV_rows_ptr, dst_ptr, dst_meta_ptr, dst_final_meta_ptr, scale,
         max_bias, m0, m1, n_head_log2, logit_softcap,
         ne00, ne01, ne02, ne03,
               s01,  s02,  s03,

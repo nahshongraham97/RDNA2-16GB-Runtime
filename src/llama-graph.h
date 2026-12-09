@@ -1478,7 +1478,25 @@ struct llm_graph_context {
                   float   kq_scale,
                     int   il,
             ggml_tensor * k_scale = nullptr,
-            ggml_tensor * v_scale = nullptr) const;
+            ggml_tensor * v_scale = nullptr,
+            // Optional fork exact-tail inputs. Kept after the upstream
+            // arguments so existing llama.cpp graph builders remain source
+            // compatible while cache-tail routes can pass their full state.
+            ggml_tensor * k_tail = nullptr,
+            ggml_tensor * v_tail = nullptr,
+            ggml_tensor * kq_mask_tail = nullptr,
+            ggml_tensor * kq_b_tail = nullptr,
+            ggml_tensor * tail_read_idxs = nullptr,
+            ggml_tensor * tail_query_order = nullptr,
+            ggml_tensor * tail_run_desc = nullptr,
+            llama_kv_tail_route tail_route = static_cast<llama_kv_tail_route>(0),
+            enum ggml_flash_attn_ext_kvarn_domain kvarn_domain =
+                    static_cast<ggml_flash_attn_ext_kvarn_domain>(0),
+            ggml_tensor * k_tail_current = nullptr,
+            ggml_tensor * v_tail_current = nullptr,
+            uint32_t tail_history_slots = 0,
+            bool tail_bodyless = false,
+            ggml_tensor ** final_attn_op = nullptr) const;
 
     llm_graph_input_attn_no_cache * build_attn_inp_no_cache() const;
 

@@ -1008,15 +1008,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     // Route the selection through the generic builder to retain KVarN/exact tails.
     cb(sel, "kq_mask_qsa", il);
 
-    ggml_tensor * cur = build_attn_mha(q, k, v, sel, nullptr, nullptr, nullptr, nullptr, nullptr, n_sel, kq_scale, il);
-    cb(cur, "kqv_out", il);
-
-    // the rotation is its own inverse, so undo it on the value side of the output
-    if (inp->self_v_rot[il]) {
-        cur = llama_mul_mat_hadamard(ctx0, cur, inp->self_v_rot[il]);
-    }
-
-    return cur;
+    return build_attn(inp, nullptr, nullptr, q_cur, k_cur, v_cur,
+            nullptr, nullptr, nullptr, kq_scale, il, sel);
 }
 
 ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(

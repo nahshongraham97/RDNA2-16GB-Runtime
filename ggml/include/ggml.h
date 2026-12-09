@@ -2388,6 +2388,44 @@ extern "C" {
             struct ggml_tensor * sinks),
             "use ggml_flash_attn_ext_set_sinks instead");
 
+    // Attach exact-KV tail arenas to a body FlashAttention operation.
+    // query_order packs queries in sequence-major order and run_desc records
+    // the contiguous per-sequence runs used by the backend tail kernels.
+    GGML_API void ggml_flash_attn_ext_add_kv_tail(
+            struct ggml_tensor * a,
+            struct ggml_tensor * k_tail,
+            struct ggml_tensor * v_tail,
+            struct ggml_tensor * mask_tail,
+            struct ggml_tensor * query_order,
+            struct ggml_tensor * run_desc);
+
+    GGML_API void ggml_flash_attn_ext_set_kv_tail_bodyless(
+            struct ggml_tensor * a);
+
+    GGML_API void ggml_flash_attn_ext_set_kv_tail_history_slots(
+            struct ggml_tensor * a,
+            int32_t              history_slots);
+
+    GGML_API struct ggml_tensor * ggml_kv_tail_attention_merge(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * body_attn,
+            struct ggml_tensor  * k_tail,
+            struct ggml_tensor  * v_tail,
+            struct ggml_tensor  * mask_tail,
+            struct ggml_tensor  * query_order,
+            struct ggml_tensor  * run_desc);
+
+    GGML_API struct ggml_tensor * ggml_kv_tail_attention_merge_segmented(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * body_attn,
+            struct ggml_tensor  * k_history,
+            struct ggml_tensor  * v_history,
+            struct ggml_tensor  * k_current,
+            struct ggml_tensor  * v_current,
+            struct ggml_tensor  * mask_tail,
+            struct ggml_tensor  * query_order,
+            struct ggml_tensor  * run_desc);
+
     // Add bias[bias_idxs[key, query], head, query] to the mask, in F32.
     // The bias is added after the KQ scaling.
     // Queries from all streams are flattened in stream order. Indices must be in [0, bias->ne[0]).
