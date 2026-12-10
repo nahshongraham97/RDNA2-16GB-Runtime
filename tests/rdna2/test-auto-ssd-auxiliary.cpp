@@ -9,6 +9,15 @@ int main(int argc,char**argv){try{
 #if !defined(_WIN32)
  throw std::runtime_error("Windows native SSD generation test");
 #else
+ CHECK(process_ram_limit==14000000000ull);
+ CHECK(stream_workspace==96ull*1024*1024);CHECK(ram_reserve==512ull*1024*1024);
+ const auto sufficient_free=ram_reserve+stream_workspace;
+ CHECK(admit(1,sufficient_free,11000000000ull));
+ CHECK(admit(1,sufficient_free,process_ram_limit-stream_workspace));
+ CHECK(!admit(1,sufficient_free,process_ram_limit-stream_workspace+1));
+ CHECK(!admit(1,sufficient_free-1,11000000000ull));
+ CHECK(post_save_admit(ram_reserve,process_ram_limit));
+ CHECK(!post_save_admit(ram_reserve,process_ram_limit+1));
  CHECK(argc==2);const auto base=fs::absolute(fs::u8path(argv[1]));CHECK(base.root_name().u8string()=="D:");CHECK(!fs::exists(base));fs::create_directories(base);
  const auto model=base/"model.gguf",table=base/"table.gguf_file";write(model,"GGUF"+std::string(24,'m'));std::string payload(256*1024,'x');payload.replace(0,4,"GGUF");write(table,payload);
  const auto get=[&](const fs::path&p,int lazy=1){std::vector<std::string>paths{model.u8string(),p.u8string()};return auxiliary_inputs::prepare(paths,lazy);};

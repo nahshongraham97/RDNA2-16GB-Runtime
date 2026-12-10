@@ -45,7 +45,7 @@ inline bool disk_admit(uint64_t bytes,uint64_t available) {
 }
 // Keep a 512 MiB emergency free-RAM floor. The bounded transfer workspace is
 // accounted separately so an otherwise eligible snapshot is not refused by
-// the former 2.5 GiB reserve when the runtime is still within its 10 GB cap.
+// the former 2.5 GiB reserve when the runtime is still within its 14 GB cap.
 constexpr uint64_t ram_reserve = 512ull*1024*1024;
 constexpr uint64_t legacy_ram_reserve = 2560ull*1024*1024;
 // Bound the actual restore workspace: 32 MiB transfer descriptors, 16 MiB
@@ -53,7 +53,7 @@ constexpr uint64_t legacy_ram_reserve = 2560ull*1024*1024;
 // and parser headroom. Keep this separate from the 512 MiB emergency floor.
 constexpr uint64_t stream_workspace = 96ull*1024*1024;
 constexpr uint64_t max_token_envelope_bytes = 16ull*1024*1024;
-constexpr uint64_t process_ram_limit = 10000000000ull;
+constexpr uint64_t process_ram_limit = 14000000000ull;
 constexpr size_t max_policy_entries = 256;
 constexpr uint64_t policy_schema = 4;
 constexpr size_t max_prefix_count = 1000000;
