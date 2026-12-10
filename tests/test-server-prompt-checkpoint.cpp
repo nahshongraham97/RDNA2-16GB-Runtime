@@ -526,6 +526,11 @@ static void prompt_cache_snapshot_restore_evict_stress() {
 }
 
 int main() {
+    assert(server_speculative_has_only_type({COMMON_SPECULATIVE_TYPE_NONE, COMMON_SPECULATIVE_TYPE_NGRAM_MOD}, COMMON_SPECULATIVE_TYPE_NGRAM_MOD));
+    assert(server_speculative_has_only_type({COMMON_SPECULATIVE_TYPE_NONE, COMMON_SPECULATIVE_TYPE_DRAFT_MTP}, COMMON_SPECULATIVE_TYPE_DRAFT_MTP));
+    assert(server_speculative_has_only_type({COMMON_SPECULATIVE_TYPE_NGRAM_MOD, COMMON_SPECULATIVE_TYPE_NONE, COMMON_SPECULATIVE_TYPE_NGRAM_MOD}, COMMON_SPECULATIVE_TYPE_NGRAM_MOD));
+    assert(!server_speculative_has_only_type({COMMON_SPECULATIVE_TYPE_NONE}, COMMON_SPECULATIVE_TYPE_NGRAM_MOD));
+    assert(!server_speculative_has_only_type({COMMON_SPECULATIVE_TYPE_NONE, COMMON_SPECULATIVE_TYPE_NGRAM_MOD, COMMON_SPECULATIVE_TYPE_DRAFT_MTP}, COMMON_SPECULATIVE_TYPE_NGRAM_MOD));
     prompt_cache_ranks_safe_restorable_prefix_before_lexical_lcp();
     prompt_cache_respects_native_rollback_limit();
     prompt_cache_load_target_success_draft_failure_is_atomic();

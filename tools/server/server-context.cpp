@@ -4921,11 +4921,11 @@ private:
 
     bool auto_ssd_ngram_rebuild() const {
         const auto &p=params_base.speculative;
-        return spec && !ctx_dft && !p.has_synth() && p.types.size()==1 && p.types.front()==COMMON_SPECULATIVE_TYPE_NGRAM_MOD;
+        return spec && !ctx_dft && !p.has_synth() && server_speculative_has_only_type(p.types,COMMON_SPECULATIVE_TYPE_NGRAM_MOD);
     }
     bool auto_ssd_owned_mtp() const {
         const auto &p=params_base.speculative;
-        return spec && ctx_dft && draft_owns_state && !p.has_synth() && p.types.size()==1 && p.types.front()==COMMON_SPECULATIVE_TYPE_DRAFT_MTP;
+        return spec && ctx_dft && draft_owns_state && !p.has_synth() && server_speculative_has_only_type(p.types,COMMON_SPECULATIVE_TYPE_DRAFT_MTP);
     }
     bool auto_ssd_spec_supported() const {
         const auto &p=params_base.speculative;

@@ -7,6 +7,19 @@
 #include <memory>
 #include <vector>
 
+// CLI modes append to the default NONE placeholder. Eligibility follows the
+// effective mode set, not the number of entries or repeated identical flags.
+static inline bool server_speculative_has_only_type(
+        const std::vector<common_speculative_type> & types, common_speculative_type wanted) {
+    bool found = false;
+    for (const auto type : types) {
+        if (type == COMMON_SPECULATIVE_TYPE_NONE) { continue; }
+        if (type != wanted) { return false; }
+        found = true;
+    }
+    return found;
+}
+
 // Some memory layouts need a durable checkpoint even when ordinary attention
 // retains the complete prefix (pos_min == 0). In that case the live suffix
 // threshold alone would not enter checkpoint selection.
