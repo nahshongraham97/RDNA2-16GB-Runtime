@@ -21,6 +21,7 @@ set(LLAMA_CORE_SOURCES
     llama-hparams.cpp
     llama-impl.cpp
     llama-io.cpp
+    llama-storage.cpp
     llama-kvarn.cpp
     llama-kv-cache-tail.cpp
     llama-kv-tail-request.cpp
@@ -90,6 +91,9 @@ target_compile_features   (llama PRIVATE cxx_std_17) # don't bump
 
 find_package(Threads REQUIRED)
 target_link_libraries(llama PUBLIC ggml PRIVATE llama-sinq-optimizer Threads::Threads)
+if (WIN32)
+    target_link_libraries(llama PRIVATE bcrypt psapi)
+endif()
 
 if (BUILD_SHARED_LIBS)
     set_target_properties(llama PROPERTIES POSITION_INDEPENDENT_CODE ON)

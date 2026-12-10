@@ -1,6 +1,9 @@
 find_package(Threads REQUIRED)
 
 if (WIN32)
+    add_executable(test-storage-profile rdna2/test-storage-profile.cpp)
+    target_link_libraries(test-storage-profile PRIVATE llama bcrypt)
+    target_compile_features(test-storage-profile PRIVATE cxx_std_17)
     add_executable(test-auto-ssd-auxiliary rdna2/test-auto-ssd-auxiliary.cpp)
     target_include_directories(test-auto-ssd-auxiliary PRIVATE
         ${PROJECT_SOURCE_DIR}/tools/server ${PROJECT_SOURCE_DIR}/vendor)
@@ -9,6 +12,11 @@ if (WIN32)
     # The focused Windows acceptance fixture is explicitly D:-owned on this
     # host. Other checkouts can still build the test and supply their own path.
     if (CMAKE_CURRENT_BINARY_DIR MATCHES "^[dD]:[/\\\\]")
+        add_test(NAME test-storage-profile COMMAND ${CMAKE_COMMAND}
+            "-DTEST_BINARY=$<TARGET_FILE:test-storage-profile>"
+            "-DFIXTURE_PARENT=${CMAKE_CURRENT_BINARY_DIR}/storage-profile-fixtures"
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/rdna2/run-storage-profile.cmake)
+        set_tests_properties(test-storage-profile PROPERTIES LABELS "main cpu storage" TIMEOUT 120)
         add_test(NAME test-auto-ssd-auxiliary COMMAND ${CMAKE_COMMAND}
             "-DTEST_BINARY=$<TARGET_FILE:test-auto-ssd-auxiliary>"
             "-DFIXTURE_PARENT=${CMAKE_CURRENT_BINARY_DIR}/auto-ssd-auxiliary-fixtures"
