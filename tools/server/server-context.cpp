@@ -7726,7 +7726,12 @@ private:
                             slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft,
                             synth_probs, slot.spec_synth_rng, slot.spec_is_replay, on_accept);
                 } else if (slot.spec_is_replay) {
-                    accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, on_accept);
+                    const common_sampler_accept_callback on_replay_accept = on_accept ?
+                            common_sampler_accept_callback([&](const common_sampler_accept_info & info) {
+                                const bool accepted = on_accept(info);
+                                return server_loop_guard_continue_replay(accepted, slot.has_next_token);
+                            }) : common_sampler_accept_callback{};
+                    accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, on_replay_accept);
                 } else if (use_rejection) {
                     accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q, false, on_accept);
                 } else {
@@ -7744,6 +7749,37 @@ private:
                 const bool use_ckpt_dft = slot.draft_owns_state && server_speculative_rollback_requires_checkpoint(
                         ctx_dft_seq_rm_type, common_context_seq_rm_max_rollback(ctx_dft), n_rollback);
 
+                if (slot.spec_is_replay && use_ckpt_tgt && !slot.has_next_token && slot.stop_detail == "reasoning_loop_guard") {
+                    // A terminal replay has no bonus token. Restore the stable
+                    // epoch once, discard unstreamed tentative acceptances, and
+                    // finish without rescheduling the same stopped replay.
+                    const auto & ckpt = slot.spec_ckpt;
+                    if (slot.draft_owns_state && !use_ckpt_dft) {
+                        // A partial-removal draft has no durable checkpoint.
+                        // Removing the entire tentative prefix can exceed its
+                        // rollback reserve: discard both epochs instead.
+                        slot.prompt_clear();
+                        if (!common_speculative_set_state(spec.get(), slot.id, {})) {
+                            throw std::runtime_error("failed to reset terminal speculative replay state");
+                        }
+                    } else {
+                        if (!restore_checkpoint_transaction(
+                                    slot, ckpt, slot.ctx_tgt, slot.draft_owns_state ? slot.ctx_dft : nullptr,
+                                    true, use_ckpt_dft, true)) {
+                            throw std::runtime_error("failed to restore terminal speculative replay checkpoint");
+                        }
+                        slot.mem.seq_rm(slot.id, ckpt.pos_max + 1, -1);
+                        slot.prompt.tokens.keep_first(ckpt.n_tokens);
+                    }
+                    common_sampler_copy(smpl_save.get(), slot.smpl.get());
+                    slot.loop_guard = loop_guard_save;
+                    slot.reasoning_output_tokens = reasoning_output_tokens_save;
+                    slot.visible_output_tokens = visible_output_tokens_save;
+                    slot.spec_draft.clear();slot.spec_draft_q.clear();slot.spec_i_batch.clear();slot.spec_prompt.clear();slot.spec_is_replay=false;
+                    SLT_WRN(slot, "loop guard ended speculative replay; %s\n", slot.prompt.tokens.empty() ? "unaligned target/draft epoch discarded" : "stable prefix restored");
+                    slot.stats.update_gen_last();slot.print_timings();send_final_response(slot);slot.release();
+                    return;
+                }
                 // check for partial draft acceptance
                 if (n_rollback > 0) {
                     if (use_ckpt_tgt) {
@@ -10454,27 +10490,4 @@ std::unique_ptr<server_res_generator> server_routes::handle_count_tokens(const s
     if (is_oai) {
         response["object"] = "response.input_tokens";
     }
-    res->ok(response);
-    return res;
-}
-
-void server_routes::update_cached_responses(bool is_sleeping) {
-    // caller is task_queue, so ctx_server can be accessed without holding locks
-    std::unique_lock<std::mutex> lock(mutex_cache);
-
-    if (is_sleeping) {
-        cached_models  = get_res_models(*meta);
-        cached_props   = get_res_props(*meta, params, true);
-        cached_metrics = ctx_server.get_metrics();
-
-        should_reset_buckets = false;
-
-        SRV_DBG("%s\n", "cached responses updated");
-
-    } else if (should_reset_buckets) {
-        // a scrape during sleep already reported these buckets
-        ctx_server.reset_metrics_bucket();
-
-        should_reset_buckets = false;
-    }
-}
+    res->ok

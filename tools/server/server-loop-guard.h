@@ -7,6 +7,13 @@
 #include <string>
 #include <vector>
 
+// A replayed force-close changes the sampler but does not end the request.
+// Finish the already accepted prefix and sample its forced closing token;
+// truncating replay here would roll the same intervention back indefinitely.
+static inline bool server_loop_guard_continue_replay(bool accepted, bool has_next_token) {
+    return accepted || has_next_token;
+}
+
 enum server_loop_guard_region {
     SERVER_LOOP_REGION_REASONING,
     SERVER_LOOP_REGION_VISIBLE,

@@ -41,6 +41,22 @@ static void assert_not_triggered(const server_loop_guard_result & result) {
 }
 
 int main() {
+    // Recurrent rollback replays the trigger as its final accepted draft token.
+    // A force-close must reach the bonus sample, making rollback zero; a hard
+    // stop must remain a stop, and ordinary callback acceptance is unchanged.
+    {
+        const size_t draft = 8;
+        size_t accepted = draft;
+        bool forced_close_sampled = false;
+        if (server_loop_guard_continue_replay(false, true)) {
+            forced_close_sampled = true;
+            ++accepted;
+        }
+        assert(forced_close_sampled && draft + 1 - accepted == 0);
+        assert(!server_loop_guard_continue_replay(false, false));
+        assert(server_loop_guard_continue_replay(true, true));
+        assert(server_loop_guard_continue_replay(true, false));
+    }
     {
         server_loop_guard guard(test_params());
         accept_many(guard, std::vector<llama_token>(1200, 42), SERVER_LOOP_REGION_REASONING);
