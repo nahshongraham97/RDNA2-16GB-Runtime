@@ -1,5 +1,22 @@
 find_package(Threads REQUIRED)
 
+if (WIN32)
+    add_executable(test-auto-ssd-auxiliary rdna2/test-auto-ssd-auxiliary.cpp)
+    target_include_directories(test-auto-ssd-auxiliary PRIVATE
+        ${PROJECT_SOURCE_DIR}/tools/server ${PROJECT_SOURCE_DIR}/vendor)
+    target_compile_features(test-auto-ssd-auxiliary PRIVATE cxx_std_17)
+    target_link_libraries(test-auto-ssd-auxiliary PRIVATE vendor::hash bcrypt)
+    # The focused Windows acceptance fixture is explicitly D:-owned on this
+    # host. Other checkouts can still build the test and supply their own path.
+    if (CMAKE_CURRENT_BINARY_DIR MATCHES "^[dD]:[/\\\\]")
+        add_test(NAME test-auto-ssd-auxiliary COMMAND ${CMAKE_COMMAND}
+            "-DTEST_BINARY=$<TARGET_FILE:test-auto-ssd-auxiliary>"
+            "-DFIXTURE_PARENT=${CMAKE_CURRENT_BINARY_DIR}/auto-ssd-auxiliary-fixtures"
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/rdna2/run-auto-ssd-auxiliary.cmake)
+        set_tests_properties(test-auto-ssd-auxiliary PROPERTIES LABELS "main cpu" TIMEOUT 60)
+    endif()
+endif()
+
 llama_add_compile_flags()
 
 find_package(Python3 COMPONENTS Interpreter QUIET)

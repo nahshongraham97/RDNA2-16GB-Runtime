@@ -2692,6 +2692,7 @@ private:
     // use server_context methods instead
 
     common_params params_base;
+    std::shared_ptr<server_auto_ssd::auxiliary_inputs> auto_ssd_auxiliary;
     server_auto_ssd::policy auto_ssd;
     bool auto_ssd_initialized = false;
     int auto_ssd_restore_task = -1;
@@ -2834,7 +2835,7 @@ private:
     // load the model and initialize llama_context
     // this may also be called to resume from sleeping state
     bool load_model(common_params & params) {
-        auto_ssd = {};auto_ssd_initialized = false;auto_ssd_targets.clear();auto_ssd_tool_hash.clear();
+        auto_ssd = {};auto_ssd_caches.clear();auto_ssd_auxiliary.reset();auto_ssd_initialized = false;auto_ssd_targets.clear();auto_ssd_tool_hash.clear();
         auto_ssd_restore_task = -1;auto_ssd_restore_committed = false;auto_ssd_restore_retry = false;
 
         load_progress_data load_progress_text  (this, "text_model");
@@ -2959,6 +2960,53 @@ private:
             params_base.load_progress_callback_user_data = &load_progress_text;
         }
 
+        // Bind exact external --ple/--shard generations before the model loader
+        // can open them. Keep pins until this loaded worker generation is reset.
+        try {
+            auto paths=params_base.model.get_paths();
+            const auto target_count=paths.size();
+            const auto &sp=params_base.speculative;
+            server_auto_ssd::json spec_identity=server_auto_ssd::json::object();
+            const bool spec_enabled=sp.has_dft() || sp.has_synth() || std::any_of(sp.types.begin(),sp.types.end(),[](auto t){return t!=COMMON_SPECULATIVE_TYPE_NONE;});
+            size_t draft_count=0;
+            if(spec_enabled){
+                auto types=server_auto_ssd::json::array();for(const auto t:sp.types)types.push_back(int(t));
+                spec_identity={{"types",types},{"synth_len",sp.synth_len},{"synth_rates",sp.synth_rates},
+                    {"target_external_count",target_count-1},{"has_draft",sp.has_dft()},
+                    {"draft",{{"n_max",sp.draft.n_max},{"n_min",sp.draft.n_min},{"n_ubatch",sp.draft.n_ubatch},
+                        {"n_ubatch_inherit_target",sp.draft.n_ubatch_inherit_target},{"p_split",sp.draft.p_split},{"p_min",sp.draft.p_min},
+                        {"backend_sampling",sp.draft.backend_sampling},{"probabilistic",sp.draft.probabilistic},
+                        {"n_gpu_layers",sp.draft.n_gpu_layers},{"cache_type_k",int(sp.draft.cache_type_k)},
+                        {"cache_type_v",int(sp.draft.cache_type_v)},{"kvarn_bits_k",sp.draft.cache_kvarn_bits_k},
+                        {"kvarn_bits_v",sp.draft.cache_kvarn_bits_v},{"kvarn_type",int(sp.draft.kvarn.type)},
+                        {"kvarn_key_bits",sp.draft.kvarn.key_bits},{"kvarn_value_bits",sp.draft.kvarn.value_bits},
+                        {"kvarn_swa_key_bits",sp.draft.kvarn.swa_key_bits},{"kvarn_swa_value_bits",sp.draft.kvarn.swa_value_bits},
+                        {"kvarn_group",sp.draft.kvarn.group},{"kvarn_sinkhorn_iters",sp.draft.kvarn.sinkhorn_iters},
+                        {"kvarn_sink_tokens",sp.draft.kvarn.sink_tokens},{"kvarn_window_chunk",sp.draft.kvarn.window_chunk}}},
+                    {"ngram_mod",{{"n_match",sp.ngram_mod.n_match},{"n_max",sp.ngram_mod.n_max},{"n_min",sp.ngram_mod.n_min}}},
+                    {"ngram_simple",{{"size_n",sp.ngram_simple.size_n},{"size_m",sp.ngram_simple.size_m},{"min_hits",sp.ngram_simple.min_hits}}},
+                    {"ngram_map_k",{{"size_n",sp.ngram_map_k.size_n},{"size_m",sp.ngram_map_k.size_m},{"min_hits",sp.ngram_map_k.min_hits}}},
+                    {"ngram_map_k4v",{{"size_n",sp.ngram_map_k4v.size_n},{"size_m",sp.ngram_map_k4v.size_m},{"min_hits",sp.ngram_map_k4v.min_hits}}},
+                    {"dm",{{"controller",int(sp.dm_controller)},{"n_max_explicit",sp.draft_n_max_explicit},
+                        {"profit_min",sp.dm_profit_min},{"raise_margin",sp.dm_profit_raise_margin},{"lower_margin",sp.dm_profit_lower_margin},
+                        {"ewma_alpha",sp.dm_profit_ewma_alpha},{"min_samples",sp.dm_profit_min_samples},{"warmup",sp.dm_profit_warmup},
+                        {"baseline_interval",sp.dm_profit_baseline_interval}}}};
+                if(sp.has_dft()){
+                    const auto draft_paths=sp.draft.mparams.get_paths();draft_count=draft_paths.size();
+                    paths.insert(paths.end(),draft_paths.begin(),draft_paths.end());
+                }
+                spec_identity["draft_file_count"]=draft_count;
+            }
+            auto_ssd_auxiliary=server_auto_ssd::auxiliary_inputs::prepare(paths,int(params_base.lazy_mode),spec_identity);
+            if(auto_ssd_auxiliary){
+                // Draft inputs belong only to the draft loader, never target shards.
+                params_base.model.shards.assign(paths.begin()+1,paths.begin()+target_count);
+                if(draft_count){params_base.speculative.draft.mparams.path=paths[target_count];
+                    params_base.speculative.draft.mparams.shards.assign(paths.begin()+target_count+1,paths.begin()+target_count+draft_count);}
+            }
+        } catch(const std::exception &e) {
+            SRV_ERR("external model shard identity failed: %s\n",e.what());return false;
+        }
         llama_init = common_init_from_params(params_base);
 
         model_tgt = llama_init->model();
@@ -4871,6 +4919,41 @@ private:
         return n_read;
     }
 
+    bool auto_ssd_ngram_rebuild() const {
+        const auto &p=params_base.speculative;
+        return spec && !ctx_dft && !p.has_synth() && p.types.size()==1 && p.types.front()==COMMON_SPECULATIVE_TYPE_NGRAM_MOD;
+    }
+    bool auto_ssd_owned_mtp() const {
+        const auto &p=params_base.speculative;
+        return spec && ctx_dft && draft_owns_state && !p.has_synth() && p.types.size()==1 && p.types.front()==COMMON_SPECULATIVE_TYPE_DRAFT_MTP;
+    }
+    bool auto_ssd_spec_supported() const {
+        const auto &p=params_base.speculative;
+        const bool requested=p.has_dft() || p.has_synth() || std::any_of(p.types.begin(),p.types.end(),[](auto t){return t!=COMMON_SPECULATIVE_TYPE_NONE;});
+        return (!requested && !spec && !ctx_dft) || auto_ssd_ngram_rebuild() || auto_ssd_owned_mtp();
+    }
+    uint64_t auto_ssd_spec_estimate(const server_slot &slot) const {
+        if(!spec)return 0;
+        std::vector<uint8_t> state;common_speculative_get_state(spec.get(),slot.id,state);
+        if(state.size()>server_auto_ssd::max_spec_state)throw std::runtime_error("speculative state exceeds bounded SSD workspace");
+        const auto bytes=slot.draft_owns_state?llama_state_seq_get_size_ext(ctx_dft,slot.id,LLAMA_STATE_SEQ_FLAGS_NONE):0;
+        return 24+uint64_t(state.size())+(slot.draft_owns_state?uint64_t(bytes)+12:0);
+    }
+    size_t auto_ssd_save_spec(const std::filesystem::path &file,const server_slot &slot) const {
+        if(!spec)return 0;
+        std::vector<uint8_t> state;common_speculative_get_state(spec.get(),slot.id,state);
+        if(state.size()>server_auto_ssd::max_spec_state)throw std::runtime_error("speculative state exceeds bounded SSD workspace");
+        std::unique_ptr<server_auto_ssd::draft_file> draft;
+        if(slot.draft_owns_state){
+            const auto bytes=llama_state_seq_get_size_ext(ctx_dft,slot.id,LLAMA_STATE_SEQ_FLAGS_NONE);
+            if(bytes>server_auto_ssd::max_file_limit-12 || !server_auto_ssd::disk_admit(uint64_t(bytes)+12,std::filesystem::space(file.parent_path()).available))throw std::runtime_error("draft bridge would cross disk reserve/file limit");
+            draft=std::make_unique<server_auto_ssd::draft_file>(file);llama_token dummy=0;
+            const auto written=llama_state_seq_save_file(ctx_dft,draft->path.u8string().c_str(),slot.id,&dummy,0);
+            if(written==0 || written!=std::filesystem::file_size(draft->path))throw std::runtime_error("incomplete native draft sequence file");
+        }
+        return server_auto_ssd::append_draft_file(file,draft?draft->path:std::filesystem::path{},state);
+    }
+
     // returns false to decline the task, it is offered again after the decode is done
     json auto_ssd_config() const {
         auto type_name = [](ggml_type type, int bits) { return bits > 0 ? "kvarn"+std::to_string(bits) : std::string(ggml_type_name(type)); };
@@ -4888,7 +4971,7 @@ private:
         }
         const char * fa=params_base.flash_attn_type==LLAMA_FLASH_ATTN_TYPE_ENABLED?"on":(params_base.flash_attn_type==LLAMA_FLASH_ATTN_TYPE_DISABLED?"off":"auto");
         size_t used=0;const auto tail=std::stoull(params_base.kv_tail_tokens,&used);if(used!=params_base.kv_tail_tokens.size())throw std::runtime_error("auto SSD requires simple exact-tail count");
-        return {{"n_ctx",params_base.n_ctx},{"n_ctx_allocated",llama_n_ctx(ctx_tgt)},{"n_parallel",params_base.n_parallel},
+        json result={{"n_ctx",params_base.n_ctx},{"n_ctx_allocated",llama_n_ctx(ctx_tgt)},{"n_parallel",params_base.n_parallel},
             {"cache_type_k",type_name(params_base.cache_type_k,params_base.cache_kvarn_bits_k)},
             {"cache_type_v",type_name(params_base.cache_type_v,params_base.cache_kvarn_bits_v)},
             {"kv_tail_tokens",tail},{"kv_tail_type",params_base.kv_tail_type==GGML_TYPE_COUNT?"auto":ggml_type_name(params_base.kv_tail_type)},
@@ -4898,6 +4981,8 @@ private:
             {"n_gpu_layers",params_base.n_gpu_layers},{"flash_attn",fa},{"load_mode",llama_load_mode_name(params_base.load_mode)},
             {"use_jinja",params_base.use_jinja},{"kv_unified",params_base.kv_unified},{"image_max_tokens",params_base.image_max_tokens},
             {"rope_freq_base",params_base.rope_freq_base},{"rope_freq_scale",params_base.rope_freq_scale},{"kv_overrides",overrides}};
+        if(spec)result["speculative_snapshot"]={{"version",2},{"ngram_restore","fresh_prefix_rebuild_v1"},{"draft_owned",draft_owns_state},{"draft_n_ctx_allocated",ctx_dft?llama_n_ctx(ctx_dft):0}};
+        return result;
     }
 
     bool auto_ssd_prefix_hash(const server_tokens &input,size_t count,std::string &hash) const {
@@ -4913,7 +4998,8 @@ private:
                 SRV_WRN("automatic SSD policy unavailable: %s\n",policy_reason.c_str());
                 return;
             }
-            if(task.type!=SERVER_TASK_TYPE_COMPLETION || !task.params.cache_prompt || task.is_child() || task.is_parent() || task.is_stateless() || params_base.n_parallel!=1 || slots.size()!=1 || spec || ctx_dft || !task.params.lora.empty() || !params_base.lora_adapters.empty())return;
+            if(task.type!=SERVER_TASK_TYPE_COMPLETION || !task.params.cache_prompt || task.is_child() || task.is_parent() || task.is_stateless() || params_base.n_parallel!=1 || slots.size()!=1 || !task.params.lora.empty() || !params_base.lora_adapters.empty())return;
+            if(!auto_ssd_spec_supported()){SRV_WRN("%s","automatic SSD: requested speculative state mode is not qualified for transactional snapshots\n");return;}
             static const std::string tag="msty-auto-ssd-v3:";
             if(task.params.control_text.rfind(tag,0)!=0 || task.params.control_text.size()>8192)return;
             const auto meta=server_auto_ssd::json::parse(task.params.control_text.substr(tag.size()));
@@ -4932,12 +5018,12 @@ private:
                 const json templates={{"default_sha256",server_auto_ssd::digest(common_chat_templates_source(chat_params.tmpls.get(),""))},{"tool_use_sha256",server_auto_ssd::digest(common_chat_templates_source(chat_params.tmpls.get(),"tool_use"))}};
                 const auto config=server_auto_ssd::json::parse(auto_ssd_config().dump());
                 const auto template_meta=server_auto_ssd::json::parse(templates.dump());
-                bool configured=auto_ssd.configure(configured_path,params_base.model.path,params_base.mmproj.path,config,template_meta,reason);
+                bool configured=auto_ssd.configure(configured_path,params_base.model.path,params_base.mmproj.path,config,template_meta,reason,server_auto_ssd::module_path,auto_ssd_auxiliary);
                 std::string default_error;
                 const auto generated_path=server_auto_ssd::default_policy_file(default_error).u8string();
                 if(!configured && !generated_path.empty() && generated_path!=configured_path) {
                     const auto requested_reason=reason;
-                    configured=auto_ssd.configure(generated_path,params_base.model.path,params_base.mmproj.path,config,template_meta,reason);
+                    configured=auto_ssd.configure(generated_path,params_base.model.path,params_base.mmproj.path,config,template_meta,reason,server_auto_ssd::module_path,auto_ssd_auxiliary);
                     if(configured)SRV_WRN("automatic SSD policy fallback: configured policy rejected (%s); using runtime default\n",requested_reason.c_str());
                 }
                 if(!configured){SRV_WRN("auto_ssd policy unavailable: %s%s%s\n",reason.c_str(),default_error.empty()?"":"; default policy: ",default_error.c_str());return;}
@@ -4961,9 +5047,12 @@ private:
 
     bool auto_ssd_restore_prefix(server_slot &slot,const server_task &task,bool selected) noexcept {
         bool commit_started=false;
+        common_speculative_ptr reset_ngram;
+        using spec_restore_ptr=std::unique_ptr<common_speculative_state_restore_plan,decltype(&common_speculative_state_restore_plan_free)>;
+        spec_restore_ptr reset_spec(nullptr,common_speculative_state_restore_plan_free);
         std::string miss_reason="no matching valid SSD prefix";
         try {
-            if(auto_ssd_targets.empty() || task.type!=SERVER_TASK_TYPE_COMPLETION || !task.params.cache_prompt || task.is_child() || task.is_parent() || task.is_stateless() || params_base.n_parallel!=1 || spec || ctx_dft || !task.params.lora.empty() || !params_base.lora_adapters.empty())return false;
+            if(auto_ssd_targets.empty() || task.type!=SERVER_TASK_TYPE_COMPLETION || !task.params.cache_prompt || task.is_child() || task.is_parent() || task.is_stateless() || params_base.n_parallel!=1 || !auto_ssd_spec_supported() || !task.params.lora.empty() || !params_base.lora_adapters.empty())return false;
             if(!server_auto_ssd::can_restore(auto_ssd.enabled,slot.is_processing(),selected,slot.task && slot.task->id==task.id,slot.state==SLOT_STATE_GENERATING,slot.prompt.tokens.size(),slot.stats.n_prompt_processed,batch.size()))return false;
             if(auto_ssd_restore_task==task.id){if(!selected || auto_ssd_restore_retry)return false;auto_ssd_restore_retry=true;}
             else{auto_ssd_restore_task=task.id;auto_ssd_restore_committed=false;auto_ssd_restore_retry=false;}
@@ -4984,6 +5073,9 @@ private:
                 if(m.at("schema")!=3 || m.at("fingerprint")!=auto_ssd.fingerprint || m.at("kind")!=kind || m.at("prefix_mode")!=server_auto_ssd::prefix_mode || count==0 || count>server_auto_ssd::max_prefix_count || count<=live_common)continue;
                 std::string hash;
                 if(count<task.tokens.size() && auto_ssd_prefix_hash(task.tokens,count,hash) && m.at("prefix_sha256")==hash){candidates.push_back({kind,hash,count,count,false});continue;}
+                // An owned speculative epoch may only restore an exact saved
+                // prefix triple. Never trim only its target state after an edit.
+                if(auto_ssd_owned_mtp()){miss_reason="owned MTP snapshot requires an exact prefix triple";continue;}
                 // Dense caches may reuse a causal LCP after an edit. Recurrent
                 // models need a serialized safe context checkpoint at or before
                 // the shared prefix; their final recurrent state cannot roll back.
@@ -5040,10 +5132,56 @@ private:
                     const auto reuse=server_prompt_plan_reuse(restored_prompt,task.tokens,prompt_reuse_alignment(),0,false);
                     if(restored_checkpoint_bytes==0 || reuse.restorable_tokens<candidate.keep){miss_reason="persisted recurrent checkpoint validation failed";continue;}
                 }
-                commit_started=true;if(llama_state_seq_restore_plan_commit(plan.get())!=nread)throw std::runtime_error("native prefix commit failed");
+                server_auto_ssd::draft_appendix appendix;
+                server_prompt_data legacy;
+                restore_ptr draft_plan(nullptr,llama_state_seq_restore_plan_free);
+                spec_restore_ptr spec_plan(nullptr,common_speculative_state_restore_plan_free);
+                common_speculative_ptr rebuilt_ngram;
+                size_t draft_commit_bytes=0;
+                if(spec){
+                    const auto appendix_offset=nread+restored_checkpoint_bytes;
+                    const auto file_size=std::filesystem::file_size(cache.state);
+                    if(appendix_offset>=file_size){miss_reason="snapshot has no speculative epoch appendix";continue;}
+                    uint32_t magic=0,version=0;std::ifstream header(cache.state,std::ios::binary);header.seekg(std::streamoff(appendix_offset));header.read(reinterpret_cast<char*>(&magic),4);header.read(reinterpret_cast<char*>(&version),4);
+                    if(!header || magic!=SLOT_DRAFT_MAGIC)throw std::runtime_error("invalid speculative appendix header");
+                    if(version==server_auto_ssd::draft_stream_version){appendix=server_auto_ssd::read_draft_file(cache.state,appendix_offset);}
+                    else if(version==SLOT_DRAFT_VERSION){
+                        // Retain small legacy v1 compatibility; never allocate a
+                        // multi-GB raw draft vector while reading an SSD snapshot.
+                        if(file_size-appendix_offset>32ull*1024*1024)throw std::runtime_error("legacy draft appendix exceeds bounded workspace");
+                        (void)read_slot_draft(cache.state.u8string(),appendix_offset,legacy);appendix.spec=std::move(legacy.spec);
+                    }else throw std::runtime_error("unsupported speculative appendix version");
+                    if(auto_ssd_ngram_rebuild()){
+                        if(appendix.native || !legacy.drft.empty() || !common_speculative_validate_state(spec.get(),slot.id,appendix.spec))throw std::runtime_error("ngram snapshot epoch mismatch");
+                        rebuilt_ngram.reset(common_speculative_init(params_base.speculative,1));
+                        reset_ngram.reset(common_speculative_init(params_base.speculative,1));
+                        if(!rebuilt_ngram || !reset_ngram)throw std::runtime_error("could not prepare bounded ngram rebuild");
+                        auto prefix=restored_prompt.tokens.get_text_tokens();if(prefix.size()<candidate.keep)throw std::runtime_error("ngram rebuild needs an exact text prefix");prefix.resize(candidate.keep);
+                        common_speculative_begin(rebuilt_ngram.get(),slot.id,prefix);
+                    }else{
+                        if(!auto_ssd_owned_mtp() || candidate.keep!=candidate.tokens || appendix.spec.empty())throw std::runtime_error("MTP restore requires a complete owned epoch and pending state");
+                        if(appendix.native){llama_token dummy=0;size_t token_count=0;draft_plan.reset(llama_state_seq_prepare_file(ctx_dft,appendix.native->path.u8string().c_str(),slot.id,&dummy,1,&token_count,&draft_commit_bytes));if(token_count!=0)throw std::runtime_error("draft bridge unexpectedly contains prompt tokens");}
+                        else if(!legacy.drft.empty()){draft_commit_bytes=legacy.drft.size();draft_plan.reset(llama_state_seq_prepare_data_ext(ctx_dft,legacy.drft.data(),legacy.drft.size(),slot.id,LLAMA_STATE_SEQ_FLAGS_NONE));}
+                        if(!draft_plan)throw std::runtime_error("missing or incompatible owned draft sequence state");
+                        spec_plan.reset(common_speculative_prepare_state(spec.get(),slot.id,appendix.spec.data(),appendix.spec.size()));
+                        reset_spec.reset(common_speculative_prepare_state(spec.get(),slot.id,nullptr,0));
+                        if(!spec_plan || !reset_spec)throw std::runtime_error("incompatible MTP pending state");
+                    }
+                    const server_prompt_restore_transaction_io io{
+                        true,auto_ssd_owned_mtp(),true,
+                        [&](server_prompt_state_kind kind,server_prompt_state_view){return kind==SERVER_PROMPT_STATE_MAIN?bool(plan):(kind==SERVER_PROMPT_STATE_DRAFT?bool(draft_plan):bool(rebuilt_ngram || spec_plan));},
+                        [&](server_prompt_state_kind kind){
+                            commit_started=true;
+                            if(kind==SERVER_PROMPT_STATE_SPECULATIVE){if(rebuilt_ngram){spec.swap(rebuilt_ngram);slot.spec=spec.get();}else common_speculative_state_restore_plan_commit(spec_plan.get());}
+                            else if(kind==SERVER_PROMPT_STATE_MAIN){if(llama_state_seq_restore_plan_commit(plan.get())!=nread)throw std::runtime_error("native target commit failed");}
+                            else if(llama_state_seq_restore_plan_commit(draft_plan.get())!=draft_commit_bytes)throw std::runtime_error("native draft commit failed");
+                        }};
+                    if(!server_prompt_restore_transaction({nullptr,nread},{nullptr,draft_commit_bytes},{appendix.spec.data(),appendix.spec.size()},io))throw std::runtime_error("speculative SSD transaction rejected before commit");
+                }else{commit_started=true;if(llama_state_seq_restore_plan_commit(plan.get())!=nread)throw std::runtime_error("native prefix commit failed");}
                 if(candidate.keep<candidate.tokens && dense){
                     auto *memory=llama_get_memory(ctx_tgt);
                     if(!llama_memory_seq_rm(memory,slot.id,llama_pos(candidate.keep),-1) || llama_memory_seq_pos_max(memory,slot.id)!=llama_pos(candidate.keep-1)){
+                        if(spec)throw std::runtime_error("speculative restored prefix trim failed");
                         llama_memory_clear(memory,true);llama_synchronize(ctx_tgt);slot.prompt_reset_after_memory_clear();commit_started=false;continue;
                     }
                     restored_prompt.tokens.keep_first(candidate.keep);
@@ -5054,7 +5192,9 @@ private:
                 // Preparation was non-mutating. Commit succeeded; discard stale
                 // live checkpoints/counters only now, then publish restored tokens.
                 slot.prompt_reset_after_memory_clear();
+                if(spec){slot.spec_draft.clear();slot.spec_draft_q.clear();slot.spec_prompt.clear();slot.spec_i_batch.clear();slot.spec_is_replay=false;slot.i_batch=-1;}
                 slot.prompt.tokens=std::move(restored_prompt.tokens);slot.prompt.checkpoints=std::move(restored_prompt.checkpoints);
+                if(auto_ssd_ngram_rebuild())SRV_INF("auto_ssd speculative optimizer rebuilt: mode=ngram-mod prefix_tokens=%zu\n",candidate.keep);
                 slot.prompt_cache_source="ssd";slot.prompt_cache_reason=candidate.recurrent_checkpoint?"recurrent_checkpoint_ssd_restored":(candidate.keep<candidate.tokens?"causal_lcp_ssd_restored":"full_pre_prompt_restored");
                 cache.last_capture=candidate.hash;auto_ssd_restore_committed=true;
                 for(auto &x:auto_ssd_targets)if(x.kind==cache.kind && x.hash==candidate.hash)x.pending=false;
@@ -5064,7 +5204,11 @@ private:
             else SRV_INF("auto_ssd miss: requested_tokens=%zu reused_tokens=0 new_tokens=%zu reason=%s; falling back to standard prefill (full input preserved)\n",task.tokens.size(),task.tokens.size(),miss_reason.c_str());
             return false;
         }catch(const std::exception&e){
-            if(commit_started){auto *memory=llama_get_memory(ctx_tgt);if(!llama_memory_seq_rm(memory,slot.id,-1,-1)){llama_memory_clear(memory,true);llama_synchronize(ctx_tgt);auto_ssd.disable();}slot.prompt_reset_after_memory_clear();}
+            if(commit_started){
+                for(auto *ctx:{ctx_tgt,draft_owns_state?ctx_dft:nullptr})if(ctx){auto *memory=llama_get_memory(ctx);if(!llama_memory_seq_rm(memory,slot.id,-1,-1))llama_memory_clear(memory,true);llama_synchronize(ctx);}
+                if(reset_ngram){spec.swap(reset_ngram);slot.spec=spec.get();}else if(reset_spec)common_speculative_state_restore_plan_commit(reset_spec.get());
+                slot.prompt_reset_after_memory_clear();slot.spec_draft.clear();slot.spec_draft_q.clear();slot.spec_prompt.clear();slot.spec_i_batch.clear();slot.spec_is_replay=false;
+            }
             SRV_WRN("auto_ssd restore skipped: requested_tokens=%zu reused_tokens=0 new_tokens=%zu reason=%s; falling back to standard prefill (full input preserved)\n",task.tokens.size(),task.tokens.size(),e.what());return false;
         }
     }
@@ -5097,6 +5241,7 @@ private:
     void auto_ssd_capture_prefix() noexcept {
         if(!auto_ssd.enabled || slots.size()!=1)return;auto &slot=slots.front();
         if(!slot.task || slot.task->type!=SERVER_TASK_TYPE_COMPLETION)return;
+        if(spec && (!slot.spec_draft.empty() || !slot.spec_i_batch.empty() || slot.spec_is_replay))return;
         for(auto &target:auto_ssd_targets){
             if(target.kind.rfind("rolling_",0)==0)continue;
             if(!server_auto_ssd::should_split(target.pending,slot.prompt.tokens.size(),target.tokens))continue;target.pending=false;
@@ -5109,13 +5254,14 @@ private:
                 auto roundtrip=server_tokens::deserialize(packed_tokens,mctx!=nullptr);if(roundtrip.size()!=target.tokens || roundtrip.get_common_prefix(slot.prompt.tokens)!=target.tokens)throw std::runtime_error("prefix envelope roundtrip failed");
                 const auto payload=llama_state_seq_get_size_ext(ctx_tgt,slot.id,LLAMA_STATE_SEQ_FLAGS_NONE);if(payload==0)throw std::runtime_error("prefix state is not serializable");
                 const size_t checkpoint_bytes=slot_checkpoint_append_size(slot.prompt,int64_t(target.tokens));
-                const uint64_t estimate=uint64_t(payload)+packed.size()+12+checkpoint_bytes;auto &cache=auto_ssd_caches.at(target.kind);std::string reason;const auto start=ggml_time_us();
+                const uint64_t estimate=uint64_t(payload)+packed.size()+12+checkpoint_bytes+auto_ssd_spec_estimate(slot);auto &cache=auto_ssd_caches.at(target.kind);std::string reason;const auto start=ggml_time_us();
                 const bool saved=cache.publish(estimate,hash,target.tokens,auto_ssd_tool_hash,[&](const std::filesystem::path &file)->size_t{
                     const size_t nwrite_base=llama_state_seq_save_file(ctx_tgt,file.u8string().c_str(),slot.id,packed_tokens.data(),packed_tokens.size());
                     if(nwrite_base==0)return 0;
                     size_t written_checkpoints=0;
                     if(!save_slot_checkpoints(file.u8string(),slot.prompt,int64_t(target.tokens),written_checkpoints))return 0;
-                    return nwrite_base+written_checkpoints;
+                    const auto written_spec=auto_ssd_save_spec(file,slot);
+                    return nwrite_base+written_checkpoints+written_spec;
                 },reason);
                 SRV_INF("auto_ssd save breakdown: kind=%s export_ms=%.3f hash_ms=%.3f prior_validation_ms=%.3f commit_ms=%.3f\n",cache.kind.c_str(),cache.last_export_ms,cache.last_hash_ms,cache.last_prior_validation_ms,cache.last_commit_ms);
                 SRV_INF("auto_ssd capture: model=%s kind=%s tokens=%zu estimated=%" PRIu64 " result=%s ms=%.3f\n",cache.model_id.c_str(),cache.kind.c_str(),target.tokens,estimate,reason.c_str(),(ggml_time_us()-start)/1000.0);
@@ -5133,8 +5279,11 @@ private:
         if(!auto_ssd.enabled || slots.size()!=1 || &slots.front()!=&slot || !slot.task ||
            slot.task->type!=SERVER_TASK_TYPE_COMPLETION || !slot.task->params.cache_prompt ||
            slot.task->is_child() || slot.task->is_parent() || slot.task->is_stateless() ||
-           params_base.n_parallel!=1 || spec || ctx_dft || !slot.task->params.lora.empty() ||
+           params_base.n_parallel!=1 || !auto_ssd_spec_supported() || !slot.task->params.lora.empty() ||
            !params_base.lora_adapters.empty() || slot.truncated)return;
+        if(spec && (!slot.spec_draft.empty() || !slot.spec_i_batch.empty() || slot.spec_is_replay)){
+            SLT_WRN(slot,"%s","automatic SSD rolling capture deferred: speculative proposals are not quiescent\n");return;
+        }
         try {
             const auto memory_pos_max=llama_memory_seq_pos_max(llama_get_memory(ctx_tgt),slot.id);
             if(slot.prompt.tokens.pos_next()<=0 || slot.prompt.tokens.pos_next()-1!=memory_pos_max)
@@ -5160,7 +5309,7 @@ private:
             completed_prompt.tokens=slot.prompt.tokens.clone();
             completed_prompt.checkpoints=slot.prompt.checkpoints;
             const size_t checkpoint_bytes=slot_checkpoint_append_size(completed_prompt,int64_t(count));
-            const uint64_t estimate=uint64_t(payload)+packed.size()+12+checkpoint_bytes;
+            const uint64_t estimate=uint64_t(payload)+packed.size()+12+checkpoint_bytes+auto_ssd_spec_estimate(slot);
             for(auto &target:auto_ssd_targets) {
                 if(target.kind.rfind("rolling_",0)!=0)continue;
                 auto &cache=auto_ssd_caches.at(target.kind);
@@ -5170,7 +5319,8 @@ private:
                     if(nwrite_base==0)return 0;
                     size_t written_checkpoints=0;
                     if(!save_slot_checkpoints(file.u8string(),completed_prompt,int64_t(count),written_checkpoints))return 0;
-                    return nwrite_base+written_checkpoints;
+                    const auto written_spec=auto_ssd_save_spec(file,slot);
+                    return nwrite_base+written_checkpoints+written_spec;
                 },reason);
                 SRV_INF("auto_ssd rolling completion: model=%s kind=%s tokens=%zu generated=%d result=%s ms=%.3f\n",
                         cache.model_id.c_str(),cache.kind.c_str(),count,slot.stats.n_gen,reason.c_str(),(ggml_time_us()-start)/1000.0);

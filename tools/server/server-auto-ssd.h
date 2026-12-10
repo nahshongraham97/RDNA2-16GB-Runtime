@@ -6,6 +6,7 @@ extern "C" {
 #include "hash/sha256/sha256.h"
 }
 #include <array>
+#include <algorithm>
 #include <cctype>
 #include <chrono>
 #include <cctype>
@@ -13,6 +14,9 @@ extern "C" {
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <atomic>
+#include <memory>
+#include <vector>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -225,6 +229,116 @@ inline json facts(const std::string & path) {
  throw std::runtime_error("native SSD policy is Windows-only");
 #endif
 }
+// Native-owned external shard generations. Pins precede model loading and remain
+// alive through every copied cache policy; no launcher/policy-supplied hash is trusted.
+struct auxiliary_inputs {
+ json manifest;
+#if defined(_WIN32)
+ struct generation {
+  HANDLE handle=INVALID_HANDLE_VALUE; std::string path; BY_HANDLE_FILE_INFORMATION info{};
+  ~generation(){if(handle!=INVALID_HANDLE_VALUE)CloseHandle(handle);}
+ };
+ std::vector<std::shared_ptr<generation>> files;
+ static bool same(const BY_HANDLE_FILE_INFORMATION &a,const BY_HANDLE_FILE_INFORMATION &b) {
+  return a.dwVolumeSerialNumber==b.dwVolumeSerialNumber && a.nFileIndexHigh==b.nFileIndexHigh && a.nFileIndexLow==b.nFileIndexLow &&
+   a.nFileSizeHigh==b.nFileSizeHigh && a.nFileSizeLow==b.nFileSizeLow &&
+   a.ftLastWriteTime.dwHighDateTime==b.ftLastWriteTime.dwHighDateTime && a.ftLastWriteTime.dwLowDateTime==b.ftLastWriteTime.dwLowDateTime;
+ }
+#endif
+ void validate() const {
+#if defined(_WIN32)
+  for(const auto &f:files){
+   BY_HANDLE_FILE_INFORMATION held{},current{};
+   HANDLE probe=CreateFileW(fs::u8path(f->path).c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_FLAG_SEQUENTIAL_SCAN,nullptr);
+   if(probe==INVALID_HANDLE_VALUE)throw std::runtime_error("external shard path generation unavailable");
+   const bool ok=GetFileInformationByHandle(f->handle,&held) && GetFileInformationByHandle(probe,&current) && same(f->info,held) && same(f->info,current);
+   CloseHandle(probe);if(!ok)throw std::runtime_error("external shard generation changed; reload model before SSD reuse");
+  }
+#endif
+ }
+ static std::shared_ptr<auxiliary_inputs> prepare(std::vector<std::string> &paths,int lazy_mode,const json &speculation=json::object()) {
+  if(paths.size()<2 && speculation.empty())return {};
+#if defined(_WIN32)
+  auto result=std::make_shared<auxiliary_inputs>();json rows=json::array();std::set<std::string> seen{canonical(paths.front())};
+  for(size_t i=1;i<paths.size();++i){
+   const auto name=canonical(paths[i]);if(!seen.insert(name).second)continue;
+   auto file=std::make_shared<generation>();file->path=name;
+   file->handle=CreateFileW(fs::u8path(name).c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_FLAG_SEQUENTIAL_SCAN,nullptr);
+   if(file->handle==INVALID_HANDLE_VALUE || !GetFileInformationByHandle(file->handle,&file->info) || (file->info.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY))throw std::runtime_error("cannot pin external model shard generation");
+   // Existing accelerated SHA helper streams only64KiB at a time. The live read
+   // handle denies write/delete throughout hashing, model load and cache reuse.
+   auto row=facts(name);row["sha256"]=sha_file(fs::u8path(name));
+   row["volume_serial"]=file->info.dwVolumeSerialNumber;
+   row["file_index"]=(uint64_t(file->info.nFileIndexHigh)<<32)|file->info.nFileIndexLow;
+   rows.push_back(std::move(row));result->files.push_back(std::move(file));paths[i]=name;
+  }
+  if(rows.empty() && speculation.empty())return {};
+  result->manifest={{"version",1},{"lazy_mode",lazy_mode},{"files",rows}};if(!speculation.empty())result->manifest["speculation"]=speculation;result->validate();return result;
+#else
+  (void)lazy_mode;(void)speculation;return {}; // Native automatic SSD policy is Windows-only.
+#endif
+ }
+};
+inline void bind_auxiliary(json &identity,const std::shared_ptr<const auxiliary_inputs> &actual,bool supplied) {
+ if(actual){actual->validate();if(supplied && (!identity.contains("auxiliary_inputs") || identity.at("auxiliary_inputs")!=actual->manifest))throw std::runtime_error("external shard identity missing or mismatched; legacy PLE snapshot is incompatible");identity["auxiliary_inputs"]=actual->manifest;}
+ else if(identity.contains("auxiliary_inputs"))throw std::runtime_error("policy external shards are absent from loaded model");
+}
+
+// An owned sibling is used only as a streaming bridge to the native sequence
+// file APIs. Never stage an entire owned draft KV state in a RAM vector.
+struct draft_file {
+ fs::path path;
+ explicit draft_file(const fs::path &base) {
+  static std::atomic<uint64_t> sequence{0};
+  for(unsigned attempt=0;attempt<16;++attempt) {
+   path=cache_io_path(fs::path(base.u8string()+".draft-"+std::to_string(
+#if defined(_WIN32)
+    GetCurrentProcessId()
+#else
+    0
+#endif
+   )+"-"+std::to_string(++sequence)));
+#if defined(_WIN32)
+   HANDLE h=CreateFileW(path.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_TEMPORARY,nullptr);
+   if(h!=INVALID_HANDLE_VALUE){CloseHandle(h);return;}
+   if(GetLastError()!=ERROR_FILE_EXISTS && GetLastError()!=ERROR_ALREADY_EXISTS)break;
+#else
+   if(!fs::exists(path)){std::ofstream f(path,std::ios::binary);if(f)return;}
+#endif
+  }
+  path.clear();throw std::runtime_error("could not create owned draft state bridge");
+ }
+ ~draft_file(){if(!path.empty()){std::error_code ignored;fs::remove(path,ignored);}}
+ draft_file(const draft_file&)=delete;draft_file&operator=(const draft_file&)=delete;
+};
+inline void copy_range(std::istream &in,std::ostream &out,uint64_t bytes) {
+ std::array<char,64*1024> buffer{};
+ while(bytes){const auto n=size_t(std::min<uint64_t>(bytes,buffer.size()));in.read(buffer.data(),std::streamsize(n));if(!in)throw std::runtime_error("truncated draft state range");out.write(buffer.data(),std::streamsize(n));if(!out)throw std::runtime_error("draft state range write failed");bytes-=n;}
+}
+constexpr uint32_t draft_magic=0x54464453,draft_stream_version=2;
+constexpr uint64_t max_spec_state=16ull*1024*1024;
+inline size_t append_draft_file(const fs::path &file,const fs::path &draft,const std::vector<uint8_t> &spec) {
+ const uint64_t bytes=draft.empty()?0:fs::file_size(draft);if(spec.size()>max_spec_state)throw std::runtime_error("speculative appendix exceeds bounded workspace");
+ if(bytes>max_file_limit-24-spec.size() || fs::file_size(file)>max_file_limit-24-bytes-spec.size())throw std::runtime_error("speculative snapshot exceeds file limit");
+ if(bytes && !disk_admit(bytes,fs::space(file.parent_path()).available))throw std::runtime_error("draft append would cross disk reserve");
+ std::ofstream out(file,std::ios::binary|std::ios::app);if(!out)throw std::runtime_error("cannot append speculative state");
+ const uint32_t magic=draft_magic,version=draft_stream_version;const uint64_t n_spec=spec.size();
+ out.write(reinterpret_cast<const char*>(&magic),4);out.write(reinterpret_cast<const char*>(&version),4);out.write(reinterpret_cast<const char*>(&bytes),8);
+ if(bytes){std::ifstream in(draft,std::ios::binary);copy_range(in,out,bytes);}
+ out.write(reinterpret_cast<const char*>(&n_spec),8);if(n_spec)out.write(reinterpret_cast<const char*>(spec.data()),std::streamsize(n_spec));out.flush();if(!out)throw std::runtime_error("incomplete speculative appendix");return size_t(24+bytes+n_spec);
+}
+struct draft_appendix {std::unique_ptr<draft_file> native;std::vector<uint8_t> spec;size_t bytes=0;};
+inline draft_appendix read_draft_file(const fs::path &file,size_t offset) {
+ draft_appendix result;const uint64_t size=fs::file_size(file);if(size>max_file_limit || offset>size)throw std::runtime_error("draft appendix offset/file exceeds limit");if(offset==size)return result;
+ std::ifstream in(file,std::ios::binary);in.seekg(std::streamoff(offset));uint32_t magic=0,version=0;uint64_t bytes=0,n_spec=0;
+ in.read(reinterpret_cast<char*>(&magic),4);in.read(reinterpret_cast<char*>(&version),4);in.read(reinterpret_cast<char*>(&bytes),8);
+ if(!in || magic!=draft_magic || version!=draft_stream_version || size-offset<24 || bytes>size-offset-24 || bytes>max_file_limit)throw std::runtime_error("invalid streamed draft appendix");
+ if(bytes && !disk_admit(bytes,fs::space(file.parent_path()).available))throw std::runtime_error("draft extraction would cross disk reserve");
+ if(bytes){result.native=std::make_unique<draft_file>(file);std::ofstream out(result.native->path,std::ios::binary|std::ios::trunc);copy_range(in,out,bytes);out.flush();if(!out)throw std::runtime_error("incomplete extracted draft state");}
+ in.read(reinterpret_cast<char*>(&n_spec),8);if(!in || n_spec>max_spec_state || n_spec!=size-offset-24-bytes)throw std::runtime_error("invalid speculative state length");
+ result.spec.resize(size_t(n_spec));if(n_spec)in.read(reinterpret_cast<char*>(result.spec.data()),std::streamsize(n_spec));if(!in)throw std::runtime_error("truncated speculative state");result.bytes=size_t(24+bytes+n_spec);return result;
+}
+
 inline std::string module_path(const std::string & name) {
 #if defined(_WIN32)
  std::wstring w(name.begin(),name.end());HMODULE m=name=="llama-server.exe"?nullptr:GetModuleHandleW(w.c_str());if(!m && name!="llama-server.exe")throw std::runtime_error("identity module is not loaded");
@@ -358,6 +472,7 @@ inline void replace(const fs::path & from,const fs::path & to) {
 struct policy {
  bool enabled=false;bool capture_pending=false;
  fs::path dir,state,manifest;std::string model_id,fingerprint,model_slot,kind="setup",prefix_hash,last_capture,last_tool_hash;
+ std::shared_ptr<const auxiliary_inputs> auxiliary;
  json identity;uint64_t max_model=max_model_limit,max_file=max_file_limit;
  double last_export_ms=0,last_hash_ms=0,last_prior_validation_ms=0,last_commit_ms=0;
  void disable(){enabled=false;capture_pending=false;}
@@ -365,11 +480,11 @@ struct policy {
   const auto got=facts(actual);for(const auto *k:{"path","size","mtime"})if(expected.at(k)!=got.at(k))throw std::runtime_error(std::string("identity mismatch: ")+k);
   if(header){const auto n=expected.at("header_bytes").get<uint64_t>();if(n<24 || n>64ull*1024*1024 || n>got.at("size").get<uint64_t>())throw std::runtime_error("GGUF header limit");std::ifstream f(fs::u8path(actual),std::ios::binary);char magic[4]{};f.read(magic,4);if(std::string(magic,4)!="GGUF" || sha_file(fs::u8path(actual),n)!=expected.at("header_sha256"))throw std::runtime_error("GGUF header mismatch");}
  }
- bool configure(const std::string & path,const std::string & model,const std::string & mmproj,const json & config,const json & templates,std::string & reason,const std::function<std::string(const std::string&)> & resolve_module=module_path) {
+ bool configure(const std::string & path,const std::string & model,const std::string & mmproj,const json & config,const json & templates,std::string & reason,const std::function<std::string(const std::string&)> & resolve_module=module_path,const std::shared_ptr<const auxiliary_inputs> &actual_auxiliary={}) {
    // SSD prompt reuse is a required runtime feature. The legacy
    // MSTY_AUTO_SSD_CACHE_DISABLED variable is intentionally ignored so an
    // application setting cannot silently turn capture/restore off.
-   disable();try {
+   disable();auxiliary=actual_auxiliary;try {
    const auto policy_path=canonical(path);const auto root=read_json(fs::u8path(policy_path));
    max_file=root.at("max_file_bytes").get<uint64_t>();
     if(!valid_policy_entries(root) || root.at("prefix_mode")!=prefix_mode || max_file==0 || max_file>max_file_limit || !valid_policy_ram_reserve(root.at("reserve_ram_bytes").get<uint64_t>()))throw std::runtime_error("policy schema/limits/count");
@@ -404,6 +519,7 @@ struct policy {
     }
     model_id="unlisted-"+digest(canonical_model).substr(0,16)+".gguf";
     identity={{"model_id",model_id},{"model",model_facts},{"mmproj",mm_facts},{"runtime_files",runtime_files},{"config",config},{"env",env_json},{"prefix_mode",prefix_mode}};
+    bind_auxiliary(identity,auxiliary,false);
     fingerprint=digest(identity.dump());
     max_model=root.value("max_model_bytes",max_model_limit);
    }else{
@@ -411,6 +527,7 @@ struct policy {
     // Legacy max_total_bytes is deliberately ignored: models never share a
     // logical allowance. Keep every generation, including orphans, model-local.
     max_model=entry->value("max_model_bytes",root.value("max_model_bytes",max_model_limit));
+    bind_auxiliary(identity,auxiliary,true);
     verify_file(identity.at("model"),model,true);
     if(mmproj.empty()){if(!identity.at("mmproj").is_null())throw std::runtime_error("projector mismatch");}else verify_file(identity.at("mmproj"),mmproj,true);
     for(const auto&v:identity.at("config").items())if(!config.contains(v.key()) || config.at(v.key())!=v.value())throw std::runtime_error("config mismatch: "+v.key()+" expected="+v.value().dump()+" actual="+(config.contains(v.key())?config.at(v.key()).dump():"missing"));if(identity.at("config").size()!=config.size())throw std::runtime_error("config key count mismatch");(void)templates; // Soft content signatures are validated by exact token prefix, not policy invalidation.
@@ -431,7 +548,7 @@ struct policy {
  }
  bool cached_metadata(json &meta,std::string &reason,const std::string &tools="") {
   (void)tools; // Soft signature: unchanged causal prefixes remain reusable after tool edits.
-  try{meta=read_json(manifest);const auto h=meta.at("state_sha256").get<std::string>();const std::string name="auto-v3-"+model_slot+"-"+h+".bin";if(!hex64(h) || meta.at("model_id")!=model_id || meta.at("state_file")!=name)throw std::runtime_error("snapshot generation name mismatch");const auto owned=dir/name;const auto bytes=fs::file_size(owned);if(meta.at("schema")!=3 || meta.at("prefix_mode")!=prefix_mode || meta.at("kind")!=kind || meta.at("fingerprint")!=fingerprint || meta.at("tokens").get<uint64_t>()==0 || meta.at("tokens").get<uint64_t>()>max_prefix_count || meta.at("state_bytes")!=bytes || bytes>max_file)throw std::runtime_error("snapshot header mismatch");const auto refusal=admission_detail(bytes,available_ram(),process_ram());if(!refusal.empty())throw std::runtime_error(refusal);if(sha_file(owned)!=h)throw std::runtime_error("snapshot hash mismatch");state=owned;return true;}catch(const std::exception&e){reason=e.what();return false;}
+  try{if(auxiliary)auxiliary->validate();meta=read_json(manifest);const auto h=meta.at("state_sha256").get<std::string>();const std::string name="auto-v3-"+model_slot+"-"+h+".bin";if(!hex64(h) || meta.at("model_id")!=model_id || meta.at("state_file")!=name)throw std::runtime_error("snapshot generation name mismatch");const auto owned=dir/name;const auto bytes=fs::file_size(owned);if(meta.at("schema")!=3 || meta.at("prefix_mode")!=prefix_mode || meta.at("kind")!=kind || meta.at("fingerprint")!=fingerprint || meta.at("tokens").get<uint64_t>()==0 || meta.at("tokens").get<uint64_t>()>max_prefix_count || meta.at("state_bytes")!=bytes || bytes>max_file)throw std::runtime_error("snapshot header mismatch");const auto refusal=admission_detail(bytes,available_ram(),process_ram());if(!refusal.empty())throw std::runtime_error(refusal);if(sha_file(owned)!=h)throw std::runtime_error("snapshot hash mismatch");state=owned;return true;}catch(const std::exception&e){reason=e.what();return false;}
  }
  bool budget_model(uint64_t newbytes) const {
   uint64_t total=0;for(const auto &f:fs::directory_iterator(dir)){const auto n=f.path().filename().u8string();if(n.rfind("auto-v3-",0)==0 && f.path().extension()==".bin" && f.path()!=state){const auto size=f.file_size();if(size>max_model-total)return false;total+=size;}}return newbytes<=max_model-total;
@@ -442,6 +559,7 @@ struct policy {
    double &elapsed;std::chrono::steady_clock::time_point started=std::chrono::steady_clock::now();
    ~phase_timer(){elapsed+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();}
   };
+  try{if(auxiliary)auxiliary->validate();}catch(const std::exception&e){reason=e.what();disable();return false;}
   if(!enabled || tokens==0 || tokens>max_prefix_count || !hex64(prefix) || !hex64(tools)){reason="save metadata refused";return false;}
   if(estimated>max_file){reason="snapshot exceeds this policy's per-file limit";return false;}
   if(const auto refusal=admission_detail(estimated,available_ram(),process_ram());!refusal.empty()){reason=refusal;return false;}
