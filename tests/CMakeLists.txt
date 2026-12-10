@@ -606,18 +606,20 @@ llama_build(test-fusion.cpp)
 llama_build_and_test(test-chat-peg-parser.cpp peg-parser/simple-tokenize.cpp  LABEL behavior)
 llama_build_and_test(test-jinja.cpp  LABEL behavior)
 llama_test(test-jinja  NAME test-jinja-py  ARGS -py  LABEL "python behavior")
-llama_test_cmd(python3
+llama_test_cmd(${Python3_EXECUTABLE}
     NAME test-conversion-fp8
     LABEL "python behavior"
     WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
     ARGS -m unittest discover -s tests -p test_conversion_fp8.py -v
 )
-llama_test_cmd(python3
+llama_test_cmd(${Python3_EXECUTABLE}
     NAME test-kv-cache-scales
     LABEL "python behavior"
     WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
     ARGS -m unittest discover -s tests -p test_kv_cache_scales.py -v
 )
+set_property(TEST test-conversion-fp8 test-kv-cache-scales APPEND PROPERTY
+    ENVIRONMENT "PYTHONPATH=${PROJECT_SOURCE_DIR}/gguf-py")
 llama_build_and_test(test-json-schema.cpp  LABEL behavior)
 llama_build_and_test(test-chat-auto-parser.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
 llama_build_and_test(test-chat-template.cpp  LABEL behavior)
@@ -1060,6 +1062,21 @@ if (Python3_Interpreter_FOUND)
             WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
             ENVIRONMENT "OMP_NUM_THREADS=32;MKL_NUM_THREADS=32;HF_HUB_OFFLINE=1;TRANSFORMERS_OFFLINE=1")
     endforeach()
+    set_property(TEST test-sinq-optimizer-blockwise test-sinq-optimizer-fisher
+        test-sinq-optimizer-optimizer-config test-sinq-optimizer-optimizer-contract
+        test-sinq-optimizer-optimizer-selection test-sinq-optimizer-candidate-cache
+        test-sinq-optimizer-assembly test-sinq-optimizer-groupwise-kl
+        test-sinq-optimizer-kl-execution test-sinq-optimizer-kl-provenance
+        test-sinq-optimizer-stock-baseline test-sinq-optimizer-optimizer-integrity
+        test-sinq-optimizer-score-context test-sinq-optimizer-observation
+        test-sinq-optimizer-implementation test-sinq-optimizer-corpora
+        test-sinq-optimizer-generation-resume test-sinq-optimizer-threading
+        test-sinq-optimizer-backend-scoring test-sinq-optimizer-reference-loader
+        test-sinq-optimizer-execution-policy test-sinq-optimizer-final-stock-control
+        test-sinq-optimizer-trusted-reference test-sinq-optimizer-prepared-assembly
+        test-sinq-optimizer-prepared-kl test-sinq-optimizer-groupwise-progress
+        test-sinq-optimizer-summary-inventory test-sinq-optimizer-generation-input-session
+        APPEND PROPERTY ENVIRONMENT "PYTHONPATH=${PROJECT_SOURCE_DIR}/gguf-py")
 endif()
 
 if (Python3_Interpreter_FOUND AND LLAMA_BUILD_TOOLS AND LLAMA_BUILD_SINQ_OPTIMIZER)

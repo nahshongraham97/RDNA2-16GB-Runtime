@@ -366,9 +366,10 @@ static void launch_gated_delta_net(
     // four columns per warp (see the kernel); shrink the CTA when the wider CTA would leave
     // SMs without a CTA, so small head counts keep the device filled
     const int nsm = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
-#if defined(RDNA2)
+#if defined(GGML_USE_HIP)
+    const bool rdna2 = GGML_CUDA_CC_IS_RDNA2(ggml_cuda_info().devices[ggml_cuda_get_device()].cc);
     if constexpr (!KDA && !keep_rs_t) {
-        const bool can_vec4 = S_v == 128 && warp_size == 32 &&
+        const bool can_vec4 = rdna2 && S_v == 128 && warp_size == 32 &&
             ((uintptr_t(q_d) | uintptr_t(k_d) | uintptr_t(s_d) | uintptr_t(state_d)) & 15) == 0 &&
             (sq1 % 4 == 0) && (sq2 % 4 == 0) && (sq3 % 4 == 0) &&
             (!replay || (((uintptr_t(rep.pk) & 15) == 0) && (rep.sk1 % 4 == 0) && (rep.sk2 % 4 == 0) && (rep.sk3 % 4 == 0) &&
@@ -391,7 +392,7 @@ static void launch_gated_delta_net(
             return;
         }
     }
-    const int n_cu = 2 * nsm;
+    const int n_cu = rdna2 ? 2 * nsm : nsm;
 #else
     const int n_cu = nsm;
 #endif

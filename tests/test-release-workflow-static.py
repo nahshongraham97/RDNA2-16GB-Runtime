@@ -15,6 +15,8 @@ def require(condition: bool, message: str) -> None:
 
 def main() -> None:
     expected = {
+        "ci-self-hosted-hrx.yml",
+        "portable-windows-release.yml",
         "release-dispatch.yml",
         "release-preview-dispatch.yml",
         "release-queue-retry.yml",
@@ -37,19 +39,19 @@ def main() -> None:
     )
 
     cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
-    for component, value in (("MAJOR", 0), ("MINOR", 5), ("PATCH", 1)):
+    for component, value in (("MAJOR", 1), ("MINOR", 1), ("PATCH", 1)):
         require(
             f"set(LLAMA_VERSION_{component} {value})" in cmake,
-            f"v0.5.1 metadata has the wrong {component.lower()} version",
+            f"upstream 1.1.1 metadata has the wrong {component.lower()} version",
         )
 
     require(
         'option(LLAMA_BUILD_IS_DEV "llama: dev build" OFF)' in cmake,
-        "v0.5.1 must default to non-development build metadata",
+        "the release build must default to non-development build metadata",
     )
     changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
-    require(changelog.startswith("# Changelog\n\n## v0.5.1\n"),
-            "the v0.5.1 entry must lead the changelog")
+    require(changelog.startswith("# Changelog\n\n## RDNA2 Windows HIP runtime v0.2.2\n"),
+            "the current runtime release entry must lead the changelog")
     require("\n## v0.5.0\n" in changelog,
             "the prior v0.5.0 entry must remain in the changelog")
     require("## v0.4.10" not in changelog,
@@ -230,7 +232,7 @@ def main() -> None:
     build_count = release.count("uses: ./.ci-workflow/.github/actions/build-with-ccache")
     require(setup_count == build_count == 11,
             "all 11 compilation job definitions must restore and checkpoint ccache")
-    require(release.count("- name: Clone workflow-owned build helpers") == 11,
+    require(release.count("path: .ci-workflow") == build_count,
             "every build must load its CI helpers independently of the source revision")
     require("restore-keys: release-" not in release,
             "builds must only restore ccache for the current release version")

@@ -503,7 +503,8 @@ static std::vector<float> run_attached_tail_attention(
         int64_t n_query,
         ggml_type body_type,
         ggml_type tail_type,
-        bool segmented = false) {
+        bool segmented = false,
+        bool materialized_reference = false) {
     constexpr int64_t d = 128;
     constexpr int64_t n_q_head = 2;
     constexpr int64_t n_kv_head = 1;
@@ -533,19 +534,42 @@ static std::vector<float> run_attached_tail_attention(
     ggml_tensor * tail_mask = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_tail, n_query, 1, 1);
     ggml_tensor * query_order = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_query, 1);
     ggml_tensor * run_desc = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 6 + n_tail, 1);
-    ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, mask, 1.0f/std::sqrt(float(d)), 0.0f, 0.0f);
-    if (segmented) {
-        out = ggml_kv_tail_attention_merge_segmented(
-                ctx, out, kt, vt, kt_current, vt_current,
-                tail_mask, query_order, run_desc);
-        ggml_flash_attn_ext_set_kv_tail_history_slots(out, int32_t(n_history));
+    ggml_tensor * out = nullptr;
+    if (materialized_reference) {
+        // CPU is the numerical oracle, so express the same attention as one
+        // ordinary K/V sequence rather than asking it to execute the GPU-only
+        // attached-tail operator.
+        ggml_tensor * kt_all = segmented ? ggml_concat(ctx, kt, kt_current, 1) : kt;
+        ggml_tensor * vt_all = segmented ? ggml_concat(ctx, vt, vt_current, 1) : vt;
+        ggml_tensor * k_all = ggml_concat(ctx,
+                ggml_cast(ctx, k, GGML_TYPE_F32), ggml_cast(ctx, kt_all, GGML_TYPE_F32), 1);
+        ggml_tensor * v_all = ggml_concat(ctx,
+                ggml_cast(ctx, v, GGML_TYPE_F32), ggml_cast(ctx, vt_all, GGML_TYPE_F32), 1);
+        ggml_tensor * mask_all = ggml_concat(ctx,
+                ggml_cast(ctx, mask, GGML_TYPE_F32), ggml_cast(ctx, tail_mask, GGML_TYPE_F32), 0);
+        ggml_tensor * scores = ggml_mul_mat(ctx, k_all, q);
+        scores = ggml_soft_max_ext(ctx, scores, mask_all, 1.0f/std::sqrt(float(d)), 0.0f);
+        out = ggml_mul_mat(ctx, ggml_cont(ctx, ggml_transpose(ctx, v_all)), scores);
     } else {
-        out = ggml_kv_tail_attention_merge(
-                ctx, out, kt, vt, tail_mask, query_order, run_desc);
+        out = ggml_flash_attn_ext(ctx, q, k, v, mask, 1.0f/std::sqrt(float(d)), 0.0f, 0.0f);
+        if (segmented) {
+            out = ggml_kv_tail_attention_merge_segmented(
+                    ctx, out, kt, vt, kt_current, vt_current,
+                    tail_mask, query_order, run_desc);
+            ggml_flash_attn_ext_set_kv_tail_history_slots(out, int32_t(n_history));
+        } else {
+            out = ggml_kv_tail_attention_merge(
+                    ctx, out, kt, vt, tail_mask, query_order, run_desc);
+        }
     }
     ggml_prec_set_acc(out, GGML_PREC_F32);
 
     if (!ggml_backend_supports_op(backend, out)) {
+        std::fprintf(stderr,
+                "backend %s rejected bounded standard quantized body-plus-tail attention "
+                "(n_query=%lld body=%s tail=%s segmented=%d)\n",
+                ggml_backend_name(backend), (long long) n_query,
+                ggml_type_name(body_type), ggml_type_name(tail_type), int(segmented));
         fail("backend rejected bounded standard quantized body-plus-tail attention");
     }
     ggml_cgraph * graph = ggml_new_graph(ctx);
@@ -601,7 +625,7 @@ static void test_bounded_attached_tail_attention(ggml_backend_t gpu, ggml_backen
     for (int64_t n_query : { 1, 16, 17, 512 }) {
         for (ggml_type tail_type : { GGML_TYPE_F16, GGML_TYPE_BF16 }) {
             if (n_query == 512 && tail_type == GGML_TYPE_BF16) continue;
-            const auto expected = run_attached_tail_attention(cpu, n_query, GGML_TYPE_Q4_0, tail_type);
+            const auto expected = run_attached_tail_attention(cpu, n_query, GGML_TYPE_Q4_0, tail_type, false, true);
             const auto actual = run_attached_tail_attention(gpu, n_query, GGML_TYPE_Q4_0, tail_type);
             if (actual.size() != expected.size()) fail("attached-tail result size mismatch");
             double mse = 0.0;
@@ -619,7 +643,7 @@ static void test_bounded_attached_tail_attention(ggml_backend_t gpu, ggml_backen
     }
     for (int64_t n_query : { 17, 512 }) {
         const auto expected = run_attached_tail_attention(
-                cpu, n_query, GGML_TYPE_Q4_0, GGML_TYPE_F16, true);
+                cpu, n_query, GGML_TYPE_Q4_0, GGML_TYPE_F16, true, true);
         const auto actual = run_attached_tail_attention(
                 gpu, n_query, GGML_TYPE_Q4_0, GGML_TYPE_F16, true);
         double mse = 0.0;

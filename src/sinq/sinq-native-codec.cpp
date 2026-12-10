@@ -3,7 +3,39 @@
 #include "sinq-parallel.h"
 #include <cmath>
 #include <algorithm>
+#include <exception>
 #include <limits>
+#include <stdexcept>
+#include <string>
+#include <utility>
+
+namespace {
+class native_encode_context_error final : public std::runtime_error {
+public:
+    native_encode_context_error(std::string message, std::exception_ptr cause)
+        : std::runtime_error(std::move(message)), cause_(std::move(cause)) {}
+
+    const std::exception_ptr & cause() const noexcept { return cause_; }
+
+private:
+    std::exception_ptr cause_;
+};
+
+[[noreturn]] void rethrow_native_encode_failure(const std::exception_ptr & failure) {
+    try {
+        std::rethrow_exception(failure);
+    } catch (const native_encode_context_error & error) {
+        // Build the nested exception on the caller thread. Throwing a nested
+        // exception from a worker thread and carrying it across the join
+        // boundary can fail-fast with the Windows C++ ABI.
+        try {
+            std::rethrow_exception(error.cause());
+        } catch (...) {
+            std::throw_with_nested(std::runtime_error(error.what()));
+        }
+    }
+}
+}
 
 void sinq::precondition_weights(const float * weights, float * output, int64_t rows,
         int64_t columns, const ggml_fp16_t * scales, int threads) {
@@ -107,8 +139,6 @@ sinq::refinement_statistics sinq::scale_refinement::apply(ggml_fp16_t * scales, 
 }
 
 #include <mutex>
-#include <stdexcept>
-#include <string>
 size_t sinq::native_encode(enum ggml_type new_type, const float * f32_data, void * new_data, const int64_t chunk_size, int64_t first_row, int64_t nrows, int64_t nrows_per_expert, int64_t n_per_row, const float * imatrix, std::vector<std::thread> & workers, const int nthread, const native_encode_hooks * hooks) {
     require(f32_data && new_data && nrows > 0 && nrows_per_expert > 0 &&
         n_per_row > 0 && first_row >= 0 && chunk_size >= n_per_row && nthread > 0 &&
@@ -134,9 +164,9 @@ size_t sinq::native_encode(enum ggml_type new_type, const float * f32_data, void
             }
             return bytes;
         } catch (const std::exception & error) {
-            std::throw_with_nested(std::runtime_error(context() + ": " + error.what()));
+            throw native_encode_context_error(context() + ": " + error.what(), std::current_exception());
         } catch (...) {
-            std::throw_with_nested(std::runtime_error(context() + ": unknown codec failure"));
+            throw native_encode_context_error(context() + ": unknown codec failure", std::current_exception());
         }
     };
 
@@ -146,7 +176,11 @@ size_t sinq::native_encode(enum ggml_type new_type, const float * f32_data, void
         for (int64_t row = 0; row < nrows;) {
             const int64_t row_global = first_row + row;
             const int64_t this_nrow  = std::min(nrows - row, nrows_per_expert - row_global % nrows_per_expert);
-            new_size += encode_rows(row, this_nrow);
+            try {
+                new_size += encode_rows(row, this_nrow);
+            } catch (...) {
+                rethrow_native_encode_failure(std::current_exception());
+            }
             row += this_nrow;
         }
         return new_size;
@@ -209,6 +243,6 @@ size_t sinq::native_encode(enum ggml_type new_type, const float * f32_data, void
         throw;
     }
     join();
-    if (failure) std::rethrow_exception(failure);
+    if (failure) rethrow_native_encode_failure(failure);
     return new_size;
 }

@@ -11,6 +11,7 @@ import subprocess
 import struct
 import shutil
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stdout
 from unittest.mock import patch
@@ -263,7 +264,16 @@ class RepairTests(unittest.TestCase):
         finally:
             process.kill();process.wait(timeout=10)
             for stream in (process.stdin,process.stdout,process.stderr):stream.close()
-        with selection_lock(self.d):pass
+        # Windows can report a byte-range lock as held briefly after wait()
+        # observes process termination while the OS tears down its handles.
+        deadline=time.monotonic()+2.0
+        while True:
+            try:
+                with selection_lock(self.d):pass
+                break
+            except RuntimeError as error:
+                if 'already active' not in str(error) or time.monotonic() >= deadline:raise
+                time.sleep(0.025)
 
 
 if __name__=='__main__':unittest.main()

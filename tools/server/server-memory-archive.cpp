@@ -750,6 +750,79 @@ std::string extract_text(const json & value, size_t max_bytes) {
     return result;
 }
 
+std::string extract_requested_labeled_fields(const std::string & query, const std::string & source, size_t max_bytes) {
+    if (query.empty() || source.empty() || max_bytes == 0) return {};
+
+    std::vector<std::string> fields;
+    std::set<std::string> seen_fields;
+    std::string token;
+    auto flush = [&]() {
+        if (token.empty()) return;
+        const auto letters = static_cast<size_t>(std::count_if(token.begin(), token.end(), [](unsigned char c) {
+            return std::isalpha(c) != 0;
+        }));
+        const bool has_separator = token.find('_') != std::string::npos;
+        if (((has_separator && letters >= 2) || letters >= 5) && seen_fields.insert(token).second) fields.push_back(token);
+        token.clear();
+    };
+    for (const unsigned char c : query) {
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') {
+            token.push_back(static_cast<char>(std::tolower(c)));
+        } else {
+            flush();
+        }
+    }
+    flush();
+    if (fields.empty()) return {};
+
+    auto aliases_for = [](const std::string & field) {
+        if (field == "document_id" || field == "documentid") {
+            return std::vector<std::string>{"document_id", "document id", "document marker", "record id"};
+        }
+        if (field == "source_path" || field == "sourcepath") {
+            return std::vector<std::string>{"source_path", "source path"};
+        }
+        return std::vector<std::string>{field};
+    };
+
+    std::string lower_source = source;
+    std::transform(lower_source.begin(), lower_source.end(), lower_source.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    std::string result;
+    std::set<std::string> seen_lines;
+    for (const auto & field : fields) {
+        for (const auto & label : aliases_for(field)) {
+            size_t pos = lower_source.find(label);
+            while (pos != std::string::npos) {
+                const bool left_boundary = pos == 0 ||
+                        (!std::isalnum(static_cast<unsigned char>(lower_source[pos - 1])) && lower_source[pos - 1] != '_');
+                size_t value_start = pos + label.size();
+                while (value_start < source.size() && (source[value_start] == ' ' || source[value_start] == '\t')) ++value_start;
+                if (left_boundary && value_start < source.size() && (source[value_start] == ':' || source[value_start] == '=')) {
+                    ++value_start;
+                    while (value_start < source.size() && (source[value_start] == ' ' || source[value_start] == '\t')) ++value_start;
+                    size_t value_end = value_start;
+                    while (value_end < source.size() && source[value_end] != '\n' && source[value_end] != '\r' && source[value_end] != ';') ++value_end;
+                    size_t line_start = source.rfind('\n', pos);
+                    line_start = line_start == std::string::npos ? 0 : line_start + 1;
+                    size_t line_end = source.find_first_of("\r\n", value_end);
+                    if (line_end == std::string::npos) line_end = source.size();
+                    const std::string evidence = source.substr(line_start, line_end - line_start);
+                    const size_t separator_bytes = result.empty() ? 0 : 1;
+                    if (!evidence.empty() && seen_lines.insert(evidence).second && result.size() + separator_bytes <= max_bytes &&
+                            evidence.size() <= max_bytes - result.size() - separator_bytes) {
+                        if (separator_bytes) result.push_back('\n');
+                        result += evidence;
+                    }
+                }
+                pos = lower_source.find(label, pos + label.size());
+            }
+        }
+    }
+    return result;
+}
+
 std::string make_prompt_projection(
         const std::string & source_id,
         const std::string & task_text,
@@ -961,7 +1034,11 @@ capture_result archive::capture_messages(const identity & id, const json & messa
                         link_branch_archive_event(db, id.conversation_id, branch, source_id, visible_after);
                     }
                 } else {
-                    statement archive_copy(db, "INSERT OR IGNORE INTO branch_archive_events(conversation_id,branch_id,source_id,visible_after_seq) SELECT conversation_id,?1,source_id,visible_after_seq FROM branch_archive_events WHERE conversation_id=?2 AND branch_id=?3 AND visible_after_seq<?4");
+                    // Auxiliary event boundary N means visible after the first
+                    // N transcript messages. A child sharing exactly N messages
+                    // must inherit it; strict comparison loses projections and
+                    // notes on ordinary agent-tool continuations.
+                    statement archive_copy(db, "INSERT OR IGNORE INTO branch_archive_events(conversation_id,branch_id,source_id,visible_after_seq) SELECT conversation_id,?1,source_id,visible_after_seq FROM branch_archive_events WHERE conversation_id=?2 AND branch_id=?3 AND visible_after_seq<=?4");
                     bind_text(archive_copy.value, 1, branch);
                     bind_text(archive_copy.value, 2, id.conversation_id);
                     bind_text(archive_copy.value, 3, parent_id);
@@ -1119,18 +1196,36 @@ bool archive::get_auxiliary_event(
     try {
         const auto profile = profile_dir(id);
         if (!fs::is_regular_file(profile / "archive.sqlite")) return false;
-        source_id = new_auxiliary_source_id(id, branch_id, kind, dedupe_key);
         bool linked = false;
         {
             sqlite_db db(profile / "archive.sqlite");
-            statement find(db,
-                    "SELECT 1 FROM events e JOIN branch_archive_events b ON b.source_id=e.source_id "
-                    "WHERE e.source_id=?1 AND e.kind=?2 AND b.conversation_id=?3 AND b.branch_id=?4");
-            bind_text(find.value, 1, source_id);
-            bind_text(find.value, 2, kind);
-            bind_text(find.value, 3, id.conversation_id);
-            bind_text(find.value, 4, branch_id);
-            linked = sqlite3_step(find.value) == SQLITE_ROW;
+            // Auxiliary source IDs include the branch where they were created.
+            // A child branch can inherit the source link while keeping the
+            // original ID, so search only this branch's ancestry for its ID.
+            // Sibling branches remain invisible.
+            std::string ancestor = branch_id;
+            std::set<std::string> visited;
+            for (size_t depth = 0; depth < 1024 && !ancestor.empty() && visited.insert(ancestor).second; ++depth) {
+                const auto candidate_source = new_auxiliary_source_id(id, ancestor, kind, dedupe_key);
+                statement find(db,
+                        "SELECT 1 FROM events e JOIN branch_archive_events b ON b.source_id=e.source_id "
+                        "WHERE e.source_id=?1 AND e.kind=?2 AND b.conversation_id=?3 AND b.branch_id=?4");
+                bind_text(find.value, 1, candidate_source);
+                bind_text(find.value, 2, kind);
+                bind_text(find.value, 3, id.conversation_id);
+                bind_text(find.value, 4, branch_id);
+                if (sqlite3_step(find.value) == SQLITE_ROW) {
+                    source_id = candidate_source;
+                    linked = true;
+                    break;
+                }
+                statement parent(db, "SELECT parent_branch_id FROM branches WHERE conversation_id=?1 AND branch_id=?2");
+                bind_text(parent.value, 1, id.conversation_id);
+                bind_text(parent.value, 2, ancestor);
+                if (sqlite3_step(parent.value) != SQLITE_ROW) break;
+                const auto * parent_name = sqlite3_column_text(parent.value, 0);
+                ancestor = parent_name ? reinterpret_cast<const char *>(parent_name) : std::string();
+            }
         }
         if (!linked) { source_id.clear(); return false; }
         return get_json(id, branch_id, source_id, payload, error);

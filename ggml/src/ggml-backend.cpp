@@ -1294,6 +1294,10 @@ struct ggml_backend_sched {
     int graph_size;
     int prev_graph_size;
 
+    // graph shape currently reserved in the allocator; scalar graph size can collide for distinct shapes
+    uint64_t reserved_graph_signature;
+    bool reserved_graph_signature_valid;
+
     int debug_realloc;
 
     // inputs of the next split read from the backend of the current split before it computes, see ggml_backend_sched_prefetch_inputs
@@ -1944,7 +1948,15 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                             if (n_inputs >= split->inputs_capacity) {
                                 ggml_backend_sched_split_inputs_grow(split);
                             }
-                            split->inputs[n_inputs] = dep_src;
+                            split->inputs[n_inputs] = {
+                                dep_src,
+                                tensor_id_copy(dep_src_id, cur_backend_id, 0),
+                                false,
+                                false,
+                            };
+                            if (node->flags & GGML_TENSOR_FLAG_COMPUTE) {
+                                sched->hv_tensor_requires_copy[dep_src_id] = true;
+                            }
                         }
                         *src_ptr = tensor_id_copy(dep_src_id, cur_backend_id, sched->cur_copy);
                     }
@@ -2273,7 +2285,85 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
     }
 }
 
+static uint64_t ggml_backend_sched_graph_signature(const ggml_backend_sched_t sched) {
+    uint64_t hash = UINT64_C(14695981039346656037);
+    const auto hash_bytes = [&hash](const void * data, size_t size) {
+        const uint8_t * bytes = (const uint8_t *) data;
+        for (size_t i = 0; i < size; ++i) {
+            hash = (hash ^ bytes[i]) * UINT64_C(1099511628211);
+        }
+    };
+    const auto hash_tensor_index = [&sched, &hash_bytes](const ggml_tensor * tensor) {
+        uint64_t index = UINT64_MAX;
+        if (tensor != NULL) {
+            for (int i = 0; i < sched->graph.n_nodes; ++i) {
+                if (sched->graph.nodes[i] == tensor) {
+                    index = (uint64_t) i;
+                    break;
+                }
+            }
+            if (index == UINT64_MAX) {
+                for (int i = 0; i < sched->graph.n_leafs; ++i) {
+                    if (sched->graph.leafs[i] == tensor) {
+                        index = (uint64_t) sched->graph.n_nodes + i;
+                        break;
+                    }
+                }
+            }
+        }
+        hash_bytes(&index, sizeof(index));
+    };
+
+    hash_bytes(&sched->graph.n_nodes, sizeof(sched->graph.n_nodes));
+    hash_bytes(&sched->graph.n_leafs, sizeof(sched->graph.n_leafs));
+    hash_bytes(&sched->n_splits, sizeof(sched->n_splits));
+    hash_bytes(&sched->n_copies, sizeof(sched->n_copies));
+
+    const auto hash_tensor = [&hash_bytes, &hash_tensor_index](const ggml_tensor * tensor, int backend_id) {
+        hash_bytes(&tensor->op, sizeof(tensor->op));
+        hash_bytes(&tensor->type, sizeof(tensor->type));
+        const int n_dims = ggml_n_dims(tensor);
+        hash_bytes(&n_dims, sizeof(n_dims));
+        hash_bytes(tensor->ne, sizeof(tensor->ne));
+        hash_bytes(tensor->nb, sizeof(tensor->nb));
+        hash_bytes(&tensor->flags, sizeof(tensor->flags));
+        hash_bytes(&tensor->view_offs, sizeof(tensor->view_offs));
+        hash_bytes(tensor->op_params, sizeof(tensor->op_params));
+        hash_bytes(&backend_id, sizeof(backend_id));
+        hash_tensor_index(tensor->view_src);
+        for (int i = 0; i < GGML_MAX_SRC; ++i) {
+            hash_tensor_index(tensor->src[i]);
+        }
+    };
+
+    for (int i = 0; i < sched->graph.n_nodes; ++i) {
+        hash_tensor(sched->graph.nodes[i], sched->node_backend_ids[i]);
+    }
+    for (int i = 0; i < sched->graph.n_leafs; ++i) {
+        hash_tensor(sched->graph.leafs[i], sched->leaf_backend_ids[i]);
+    }
+    for (int i = 0; i < sched->n_splits; ++i) {
+        const ggml_backend_sched_split & split = sched->splits[i];
+        hash_bytes(&split.backend_id, sizeof(split.backend_id));
+        hash_bytes(&split.i_start, sizeof(split.i_start));
+        hash_bytes(&split.i_end, sizeof(split.i_end));
+        hash_bytes(&split.n_inputs, sizeof(split.n_inputs));
+        for (int j = 0; j < split.n_inputs; ++j) {
+            hash_tensor_index(split.inputs[j].tensor);
+            hash_tensor_index(split.inputs[j].copy);
+            hash_bytes(&split.inputs[j].is_split_copy, sizeof(split.inputs[j].is_split_copy));
+            hash_bytes(&split.inputs[j].requires_copy, sizeof(split.inputs[j].requires_copy));
+        }
+    }
+
+    return hash;
+}
+
 static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
+    const bool track_graph_signature = sched->debug_realloc > 0;
+    const uint64_t graph_signature = track_graph_signature ? ggml_backend_sched_graph_signature(sched) : 0;
+    const bool graph_signature_changed = track_graph_signature && (!sched->reserved_graph_signature_valid ||
+        graph_signature != sched->reserved_graph_signature);
     bool backend_ids_changed = false;
     for (int i = 0; i < sched->graph.n_nodes; i++) {
         if (sched->node_backend_ids[i] != sched->prev_node_backend_ids[i] &&
@@ -2306,13 +2396,20 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
         }
 
         if (sched->debug_realloc > 0) {
-            // we are interested only in situations where the graph was reallocated even though its size remained the same [GGML_SCHED_DEBUG_REALLOC]
+            // Reallocating a graph variant is expected; a repeated allocation of the exact reserved graph is not.
             // example: https://github.com/ggml-org/llama.cpp/pull/17143
-            const bool unexpected = !backend_ids_changed && !graph_size_changed;
+            const bool unexpected = !backend_ids_changed && !graph_signature_changed;
+
+            if (!unexpected && !backend_ids_changed && sched->debug_realloc == 1) {
+                GGML_LOG_WARN("%s: graph variant reallocation (reserved signature = %016llx, current signature = %016llx, reserved size = %d, current size = %d, nodes = %d, leafs = %d)\n",
+                        __func__, (unsigned long long) sched->reserved_graph_signature,
+                        (unsigned long long) graph_signature, sched->prev_graph_size, sched->graph_size,
+                        sched->graph.n_nodes, sched->graph.n_leafs);
+            }
 
             if (unexpected || sched->debug_realloc > 1) {
-                GGML_ABORT("%s: unexpected graph reallocation (graph size = %d, nodes = %d, leafs = %d), debug_realloc = %d\n", __func__,
-                        sched->graph_size, sched->graph.n_nodes, sched->graph.n_leafs, sched->debug_realloc);
+                GGML_ABORT("%s: unexpected graph reallocation (graph signature = %016llx, graph size = %d, nodes = %d, leafs = %d), debug_realloc = %d\n", __func__,
+                        (unsigned long long) graph_signature, sched->graph_size, sched->graph.n_nodes, sched->graph.n_leafs, sched->debug_realloc);
             }
         }
 
@@ -2325,6 +2422,10 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
         if (!ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids)) {
             GGML_LOG_ERROR("%s: failed to reserve graph buffers\n", __func__);
             return false;
+        }
+        if (track_graph_signature) {
+            sched->reserved_graph_signature = graph_signature;
+            sched->reserved_graph_signature_valid = true;
         }
         if (!ggml_gallocr_alloc_graph(sched->galloc, &sched->graph)) {
             GGML_LOG_ERROR("%s: failed to allocate graph\n", __func__);
@@ -2701,6 +2802,11 @@ bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph *
 
     if (!ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids)) {
         return false;
+    }
+
+    if (sched->debug_realloc > 0) {
+        sched->reserved_graph_signature = ggml_backend_sched_graph_signature(sched);
+        sched->reserved_graph_signature_valid = true;
     }
 
     ggml_backend_sched_reset(sched);

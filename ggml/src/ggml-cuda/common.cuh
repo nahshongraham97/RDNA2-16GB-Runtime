@@ -1833,6 +1833,13 @@ struct ggml_backend_cuda_context {
             if (q8_1_bytes == 0 || q8_1_cache_capturing) {
                 return nullptr;
             }
+#ifdef USE_CUDA_GRAPH
+            // Captured kernels retain this address; use standalone Q8 for
+            // larger inputs until all captured graph instances are gone.
+            if (q8_1_cache_data[device][0] != nullptr && any_cuda_graph_has_instance()) {
+                return nullptr;
+            }
+#endif
             ggml_cuda_set_device(device);
             const size_t new_cap = std::max<size_t>(q8_1_bytes, 2ull * 1024 * 1024);
             if (q8_1_cache_data[device][0] != nullptr) {

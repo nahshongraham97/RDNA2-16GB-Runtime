@@ -1941,7 +1941,9 @@ static test_suite run_save_load_tests_for_model(const std::string & model_path, 
     struct common_params params = base_params;
     params.model.path = model_path;
 
+    std::fprintf(stderr, "TRACE: before common_init_from_params\n");
     auto llama_init = common_init_from_params(params, true);
+    std::fprintf(stderr, "TRACE: after common_init_from_params\n");
     auto * model = llama_init->model();
 
     if (model == nullptr) {

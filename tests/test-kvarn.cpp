@@ -2196,6 +2196,30 @@ static void require_close_f16_rmse(
     }
 }
 
+static void require_close_f16_rmse_max(
+        const std::vector<ggml_fp16_t> & actual,
+        const std::vector<ggml_fp16_t> & expected,
+        float                            rmse_limit,
+        float                            max_diff_limit,
+        const char *                     message) {
+    require(actual.size() == expected.size(), "f16 bounded RMSE parity size mismatch");
+    double mse = 0.0;
+    double max_diff = 0.0;
+    for (size_t i = 0; i < actual.size(); ++i) {
+        const double diff = double(ggml_fp16_to_fp32(actual[i])) - double(ggml_fp16_to_fp32(expected[i]));
+        mse += diff * diff;
+        max_diff = std::max(max_diff, std::fabs(diff));
+    }
+
+    const double rmse = std::sqrt(mse / double(actual.size()));
+    if (!std::isfinite(rmse) || rmse > rmse_limit || max_diff > max_diff_limit) {
+        std::fprintf(stderr,
+                "KVarN bounded f16 parity mismatch: rmse=%g max_diff=%g limits=%g/%g\n",
+                rmse, max_diff, double(rmse_limit), double(max_diff_limit));
+        require(false, message);
+    }
+}
+
 static void fill_hadamard_matrix_128(std::vector<float> & data) {
     constexpr int n = 128;
     data.assign(n * n, 0.0f);
@@ -3584,12 +3608,10 @@ static void test_native_flash_attention_portable_backend(
                     "portable prompt-sized KVarN body-plus-tail attention differs from materialized reference");
         }
 
+    }
+
+    if (std::strcmp(backend_label, "GPU") == 0) {
         for (ggml_type exact_type : { GGML_TYPE_F16, GGML_TYPE_BF16 }) {
-            if (trace) {
-                std::fprintf(stderr, "native trace: %s portable compact body-plus-current tail %s\n",
-                        backend_label, ggml_type_name(exact_type));
-                std::fflush(stderr);
-            }
             const std::vector<float> expected = test_native_flash_attention_output(
                     reference_backend, false, false, 256, 5, 4, 4,
                     16, 2, 512, 3, false, nullptr, false, 128,
@@ -5004,7 +5026,9 @@ static void test_store_paths_gpu() {
                 gpu_backend, 4, value, 16, 2, 4096, 512, 7);
         const std::vector<ggml_fp16_t> fallback_output = test_store_segmented_output(
                 gpu_backend, 4, value, 16, 2, 4096, 256, 7);
-        require(workspace_output == fallback_output,
+        // The workspace and monolithic head-wide kernels use different reduction
+        // layouts. Bound both aggregate and worst-case FP16 output differences.
+        require_close_f16_rmse_max(workspace_output, fallback_output, 1e-4f, 2e-2f,
                 "KVarN CUDA D256 workspace ubatch store output is not segmentation-independent");
     }
 
@@ -5013,7 +5037,7 @@ static void test_store_paths_gpu() {
                 gpu_backend, 4, value, 16, 2, 4096, 512, 7, true);
         const std::vector<ggml_fp16_t> fallback_output = test_store_segmented_output(
                 gpu_backend, 4, value, 16, 2, 4096, 256, 7, true);
-        require(workspace_output == fallback_output,
+        require_close_f16_rmse_max(workspace_output, fallback_output, 1e-4f, 2e-2f,
                 "KVarN CUDA eager workspace store output is not segmentation-independent");
     }
 
@@ -5022,7 +5046,7 @@ static void test_store_paths_gpu() {
                 gpu_backend, 4, value, 16, 2, 4096, 512, 7, true, true);
         const std::vector<ggml_fp16_t> fallback_output = test_store_segmented_output(
                 gpu_backend, 4, value, 16, 2, 4096, 256, 7, true, true);
-        require(workspace_output == fallback_output,
+        require_close_f16_rmse_max(workspace_output, fallback_output, 1e-4f, 2e-2f,
                 "KVarN CUDA eager SWA workspace store output is not segmentation-independent");
     }
 

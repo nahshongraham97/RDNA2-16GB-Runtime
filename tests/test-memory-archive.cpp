@@ -100,6 +100,24 @@ int main() {
             }
             require(rebuilt == chunk_source && expected_offset == chunk_source.size(),
                     "document chunks did not preserve the complete source in order");
+
+            const std::string fields_query = "Extract the exact document_id, amount, caveat, and source_path for DOC-A and DOC-B.";
+            const std::string fields_source =
+                    "Document marker: DOC-A. Record ID ORBIT-A-901.\n"
+                    "Amount: 18473.62\n"
+                    "Caveat: excludes pending orders\n"
+                    "Source path: D:\\archive\\2026\\finance\\a.csv\n"
+                    "Document marker: DOC-B. Record ID ORBIT-B-225.\n"
+                    "Amount: 3090.17\n"
+                    "Caveat: only rows marked verified\n"
+                    "Source path: D:\\archive\\2026\\finance\\b.csv\n";
+            const auto exact_fields = server_memory_archive::extract_requested_labeled_fields(fields_query, fields_source, 4096);
+            for (const auto * expected : {"DOC-A", "ORBIT-A-901", "18473.62", "excludes pending orders",
+                    "D:\\archive\\2026\\finance\\a.csv", "DOC-B", "ORBIT-B-225", "3090.17",
+                    "only rows marked verified", "D:\\archive\\2026\\finance\\b.csv"}) {
+                require(exact_fields.find(expected) != std::string::npos,
+                        "requested labeled field extraction omitted exact source evidence");
+            }
         }
         {
             const std::map<std::string, std::string> headers = {{"X-Conversation-Id", "chat-stable::qwen-q8"}};
@@ -315,6 +333,42 @@ int main() {
                     "please could you check all the detailed notes and every step and tell me what exact value was recorded near TOKEN-LONGQ-4419",
                     {echo_c1.source_ids.front(), echo_a1}, 4, error);
             require(error.empty() && !long_q_hits.empty(), "long query with excluded_source_ids and stop-words missed end identifier");
+
+            // Auxiliary state visible at the exact common-prefix boundary must
+            // follow a transcript fork that shares that prefix.
+            const server_memory_archive::identity boundary_chat {"profile-a", "chat-aux-boundary", "main"};
+            const json boundary_prefix = json::array({
+                {{"role", "system"}, {"content", "Stable setup."}},
+                {{"role", "user"}, {"content", "The long source is archived."}},
+            });
+            const auto boundary_capture = archive.capture_messages(boundary_chat, boundary_prefix);
+            require(boundary_capture.enabled && boundary_capture.error.empty() && boundary_capture.branch_id == "main",
+                    "auxiliary-boundary baseline capture failed");
+            const std::string boundary_key = "projection-visible-after-prefix-v1";
+            std::string boundary_source;
+            error.clear();
+            require(archive.append_auxiliary_event(boundary_chat, "main", "memory", "prompt_projection_v1", "derived",
+                    boundary_key, {{"projection", "EXACT-BOUNDARY-PROJECTION-3814"}}, boundary_source, error),
+                    "auxiliary event at the common-prefix boundary could not be saved");
+            std::string prior_answer;
+            error.clear();
+            require(archive.append_event(boundary_chat, "main", "assistant", "assistant_output", "unknown",
+                    {{"role", "assistant"}, {"content", "Original answer."}}, prior_answer, error),
+                    "boundary branch assistant event could not be saved");
+            json edited_continuation = boundary_prefix;
+            edited_continuation.push_back({{"role", "assistant"}, {"content", "Regenerated answer."}});
+            const auto boundary_fork = archive.capture_messages(boundary_chat, edited_continuation);
+            require(boundary_fork.enabled && boundary_fork.error.empty() && boundary_fork.branch_id != "main" &&
+                    boundary_fork.source_ids.size() == edited_continuation.size(),
+                    "edited continuation did not fork at the expected shared prefix");
+            json inherited_projection;
+            std::string inherited_source;
+            error.clear();
+            require(archive.get_auxiliary_event(boundary_chat, boundary_fork.branch_id, "prompt_projection_v1",
+                    boundary_key, inherited_projection, inherited_source, error) && error.empty(),
+                    "child branch dropped the projection visible exactly at its common-prefix boundary");
+            require(inherited_projection.at("projection") == "EXACT-BOUNDARY-PROJECTION-3814",
+                    "child branch changed the inherited prompt projection");
 
             // BM25 ranking must prioritize exact early matches over later incidental noise.
             const server_memory_archive::identity rank_chat {"profile-a", "chat-bm25-rank", "main"};

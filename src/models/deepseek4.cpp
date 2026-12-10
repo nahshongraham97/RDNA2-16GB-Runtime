@@ -723,6 +723,11 @@ ggml_tensor * llama_model_deepseek4::graph::build_csa_lid_attention(
     ggml_tensor * raw_k = mctx_raw->get_k(ctx0, il);
     cb(raw_k, "csa_raw_k", il);
 
+    ggml_tensor * raw_mask = inp_attn->self_attn_mask.raw;
+    ggml_tensor * raw_tail = build_raw_tail(inp_attn, il);
+    ggml_tensor * raw_tail_mask = raw_tail ? inp_attn->get_kq_mask_tail() : nullptr;
+    GGML_ASSERT(!raw_tail || raw_tail_mask);
+
     ggml_tensor * csa_k = inp_dsv4->mctx->get_csa()->get_k(ctx0, il);
     const int64_t n_csa = inp_csa.kq_mask->ne[0];
     GGML_ASSERT(n_csa > 0);
@@ -736,15 +741,15 @@ ggml_tensor * llama_model_deepseek4::graph::build_csa_lid_attention(
     ggml_tensor * k_all = ggml_concat(ctx0, raw_k, csa_k, 2);
     cb(k_all, "csa_k_all", il);
 
-    ggml_tensor * raw_mask = inp_attn->self_attn_mask.raw;
     ggml_tensor * csa_mask = build_top_k_mask(inp_csa.kq_mask, top_k, "csa_top_k_mask", il);
 
     ggml_tensor * kq_mask = ggml_concat(ctx0, raw_mask, csa_mask, 0);
     cb(kq_mask, "csa_lid_kq_mask", il);
 
-    ggml_tensor * raw_tail = build_raw_tail(inp_attn, il);
     const int64_t n_kv_max = std::min<int64_t>(raw_mask->ne[0], hparams.n_swa) + top_k->ne[0];
-    ggml_tensor * out = build_attn_mha(q, k_all, k_all, kq_mask, nullptr, nullptr, nullptr, sinks, nullptr, n_kv_max, kq_scale, il);
+    ggml_tensor * out = build_attn_mha(q, k_all, k_all, kq_mask, nullptr, nullptr, nullptr, sinks, nullptr,
+            n_kv_max, kq_scale, il, nullptr, nullptr, raw_tail, raw_tail, raw_tail_mask, nullptr,
+            nullptr, nullptr, nullptr, LLAMA_KV_TAIL_ROUTE_GENERIC);
     if (k_rot) {
         out = llama_mul_mat_hadamard(ctx0, out, k_rot);
     }
@@ -754,10 +759,9 @@ ggml_tensor * llama_model_deepseek4::graph::build_csa_lid_attention(
 }
 
 bool llama_model_deepseek4::graph_consumes_exact_kv_tail() const {
-    // DSA owns a K-only raw cache and final-top-k composition. Standard exact
-    // overlay semantics are intentionally deferred until that path has a
-    // single-softmax model oracle.
-    return false;
+    // Raw K and its exact tail are concatenated with compressed-attention K
+    // before the single softmax, preserving DSA's final top-k composition.
+    return true;
 }
 
 ggml_tensor * llama_model_deepseek4::graph::build_raw_tail(
@@ -816,6 +820,11 @@ ggml_tensor * llama_model_deepseek4::graph::build_hca_attention(
     ggml_tensor * raw_k = mctx_raw->get_k(ctx0, il);
     cb(raw_k, "hca_raw_k", il);
 
+    ggml_tensor * raw_mask = inp_attn->self_attn_mask.raw;
+    ggml_tensor * raw_tail = build_raw_tail(inp_attn, il);
+    ggml_tensor * raw_tail_mask = raw_tail ? inp_attn->get_kq_mask_tail() : nullptr;
+    GGML_ASSERT(!raw_tail || raw_tail_mask);
+
     ggml_tensor * hca_k = inp_dsv4->mctx->get_hca()->get_k(ctx0, il);
     const int64_t n_hca = inp_hca.kq_mask->ne[0];
     GGML_ASSERT(n_hca > 0);
@@ -829,13 +838,14 @@ ggml_tensor * llama_model_deepseek4::graph::build_hca_attention(
     ggml_tensor * k_all = ggml_concat(ctx0, raw_k, hca_k, 2);
     cb(k_all, "hca_k_all", il);
 
-    ggml_tensor * raw_mask = inp_attn->self_attn_mask.raw;
     ggml_tensor * hca_mask = inp_hca.kq_mask;
 
     ggml_tensor * kq_mask = ggml_concat(ctx0, raw_mask, hca_mask, 0);
     cb(kq_mask, "hca_kq_mask", il);
 
-    ggml_tensor * out = build_attn_mha(q, k_all, k_all, kq_mask, nullptr, nullptr, nullptr, sinks, nullptr, 0, kq_scale, il);
+    ggml_tensor * out = build_attn_mha(q, k_all, k_all, kq_mask, nullptr, nullptr, nullptr, sinks, nullptr,
+            0, kq_scale, il, nullptr, nullptr, raw_tail, raw_tail, raw_tail_mask, nullptr,
+            nullptr, nullptr, nullptr, LLAMA_KV_TAIL_ROUTE_GENERIC);
     if (k_rot) {
         out = llama_mul_mat_hadamard(ctx0, out, k_rot);
     }
@@ -873,8 +883,13 @@ ggml_tensor * llama_model_deepseek4::graph::build_raw_attention(
     ggml_tensor * kq_mask = inp_attn->self_attn_mask.raw;
 
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
+    ggml_tensor * raw_tail = build_raw_tail(inp_attn, il);
+    ggml_tensor * raw_tail_mask = raw_tail ? inp_attn->get_kq_mask_tail() : nullptr;
+    GGML_ASSERT(!raw_tail || raw_tail_mask);
 
-    ggml_tensor * out = build_attn_mha(q, k, k, kq_mask, nullptr, nullptr, nullptr, sinks, nullptr, 0, kq_scale, il);
+    ggml_tensor * out = build_attn_mha(q, k, k, kq_mask, nullptr, nullptr, nullptr, sinks, nullptr,
+            0, kq_scale, il, nullptr, nullptr, raw_tail, raw_tail, raw_tail_mask, nullptr,
+            nullptr, nullptr, nullptr, LLAMA_KV_TAIL_ROUTE_GENERIC);
     if (k_rot) {
         out = llama_mul_mat_hadamard(ctx0, out, k_rot);
     }

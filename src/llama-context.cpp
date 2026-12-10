@@ -3583,6 +3583,7 @@ uint32_t llama_context::graph_max_nodes() const {
             96u*model.hparams.n_layer_all : 0;
 
     uint32_t res = std::max<uint32_t>(1024u, model.graph_nodes_per_tensor()*model.n_tensors());
+    res += tail_nodes;
     for (const auto & lora : model.loras) {
         res += lora->get_n_nodes();
     }

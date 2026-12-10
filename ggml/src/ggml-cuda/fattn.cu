@@ -1,5 +1,6 @@
 #include "common.cuh"
 #include "fattn.cuh"
+
 #include "fattn-common.cuh"
 #include "fattn-kvarn-dispatch.cuh"
 #include "fattn-mma-f16.cuh"
@@ -1287,10 +1288,20 @@ bool ggml_cuda_flash_attn_ext_supported(int device, const ggml_tensor * dst) {
         return ggml_cuda_flash_attn_ext_kvarn_supported(device, dst);
     }
     if (has_exact_tail) {
-        if (!ggml_cuda_flash_attn_ext_tail_supported(
-                    dst->src[1]->type, dst->src[2]->type, dst->src[5]->type, dst->src[6]->type,
-                    dst->src[0]->ne[0], dst->ne[0]) ||
-                !ggml_cuda_flash_attn_ext_tail_pass_supported(device, dst)) {
+        const bool types_supported = ggml_cuda_flash_attn_ext_tail_supported(
+                dst->src[1]->type, dst->src[2]->type, dst->src[5]->type, dst->src[6]->type,
+                dst->src[0]->ne[0], dst->ne[0]);
+        if (!types_supported) {
+            GGML_LOG_WARN("%s: exact-tail types unsupported body=%s-%s tail=%s-%s d=%lld/%lld\n",
+                    __func__, ggml_type_name(dst->src[1]->type), ggml_type_name(dst->src[2]->type),
+                    ggml_type_name(dst->src[5]->type), ggml_type_name(dst->src[6]->type),
+                    (long long) dst->src[0]->ne[0], (long long) dst->ne[0]);
+            return false;
+        }
+        if (!ggml_cuda_flash_attn_ext_tail_pass_supported(device, dst)) {
+            GGML_LOG_WARN("%s: exact-tail pass geometry unsupported q=%lld tail=%lld desc=%lldx%lld current=%d\n",
+                    __func__, (long long) dst->src[8]->ne[0], (long long) dst->src[7]->ne[0],
+                    (long long) dst->src[9]->ne[0], (long long) dst->src[9]->ne[1], dst->src[10] != nullptr);
             return false;
         }
         return true;

@@ -130,6 +130,7 @@ private:
 };
 
 std::string extract_text(const json & value, size_t max_bytes = 1024 * 1024);
+std::string extract_requested_labeled_fields(const std::string & query, const std::string & source, size_t max_bytes);
 std::string make_prompt_projection(
         const std::string & source_id,
         const std::string & task_text,

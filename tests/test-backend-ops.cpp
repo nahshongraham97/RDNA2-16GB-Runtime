@@ -1388,6 +1388,12 @@ struct test_case {
     }
     virtual std::vector<ggml_tensor *> fusion_test_nodes() { return {}; }
     virtual bool use_weight_context() { return false; }
+    virtual bool exercise_backend_lifecycle(ggml_backend_t backend, ggml_cgraph * graph, ggml_tensor * out) {
+        GGML_UNUSED(backend);
+        GGML_UNUSED(graph);
+        GGML_UNUSED(out);
+        return true;
+    }
 
     ggml_cgraph * gf = nullptr;
     ggml_cgraph * gb = nullptr;
@@ -1573,6 +1579,8 @@ struct test_case {
             initialize_tensors(ctx_weights.get());
         }
 
+        const bool lifecycle_ok = exercise_backend_lifecycle(backend1, gf, out);
+
         // compare
         struct callback_userdata {
             bool   ok;
@@ -1675,7 +1683,7 @@ struct test_case {
         }
 
         // Create test result
-        bool        test_passed = ud.ok && cmp_ok;
+        bool        test_passed = lifecycle_ok && ud.ok && cmp_ok;
         std::string error_msg   = test_passed ? "" : (!cmp_ok ? "compare failed" : "test failed");
         test_result result(ggml_backend_name(backend1), current_op_name, vars(), "test", supported, test_passed,
                            error_msg);
@@ -7285,6 +7293,60 @@ struct test_mul_mat : public test_case {
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
         return ggml_op_name(GGML_OP_MUL_MAT);
+    }
+};
+
+// Keep graph A alive while graph B requires a larger Q8 activation workspace.
+struct test_mul_mat_q8_cache_lifetime : public test_mul_mat {
+    ggml_tensor * large_out = nullptr;
+
+    test_mul_mat_q8_cache_lifetime()
+        : test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 3, 1, 512, {1, 1}, {1, 1}) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_Q8_CACHE_LIFETIME";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_tensor * out = test_mul_mat::build_graph(ctx, ctx_weights);
+        // 4097 broadcast channels need 512*4097*36/32 bytes (>2 MiB).
+        ggml_tensor * large_input = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 512, 1, 4097, 1);
+        ggml_set_name(large_input, "cache_growth_input");
+        large_out = ggml_mul_mat(ctx, out->src[0], large_input);
+        return out;
+    }
+
+    bool exercise_backend_lifecycle(ggml_backend_t backend, ggml_cgraph * graph, ggml_tensor * out) override {
+        // The third stable call captures/replays A when HIP graphs are enabled.
+        for (int i = 0; i < 3; ++i) {
+            if (ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS) {
+                return false;
+            }
+        }
+        std::vector<uint8_t> before(ggml_nbytes(out));
+        ggml_backend_tensor_get(out, before.data(), 0, before.size());
+
+        const ggml_init_params params = { ggml_graph_overhead(), nullptr, true };
+        ggml_context_ptr growth_ctx(ggml_init(params));
+        if (!growth_ctx) {
+            return false;
+        }
+        ggml_cgraph * growth_graph = ggml_new_graph(growth_ctx.get());
+        ggml_build_forward_expand(growth_graph, large_out);
+        if (ggml_backend_graph_compute(backend, growth_graph) != GGML_STATUS_SUCCESS ||
+            ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS) {
+            return false;
+        }
+        std::vector<uint8_t> after(before.size());
+        ggml_backend_tensor_get(out, after.data(), 0, after.size());
+        if (before != after) {
+            printf("Q8 cache capture/grow/replay changed output ");
+            return false;
+        }
+        return true;
     }
 };
 
@@ -15559,6 +15621,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_mul_mat(type_a, type_b, 16, 1, 256, {1,  1}, {1, 1}));
         }
     }
+
+    // Odd M must mask both weight reads and output writes in multi-row MMVQ.
+    // K is padding-aligned so no extra K-tail allocation can hide a row read.
+    for (ggml_type type_a : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
+        for (int m : {3, 5}) {
+            for (int n : {1, 2}) {
+                for (int k : {512, 4096}) {
+                    test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}));
+                }
+            }
+        }
+    }
+    test_cases.emplace_back(new test_mul_mat_q8_cache_lifetime());
 
     // Test IQP panel path for all grid IQ types
     for (ggml_type type_a : {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS,

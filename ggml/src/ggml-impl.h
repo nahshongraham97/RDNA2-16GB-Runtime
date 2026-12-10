@@ -120,7 +120,11 @@ static inline bool ggml_flash_attn_ext_has_bias(const struct ggml_tensor * a) {
         return false;
     }
 
-    return a->src[6] != NULL;
+    // Exact KV-tail attention reuses src[5..9]. In that layout src[5] is a
+    // floating-point tail tensor and src[6] is the matching value tensor, not
+    // an indexed-bias table. I32 in src[5] remains the indexed row-list form.
+    const bool has_exact_tail = a->src[5] != NULL && a->src[5]->type != GGML_TYPE_I32;
+    return !has_exact_tail && a->src[6] != NULL;
 }
 
 static inline bool ggml_flash_attn_ext_bias_is_indexed(const struct ggml_tensor * a) {

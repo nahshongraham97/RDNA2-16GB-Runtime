@@ -151,7 +151,12 @@ def load_reference(checkpoint, source, budget, threads, *, policy=None, monitor=
 
     # Reconstruct only nonpersistent RoPE state from config, in stock FP32. Never
     # .to(dtype) the model: that would incorrectly round its rotary frequencies.
-    text.rotary_emb = type(text.rotary_emb)(config, device='cpu')
+    # Transformers releases differ here: older Qwen3.5 implementations accept
+    # ``device=`` while newer releases infer the buffer device from the active
+    # device context. Keep reconstructed RoPE buffers explicitly on CPU without
+    # depending on either constructor signature.
+    with torch.device('cpu'):
+        text.rotary_emb = type(text.rotary_emb)(config)
     if any(buffer.device.type == 'meta' for buffer in text.buffers()):
         raise ValueError('unsupported meta reference buffer outside rotary embedding')
     from .execution_backend import parameter_storage_dtype

@@ -51,8 +51,15 @@ def main() -> None:
     verify = source[verify_start:verify_end]
 
     require(
-        "const server_loop_guard loop_guard_save = slot.loop_guard;" in verify,
-        "speculative verification must snapshot loop-guard state before sampler acceptance",
+        "const bool may_restore_target = server_speculative_rollback_requires_checkpoint(" in verify
+        and "const server_loop_guard loop_guard_save = may_restore_target ? slot.loop_guard : server_loop_guard{};" in verify,
+        "speculative verification must snapshot loop-guard state when rollback can restore it",
+    )
+    loop_guard_save = verify.find("const server_loop_guard loop_guard_save")
+    accept_callback = verify.find("const auto on_accept = make_loop_guard_accept_callback(slot);")
+    require(
+        loop_guard_save >= 0 and accept_callback > loop_guard_save,
+        "loop-guard checkpoint must be captured before speculative sampler acceptance",
     )
     sampler_restore = verify.find("common_sampler_copy(smpl_save.get(), slot.smpl.get());")
     require(sampler_restore >= 0, "speculative checkpoint rollback must restore the sampler")

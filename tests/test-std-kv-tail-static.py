@@ -7,6 +7,24 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def braced_block(source: str, marker: str) -> str:
+    start = source.find(marker)
+    if start < 0:
+        raise AssertionError(f"source block not found: {marker}")
+    opening = source.find("{", start + len(marker))
+    if opening < 0:
+        raise AssertionError(f"source block has no body: {marker}")
+    depth = 0
+    for index in range(opening, len(source)):
+        if source[index] == "{":
+            depth += 1
+        elif source[index] == "}":
+            depth -= 1
+            if depth == 0:
+                return source[start:index + 1]
+    raise AssertionError(f"source block is not closed: {marker}")
+
+
 def main() -> None:
     tail_files = [
         ROOT / "src/llama-kv-cache-tail.h",
@@ -198,12 +216,15 @@ def main() -> None:
         if f"virtual void {operation}(" not in io_header:
             raise AssertionError(f"state reader transaction lacks explicit {operation}")
 
-    reader_source = context_source.split("class llama_io_read_host", 1)[0] + "class llama_io_read_host" + context_source.split(
-        "class llama_io_read_host", 1
-    )[1].split("size_t llama_context::state_get_size", 1)[0]
-    for reader in ("llama_io_read_host", "llama_io_read_file", "llama_io_read_device"):
-        body = reader_source.split(f"class {reader}", 1)[1].split("\nclass ", 1)[0]
-        destructor = body.split(f"~{reader}()", 1)[1].split("}", 1)[0]
+    file_io_source = (ROOT / "src/llama-io-file.h").read_text(encoding="utf-8")
+    reader_sources = {
+        "llama_io_read_host": context_source,
+        "llama_io_read_file": file_io_source,
+        "llama_io_read_device": context_source,
+    }
+    for reader, reader_source in reader_sources.items():
+        body = braced_block(reader_source, f"class {reader}")
+        destructor = braced_block(body, f"~{reader}()")
         if "cancel()" not in destructor:
             raise AssertionError(f"{reader} destructor must cancel uncommitted restore writes")
 
@@ -323,7 +344,7 @@ def main() -> None:
         raise AssertionError("server exposes asynchronous target KV updates")
 
     context_source = (ROOT / "src/llama-context.cpp").read_text(encoding="utf-8")
-    context_decode = context_source.split("llama_context::decode(const llama_batch_ext & batch_inp)", 1)[1].split(
+    context_decode = context_source.split("llama_context::decode(const llama_batch_ext & batch_inp, bool compact_greedy)", 1)[1].split(
         "llama_context::build_graph", 1
     )[0]
     if "cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP" not in context_decode or "synchronize();" not in context_decode:
@@ -627,6 +648,23 @@ def main() -> None:
     )[1].split("\n}\n", 1)[0]
     if "ggml_get_rows_as" not in build_raw_tail:
         raise AssertionError("DSV4 raw tail gather must preserve the stored exact type")
+    for marker, route_name in (
+        ("llama_model_deepseek4::graph::build_csa_lid_attention(", "CSA-LID"),
+        ("llama_model_deepseek4::graph::build_hca_attention(", "HCA"),
+        ("llama_model_deepseek4::graph::build_raw_attention(", "raw SWA"),
+    ):
+        route = braced_block(dsv4_graph, marker)
+        for required in (
+            "build_raw_tail(",
+            "get_kq_mask_tail()",
+            "raw_tail, raw_tail, raw_tail_mask",
+            "LLAMA_KV_TAIL_ROUTE_GENERIC",
+        ):
+            if required not in route:
+                raise AssertionError(f"DSV4 {route_name} attention does not consume its exact tail: {required}")
+    dsv4_tail_contract = braced_block(dsv4_graph, "bool llama_model_deepseek4::graph_consumes_exact_kv_tail()")
+    if "return true" not in dsv4_tail_contract:
+        raise AssertionError("DSV4 must declare exact-tail consumption after wiring each raw attention route")
 
     tail_support = cuda_fattn.split(
         "bool ggml_cuda_flash_attn_ext_tail_supported(", 1
