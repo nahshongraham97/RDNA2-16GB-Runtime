@@ -5,9 +5,9 @@
 **Roadmap:** [RDNA2-Integration-Plan.md](RDNA2-Integration-Plan.md)  
 **Candidate worktree:** `D:\Codex\work\RDNA2-16GB-Runtime\source\main`
 
-**Branch:** `phase1-live-master-candidate`
+**Branch:** `release/qwen4-rdna2-v0.2.3`
 
-**Candidate HEAD:** `5bbd49641fe8ae699e31c1e1e419e0bf956fa05f` (local merge of upstream `d521ac526c4ab4e6669b1ef66a8903282e026e21`; local working tree has uncommitted qualification changes)
+**Tested source checkpoint:** `0745953c36a14e646d4e44d7d7ea1525d3946dfd`; upstream pin `d521ac526c4ab4e6669b1ef66a8903282e026e21`. The measured executable retains embedded identity `5bbd49641-dirty`, build 14401. Packaging and release commits are tracked separately.
 
 ## Purpose and operating rules
 
@@ -22,25 +22,65 @@ This is the single progress ledger for the master instruction set. It distinguis
 
 ## Overall status
 
-**Latest task scope:** finish the updated llama.cpp + 14 patches + ROCm build and required testing, then stop extended benchmark investigation. See the final current-scope entry and baseline handoff; historical diagnostic settings are not the current saved preset.
+**Latest owner release decision (2026-12-10):** complete the remaining Phase 1 gates, then implement and verify **Phase 2** before reporting back. The owner will then decide whether to release. Do not push, tag or publish automatically. Phase 3–4 completion was discussed as a larger option; it is not an approved replacement for this immediate Phase 1→2 sequence.
 
-**Current phase: Phase 1, ROCm/latest llama.cpp integration and patch qualification.** Local merge `5bbd49641fe8ae699e31c1e1e419e0bf956fa05f` includes upstream `d521ac526c4ab4e6669b1ef66a8903282e026e21` and preserves the prior candidate `4e46bdc92ce445c68493d07551135a04673a05e5` as first parent. The fork's intentional removal of `.github/workflows/hip-quality-check.yml` remains preserved. The earlier working tree completed an all-target build and launched as llama.cpp `1.1.1`, build 14401, on the RX 6800 XT (`gfx1030`, Wave32). The newer safety-fixed main rebuild and its tests are pending at the latest documentation correction. The prior full serial CTest run reports **174 passed, 0 failed, 0 skipped out of 174** with the isolated D: Python environment and RX 6800 XT selected; the focused Qwen4 QSA row-list operator test reports **57/57 ROCm0 cases passed**. Phase 1 remains open for patch-overlap/source review, numerical/snapshot parity, and same-preset stock-versus-patched workload A/B evidence. This is a local candidate, not a release; Phases 2–10 remain open.
+**Latest owner-directed scope:** finish the new-build complex-workload sweep on all downloaded main models, record cold prefill and decode, then publish this ROCm/Qwen4/RDNA2 build. Do not repeat completed cache/archive/compaction/restart tests or the artificial oversized audit workload. Reuse the published ROCm 7.x data; do not rerun the old binary. Record model pass/failure separately from defective tools, harness failures, transport and runtime failures. The owner explicitly moves the other phase work until after this release. This is a scoped release instruction, not a claim that Phases 2–10 are complete.
+
+**Additional publication gates, explicitly required by the owner:** complete MTP/speculative-decoding and `gfx1030` hipBLASLt tuning work before publishing. Prepare capability checks while the current sweep runs; run acceleration experiments only after that GPU sweep finishes. Follow the master's applicable procedures, exact preset benchmarks, numerical/cache interaction checks and acceptance gates. Library presence, a compiled flag, draft acceptance alone or an unmeasured tuning setting is not a completed speedup. Native PLE compatibility is also required before publication. No release is ready merely because the 38 baseline attempts finish.
+
+**Current status:** Phase 1 closeout is complete under the recorded owner-adjusted scope. The fixed-binary baseline remains **38/38 models and 447 workflow requests**: two complete passes (Ornith Uncensored and ZoomGain), ten report-accuracy failures, 18 missing-report failures, three incomplete tool workflows, one missing-readback failure and four resource-limited runs left unscored. Native compatibility follow-ups are separately identified below; they do not replace the frozen baseline provenance. **Phase 2 implementation and verification are now in progress. No release is authorized.** Historical entries below do not override this status.
+
+**MTP companion:** the official Q8 companion (2,006,805,984 bytes; SHA-256 `09ee7bbed8eb6e8108c4d5eadbfb34f24e899a74ebae65a6675e7b0d660d7cf6`) is at the owner's requested `D:\models\mtp-Qwen4-35B-A3B-Q8_0.gguf_file`, outside the 38 main-model catalog. It loaded with the saved 500K Qwen4 target and Q8 draft KV. Its separate READY/restart component restored **32,037 cached + 11 new tokens from SSD**. The longer code sample repeated visible output and was stopped without final usage/rate counters; no speedup or default adoption follows. See [MTP component](benchmarks/rx6800xt/qwen4-mtp-code-component-2026-12-10.md).
+
+**Native compatibility checkpoint:** follow-up native source `1be5e9c3b0ef9dd99e8e63689e38dc7551fe8f8e` includes full external PLE/draft identity, retained file generations, bounded streamed owned-draft state, joint target/draft/speculative restore, reasoning-loop replay fixes, effective-mode eligibility and the current 14 GB native resident-memory limit. Focused native build/CPU checks passed; all 199 HIP kernel object hashes remain unchanged from the baseline. Separate Qwen4 READY/restart probes passed for ngram-mod (**32,044 cached + 4 new**) and MTP (**32,037 + 11**), with committed SSD restoration. Earlier pre-fix failures remain in the evidence. Neither speculative mode met useful-output quality/speed adoption gates, so speculation stays off by default. See [focused results](benchmarks/rx6800xt/qwen4-spec-components-2026-12-10.md).
+
+**gfx1030 hipBLASLt trial:** the isolated pinned-library adaptation built real host libraries, clients and device assets. Corrected candidates passed 48 F32 and 12 BF16 numeric checks. The matched forced-selector timings were slower on all 15 captured vendor shapes, and final route logging established **0 matched / 15 fallback** with zero returned hardware solutions. This is a completed negative trial, not a tuned-route speedup. `ROCBLAS_USE_HIPBLASLT=0` stays the default; the active SDK and installed app were not replaced.
+
+**Phase 2 current gate:** Step 2.1 per-volume calibration is being implemented first, with real IOCP, volume identity, bounded shared workspace, durable writes and separate read/write choices. Initial independent Microsoft DiskSpd measurements at 1 MiB/QD8 measured **3,212.63–3,217.03 MB/s read** and **3,138.82–3,150.96 MB/s write** across 100 MiB, 1 GiB and 3 GiB files. These five-second repeated sweeps are provisional raw components, not matched single-pass runtime acceptance or sustained-drive qualification. [Measurements and PNG/SVG](benchmarks/rx6800xt/phase2-initial-raw-storage-2026-12-10.md). The later pipelined/Merkle snapshot path, transactional restore and three-size 80%-of-matched-raw table remain blocking work. No runtime throughput improvement is claimed yet. Available D: storage is NVMe; a second SSD type has not been detected. [Storage design and invariants](docs/design/storage-throughput.md).
+
+**Workspace/evidence retention:** the owner removed the private Phase 1 closeout working folder after baseline scoring and chart generation. The published 447 request metrics, outcome classifications, B1 supplemental cold component and PNG/SVG reports remain. Raw traces from that removed folder are no longer available locally. Required test code is being retained in source rather than rebuilt as a disposable workspace. The current project footprint measured 38.55 GB after that owner cleanup; the installed app's cache was not changed by the agent.
+
+**Owner follow-up requirements (2026-12-10):** finish the model tests and PNG/SVG reports, preserve a saved preset for every model and working selection auto-load, then publish the release with a simplified README that retains visual charts and feature explanations. Include separate ROCm 7.x versus 10.x prefill/decode visuals using already published historical data, and describe the 14 applied RDNA 2 patches immediately after those charts. Model training with Unsloth Studio is mandatory after testing; the owner will request help then. Training has not begun.
+
+**Confirmed auxiliary-file identity gap — required before publication:** current native SSD identity covers the main model, projector, runtime files and effective core settings, but does not independently bind/revalidate external Qwen4 PLE shards or lazy-mode. This sweep holds the PLE table fixed; it does not qualify changing that table while reusing a cache identity. The owner's latest instruction revokes the earlier Phase 2 deferral and requires a native auxiliary-file fingerprint/revalidation fix before publication. Merely adding an opaque field to a static launcher policy would not close the gap for arbitrary clients/manual starts. Prepare the patch separately while the fixed-binary baseline sweep continues; do not represent it as built or tested until it is.
+
+**Phase 1 reread (Steps 1.1–1.4):** the closeout is under the recorded owner-adjusted scope, not literal completion of every original experiment. Required upstream PR status/ancestry checks are recorded; the emitted HIP target is `gfx1030`, Q8/Q8 Flash Attention, KVarN and HIP graphs are compiled, and UMA/ROCWMMA flags are absent from this tree. hipBLASLt loading from the intended TheRock SDK is verified, but a measured offline-tuned `gfx1030` hipBLASLt route is not established by the saved evidence. This tuning capability/performance distinction remains explicit rather than being inferred from DLL presence.
+
+**Owner reconfirmed exclusions after that reread:** controlled stock-versus-patched/toolchain attribution, broader numerical/snapshot parity beyond the completed bounded checks, and historical raw-benchmark reconstruction are not required. The published-data ROCm 7.x versus 10.x comparison document and visual reports are sufficient for the historical comparison. These exclusions do not defer native PLE compatibility, MTP/speculative qualification or `gfx1030` BLAS tuning. Use focused checks for the changes actually made; do not expand the broad waived suites or rerun ROCm 7.x.
+
+The completed safety-fixed build ran **174 distinct passing CTests**, comprising 172 in the initial run and two environment-corrected reruns. The Qwen4 QSA row-list operator scope passed 57/57 ROCm0 cases. Q8 saved-preset numerical/cache parity, intentional process-kill restore, Qwen4 compatibility and the 38-model inventory are recorded. Attribution, historical raw-receipt reconstruction and broader numerical qualification were explicitly waived by the owner; they were not converted into passing tests. Phases 2–10 remain open, apart from already implemented native features and individually recorded checks.
 
 | Phase | State | Exit evidence still required |
 | --- | --- | --- |
 | 0 — scope, baseline, immutable settings | **Active / partially satisfied** | Candidate isolation, full instruction read, matched baseline, build/source/toolchain provenance exist. Complete source-instruction traceability and preserve settings. |
-| 1 — newest llama.cpp, ROCm and gfx1030 patches | **In progress** | Current-tree strict context, scheduler, KVarN, state-save, SINQ, and six-operation ROCm0 checks pass. Finish numerical/snapshot parity, patch-by-patch/current-source review, saved-preset-faithful patch A/B measurements, and applicability review (OpenMP/OpenSSL/UI) before Phase 2. |
-| 2 — SSD throughput and streaming | **Inventory only; not started / not qualified** | Per-volume calibration; raw and runtime save/restore at three sizes; stage-level timings, integrity, queue-depth/workspace evidence, and required drive coverage. |
+| 1 — newest llama.cpp, ROCm and gfx1030 patches | **Complete within owner-adjusted scope; rejected candidates remain disabled** | Frozen 38-model baseline, current native compatibility build/CPU checks, separate speculative SSD proofs and negative hipBLASLt route trial recorded. Broader waived comparisons were not reclassified as passing tests. |
+| 2 — SSD throughput and streaming | **Step 2.1 in progress; not qualified** | Ordered calibration, adaptive pipeline, parallel integrity, transactional restore, independent raw/runtime rates at three sizes, stage timings and charts. The 80% raw-throughput gate remains required. |
 | 3 — Windows memory baseline and guard | **Not started / not qualified** | Idle and working-state attribution; reversible one-change-at-a-time experiments; guard based on Available memory, commit, measured floor, hysteresis, and I/O workspace; pressure/recovery test. |
 | 4 — archive, retrieval, compaction and layered projection | **Not qualified on this candidate** | Audit existing code, then implement/verify identity, stable prefix, durable append-only archive, retrieval, working state, mid-turn/document compaction, frozen layers/checkpoints, and all listed lifecycle cases. |
 | 5 — dense Q8/RDNA2 speed program | **Baseline sample only; existing microbench is diagnostic, not a workflow metric** | Profile first; representative decode/prefill/cache/SSD comparisons must use each model's exact saved preset (including context, offload, KV types, batch/ubatch, threads, load mode, sampler and output limit) with intended cache/archive/compaction behavior enabled. Test each applicable kernel/dispatch candidate A/B at identical preset settings; retain only measured wins without correctness or feature regressions. |
-| 6 — speculative decoding | **Not started** | Phase 5 baseline first; test `ngram-mod`/SSSD, then eligible MTP/draft modes; SPEED-Bench/end-to-end and interaction gates at 262,144 and 500,000 contexts. |
+| 6 — speculative decoding | **Focused Phase 1 component trials recorded; broader phase not qualified** | ngram-mod and owned-MTP load/SSD restoration were checked at the saved 500K Qwen4 preset. Quality/performance adoption failed; defaults remain off. This is not a full SPEED-Bench run, SSSD qualification or completion of Phase 6. |
 | 7 — client-agnostic memory, verification, indexing and native runtime catalog | **Not qualified** | Implement the ordered 7A–7E requirements after core cache/compaction/speed gates; qualify each capability and preserve frozen prefix. |
 | 8 — MoE placement | **Gated; not started** | Only after Phases 1–7 are verified and the owner explicitly approves; then M0–M3 in order. |
 | 9 — system-level qualification | **Not started** | All 13 required tests plus physical interaction, neuro-symbolic, proactive-awareness, and circuit-breaker tests on the final binary, with hashes/commit and PNG/SVG reports. |
 | 10 — final report and authorization | **Not reached** | Complete evidence-led report; stop for owner authorization. No publishing before this gate. |
 
-## Phase 0–1: ROCm, upstream base and patches
+## Phase 2: storage throughput
+
+### Current Phase 2 checklist (owner requested before the release decision)
+
+| Step | State | Required completion evidence |
+| --- | --- | --- |
+| 2.1 Automatic volume calibration | In progress | Real IOCP; volume-keyed persisted profile; alignment; bounded cancellation; independent durable-write/read selection; corruption, invalidation and drift checks. Buffered-cache artifacts cannot be labeled physical SSD throughput. |
+| 2.2–2.3 Adaptive I/O | Waiting for 2.1 | Measured block/mode/QD, aligned tails and one process-wide 192 MiB workspace account across calibration and transfers. |
+| 2.4 Pipelined export/restore | Waiting | Overlap stages while retaining generation locks, unpublished restored destinations and joint target/draft/checkpoint publication. |
+| 2.5 Parallel integrity | Design prepared | CNG SHA-256 chunk workers, explicit canonical Merkle format, verified leaf commitments, bounded buffers and unchanged legacy/raw archive SHA semantics. |
+| 2.6 Independent raw and runtime evidence | Initial raw component recorded | Matching final framed sizes/settings, three repeats per direction/size, each save/restore at least 80% of matched raw rate; device-copy limits and sustained behavior reported separately. |
+| 2.7 Status and failure reporting | Waiting | Chosen profile, recent transfers, all stage timings and explicit limiting/fallback reasons; caching remains active. |
+| 2.8 Documentation and charts | Initial raw PNG/SVG recorded | Final measured acceptance table and PNG/SVG, actual binary/source pins, covered hardware and remaining limitations. |
+
+Both installed SSD controllers report negotiated **PCIe 3.0 ×4**, equal to their reported maximum; D:'s initial 3.2 GB/s read result is consistent with that link. C: was inspected read-only and has not been benchmarked. No model, app cache, launcher setting or storage location was changed for this check.
+
+## Phase 0–1: historical toolchain and patch records
 
 | Item | Status | Evidence / limitation |
 | --- | --- | --- |
@@ -426,3 +466,41 @@ All **174 distinct CTests pass across two invocations**: the complete run passed
 The owner’s cleanup rule is now saved globally and under D:\Codex. The six obsolete comparison build/checkouts were independently reviewed and their unique work preserved in a verified Git bundle plus adaptation patch. Automatic filesystem review rejected their removal with `blocked by policy`; no deletion or alternate route was attempted. The current build, source, SDK, evidence and protected reference copy remain present.
 
 Current evidence: [verification summary](../../evidence/phase1-20261210/updated-baseline-verification.md), [test closure](../../evidence/phase1-20261210/main-kernel-safety-test-closure.json), [component PNG](../../evidence/phase1-20261210/main-kernel-safety-component-tests.png), [component SVG](../../evidence/phase1-20261210/main-kernel-safety-component-tests.svg), [binary manifest](../../evidence/phase1-20261210/main-kernel-safety-binaries.json), and [cleanup block](../../evidence/phase1-20261210/obsolete-comparison-workspaces-cleanup-blocked.json).
+
+## Latest owner override: ROCm/RDNA2 only — 2026-12-10
+
+**No Vulkan testing and no additional merges unless RDNA2-focused.** This explicit owner instruction supersedes the earlier generic latest-master merge plan. The 13 generic upstream commits through `758aae5a` are deferred by the owner; they are not an open merge task under the current scope, and this candidate must not be called latest master at `758aae5a`.
+
+Root aborted the uncommitted merge successfully. Clean checkpoint HEAD **`0745953`** preserves all 28 tested changes and upstream pin **`d521ac526`**. The compiled/running binary remains **`5bbd49641-dirty`** with unchanged recorded hashes; **no rebuild** occurred. The checkpoint does not change the binary identity of existing test receipts.
+
+The current saved-preset ROCm runtime gate is **running**, at approximately **109K prompt tokens**, with full persona, nine skills and the **current 59-tool catalog**. It is neither a completed gate nor a full 123-tool-manifest result. Await root's measured outcome; no completion, Phase 1 acceptance, Phase 2 advancement or release is claimed by this note. This update appends documentation only and performs no GPU work, tests, fetch, merge, configuration or launcher change.
+
+
+## 2026-12-10 — saved-preset numerical and SSD restart diagnostic
+
+The current candidate completed a measured Q8_0/q8_0/q8_0 diagnostic on ROCm0 at the saved 262,144 context, NGL99, b512, ub64, DIO, eight threads, temperature0.4 and maximum output32,768. No desktop launcher or saved model preset was changed. The frozen request used the exact reconstructed persona/nine-skill setup and a partial59-tool catalog, before the owner-requested MCP restoration. This is not the complete-tool or complex-workload gate.
+
+| Scenario | Cached tokens | New tokens | Prefill tok/s | Generated | Decode tok/s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Cold | 0 | 109035 | 153.160 | 1139 | 34.179 |
+| Live checkpoint | 109031 | 4 | 1.137 | 1139 | 34.435 |
+| After intentional process kill | 109031 | 4 | 1.191 | 1139 | 34.480 |
+| Rolling follow-up | 109031 | 1478 | 54.373 | 76 | 35.762 |
+
+All1,139 generated token IDs and all recorded top20 pre-sampling logprob entries matched exactly across cold/live/SSD-restored runs (max delta0.0). This is bounded probability evidence, not full-vocabulary KLD. SSD restore logged1.659281s and preserved recurrent checkpoints. Follow-up first model/reasoning TTFT27.613s; first visible29.591s; exact sum6832. Nonstream parity TTFT was not captured and is not inferred from request duration. Exact records, caveats and arithmetic passed; raw-JSON formatting failed because of fences. No model is deleted or classified as a complex pass from this diagnostic.
+
+Reports and inspected bar visuals: `../../evidence/phase1-20261210/preset-runtime-gates/runtime-cache-parity.{md,json,png,svg}`. Raw requests, responses, SSE, resource samples and logs remain private evidence. Full restored tool-catalog workload, compaction/overflow and remaining master gates stay open.
+
+The owner additionally authorized restoring five MCP servers across active client configs. The historical ten-server set lost five links (rival-search, Playwright, CocoIndex, pyghidra-lite, ghidra-mcp) and later gained WSL; all five retained registrations were present. Restoration and actual dependency/backend checks are in progress, with fresh tool counts reported from real schemas rather than forced to the historical123 count.
+
+
+## Owner-directed Phase1 closeout and Phase2 sequence — 2026-12-10
+
+Owner explicitly waived outstanding status items1(controlled attribution A/B),2(historical raw benchmark reconstruction) and4(broader numerical qualification). These are waivers, not new passing results. RemainingPhase1 work is actual Qwen4 compatibility/PLE qualification and final model/preset/architecture inventory. Completed operator, CTest and109K restart tests must not be repeated. After these remaining items close, proceed to Phase2 per-volume SSD calibration and the ordered storage pipeline requirements. Current baseline and model/launcher settings remain fixed; no generic upstream/Vulkan work or release. Waiver receipt: `../../evidence/phase1-20261210/phase1-closeout/owner-waivers.json`.
+
+
+## Phase1 closed under owner waivers; Phase2 started — 2026-12-10
+
+Owner-adjusted Phase1 is complete: waived attribution/history/broader-numeric items1/2/4; item5inventory records38mainmodels,32model-specificq8KVpresets,6modelregistrationswithoutmodel-specificINI; item3Qwen4recognized/tokenized/generatedwithfull134tools/persona/nineskills at500000requested/500224allocatedcontext,existingmixedQ4weightswithmandatoryq8_0K/V,explicitlazyPLE. Correct391response;32099coldtokensat341.214tok/s,150generatedat42.602tok/s; firstmodel/reasoningTTFT94.822s,visible96.616s. Correctedownedtestguard14GBresidentceiling+2GiBWindowsAvailable reserve; systemwideother-processquotaisstillPhase3work. No completedtestsrepeated. Modelunloaded.
+
+Phase1binarybaselinepreservedascompressedcoremodulefallbackwithSHA256manifestunderphase1-closeout,plusgitcheckpoint0745953. Phase2branchphase2-native-storage retainsoneactivecheckout/build/SDK. Step2.1nativeper-volumecalibrationisnowauthorizedandbeingimplemented; payloadI/O/crypto/restoreatomicityunchangeduntilthatstepisverified. No releaseorlauncher/presetchanges.

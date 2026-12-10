@@ -1,5 +1,42 @@
 # Changelog
 
+## RDNA2 Windows HIP runtime v0.2.3 - Qwen4 support and decode optimizations
+
+- Updated the llama.cpp upstream pin to `d521ac526c4ab4e6669b1ef66a8903282e026e21`
+  and rebuilt with the TheRock ROCm 10.2.0 toolchain and Clang 24 for gfx1030.
+  Integrated all 14 Navi 21 patches with upstream compatibility and kernel
+  safety fixes. Patch integration is recorded separately from measured speed
+  differences; no per-patch speedup percentage is inferred.
+- Added Qwen4 model, tokenizer, sparse-attention compatibility and explicit
+  lazy external-PLE support. The accepted Qwen4 configuration uses 500,000
+  context and Q8 K/V with the owner's existing mixed-Q4 weight exception.
+  Optional LoRA and MTP were not selected in the recorded compatibility run.
+- Preserved native persistent SSD caching, conversation archive, retrieval
+  and automatic compaction, including tool-result boundaries. Model workload
+  outcomes, tool-use failures and cache/archive checks are reported separately
+  in the [new qualification report](benchmarks/rx6800xt/all-model-qualification-2026-12-10.md).
+  Published ROCm 7.x measurements are reused without rerunning that build.
+- Bound external PLE/draft generations and speculative settings to native SSD
+  identity. Added bounded streamed draft snapshots and joint restore for the
+  handled speculative paths. Aligned native SSD admission with the current
+  14 GB resident-memory allowance while retaining bounded workspace and the
+  existing physical-RAM reserve; focused CPU boundary tests cover the limit.
+- Corrected speculative loop-stop replay and mode eligibility so the handled
+  ngram-mod and owned-MTP paths can save and restore paired SSD state. Focused
+  500K Qwen4 restart probes passed. Longer samples did not meet quality/speed
+  adoption gates, so speculative defaults remain off; repetition causality
+  was not isolated. The isolated hipBLASLt trial established fallback on all
+  15 captured vendor shapes, with no qualifying gain; its default remains 0.
+- Replaced reused ROCm 7.2 package binaries with the tested current build and
+  matching runtime libraries/kernel data. Kept the portable runtime/CLI,
+  one-click launchers, optional Msty patcher, preset catalog and notices;
+  benchmark executables, reports, SDK compiler, models and private state are
+  excluded from the download. Removed the stale package-only override that
+  disabled HIP graphs.
+- Recorded the native source checkpoint, embedded binary version, upstream
+  pin and packaging commit separately in the release provenance. Existing
+  installed app files and local presets are outside this packaging change.
+
 ## RDNA2 Windows HIP runtime v0.2.2
 
 - Replaced the stale six-entry Windows launcher catalog with 32 configured
