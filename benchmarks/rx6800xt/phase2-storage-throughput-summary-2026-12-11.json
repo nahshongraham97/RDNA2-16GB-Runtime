@@ -2,7 +2,7 @@
   "schema": 1,
   "title": "Phase 2 SSD throughput summary",
   "captured_utc": "2026-12-11",
-  "scope": "Measured CPU native 3.2 GB state I/O against independent matched raw finite-transfer samples; separate historical integrated GPU pair and five verified pinned GPU restores on the 769 MB snapshot.",
+  "scope": "Measured CPU native 3.2 GB state I/O against independent matched raw finite-transfer samples; separate historical integrated GPU pair and five pinned GPU restores with a current same-content-root raw baseline.",
   "phase2_administrative_status": "OPEN: the strict 95% throughput gate remains unresolved; release is on hold.",
   "strict_95_percent_matrix_status": "NOT PASSED: the full all-size, all-sample 95% gate is not established; no all-18 pass is claimed. Phase 2 remains open and release is on hold.",
   "cpu_native_large_state": {
@@ -118,12 +118,12 @@
       "sha256": "54062cdc788bce16ff12e1b909b946efdbc1477e29d590d9d1d7c47cf0b0eb6a"
     },
     {
-      "role": "exact_769m_diskspd_read_baseline",
+      "role": "historical_older_generation_769m_diskspd_read_baseline",
       "path": "exact-769m-diskspd-20261211T054345Z/results.json",
       "sha256": "28dea9fc305299814acbefbef036030fd4e40355282efea045f3b0697781242e"
     },
     {
-      "role": "exact_769m_file_extent_query",
+      "role": "historical_older_generation_769m_extent_query",
       "path": "exact-769m-extent-query.json",
       "sha256": "e18b750fb5046418066ad1f34b40c7f0c100c5f016bbad9515f72a30572db4ae"
     },
@@ -151,6 +151,31 @@
       "role": "exploratory_single_pinned_restore_posthoc_excluded_from_n5",
       "path": "qwen4-restore-stages-pinned-20261211T010208/posthoc-process-100-stage-metrics.private.json",
       "sha256": "03db71271f80acea865957990f9ac2cc4296546e7cc6b84cfab32c09f337cfda"
+    },
+    {
+      "role": "current_769m_diskspd_results",
+      "path": "exact-current-769m-diskspd-20261211T062202Z/results.json",
+      "sha256": "2eacad0a6a7af83dfb3ffb69c15c3434653b8f74e1b809d01d157b1467a13130"
+    },
+    {
+      "role": "current_769m_diskspd_comparison_receipt",
+      "path": "exact-current-769m-diskspd-20261211T062202Z/current-raw-comparison.private.json",
+      "sha256": "52c0f429c696068cac0d17f80f6693c43b0384bc5e6e93a35b3ee953f10fcd7f"
+    },
+    {
+      "role": "retained_2a74_debug_restore_n5_receipt",
+      "path": "qwen4-retained-candidate-20261211T012906/restore-stage-result.private.json",
+      "sha256": "aeb3c9968e45112f5e9cac5bdeaa54ee5cce0d59dff89b40ffc0f394b39c674b"
+    },
+    {
+      "role": "retained_2a74_production_restore_n5_aggregate",
+      "path": "qwen4-retained-candidate-20261211T012906/posthoc-production-no-diagnostics-106-110.private.json",
+      "sha256": "483ecd6210eafae7c704d596877653d85e8f85c149f1a8bcc8abadf043ce4fbc"
+    },
+    {
+      "role": "retained_2a74_production_restore_n5_receipt",
+      "path": "qwen4-retained-candidate-20261211T012906/restore-stage-resume-20261211T063942Z-14260.private.json",
+      "sha256": "ec1e0d61e5ee616098e275ecf6fa05ffb1d1a6f951dfea8817bf9b91e340092e"
     }
   ],
   "limitations": [
@@ -165,7 +190,8 @@
     "The restore trace ran raw-read and hash-only controls before the full restore; those controls may prime file data or metadata.",
     "The historical integrated GPU save/restore result is one pair; the separate pinned restore campaign has five repeats. Neither proves a PCIe link ceiling or bottleneck.",
     "Five pinned restores used the same snapshot Merkle root but different file paths; OS disk cache was uncontrolled and the pre-restore read/hash controls may warm data or metadata.",
-    "All five restores reported zero demanded slot-wait events; this alone does not prove ring starvation or identify the source of remaining delay."
+    "All five restores reported zero demanded slot-wait events; this alone does not prove ring starvation or identify the source of remaining delay.",
+    "The retained production diagnostics-off N5 cohort reported 155 prefetch-no-slot events and zero demanded slot waits per restore, with 72,785,920 reread bytes. These counters do not prove ring starvation or a causal performance mechanism."
   ],
   "evidence_root": "D:\\Codex\\work\\RDNA2-16GB-Runtime\\evidence\\phase1-20261210\\phase2-verification",
   "binary_and_source_pins": {
@@ -206,7 +232,18 @@
     "runtime_48MiB_integration": "Five successful 48 MiB pinned restore samples; no pin-off matched control or causal pinning-speedup claim.",
     "probe_scope": "isolated bounded direct HIP API capability probe; no model, preset, launcher or environment policy change"
   },
-  "exact_769m_diskspd_read_baseline": {
+  "exploratory_single_pinned_restore_excluded_from_n5": {
+    "physical_bytes": 769048576,
+    "sample_count": 1,
+    "operation_ms": 419.79999999999995,
+    "operation_physical_MBps": 1831.9403906622204,
+    "note": "Earlier exploratory process-100 observation; excluded from the five-sample statistics and chart."
+  },
+  "superseded_historical_owner_acceptance": {
+    "status": "SUPERSEDED",
+    "note": "An earlier owner-accepted closure with a small-payload waiver was superseded by the later decision to keep Phase 2 open and release on hold."
+  },
+  "historical_older_generation_769m_diskspd_read_baseline": {
     "physical_bytes": 769048576,
     "samples_MBps": [
       2654.2953813333334,
@@ -230,18 +267,46 @@
     "disk_cold_qualification": false,
     "note": "Same historical 769,048,576-byte file as the integrated GPU observation. Read-only finite-duration DiskSpd ceiling, not a single-pass restore and not a save/write denominator."
   },
-  "exploratory_single_pinned_restore_excluded_from_n5": {
+  "current_769m_diskspd_read_baseline": {
     "physical_bytes": 769048576,
-    "sample_count": 1,
-    "operation_ms": 419.79999999999995,
-    "operation_physical_MBps": 1831.9403906622204,
-    "note": "Earlier exploratory process-100 observation; excluded from the five-sample statistics and chart."
+    "samples_MBps": [
+      3141.547630564784,
+      3160.7575893333333,
+      3176.7324066445185,
+      3174.039552,
+      3172.2919253333334
+    ],
+    "median_MBps": 3172.2919253333334,
+    "minimum_MBps": 3141.547630564784,
+    "maximum_MBps": 3176.7324066445185,
+    "sample_count": 5,
+    "read_only": true,
+    "unbuffered": true,
+    "software_cache_bypass": true,
+    "geometry": {
+      "io_block_bytes": 1048576,
+      "queue_depth": 8,
+      "worker_threads": 1,
+      "seconds_per_repeat": 3
+    },
+    "extent_metadata": {
+      "method": "FSCTL_GET_RETRIEVAL_POINTERS (read-only)",
+      "complete": true,
+      "extent_count": 10,
+      "starting_vcn": 0,
+      "first_next_vcn": 539,
+      "last_next_vcn": 187756,
+      "first_lcn": 151702732,
+      "last_lcn": 129281160
+    },
+    "snapshot_merkle_root": "594cc9aa7cfac4eae13ef6e8504656ac8d40ddea9c125c71dc8fb5e967992f15",
+    "same_content_root_as_pinned_n5": true,
+    "same_physical_file_path_as_pinned_n5": false,
+    "restore_n5_median_over_raw_median_ratio": 0.6738401549323809,
+    "restore_n5_median_over_raw_max_ratio": 0.6728982516708898,
+    "note": "DiskSpd target is a different physical-generation pathname with the same Merkle content root and exact physical byte count. It is the current matched payload denominator; the historical 2.675 GB/s result used an older physical generation and is not substituted here. DiskSpd is a three-second steady finite-duration read test, not a single-pass restore or disk-cold measurement."
   },
-  "superseded_historical_owner_acceptance": {
-    "status": "SUPERSEDED",
-    "note": "An earlier owner-accepted closure with a small-payload waiver was superseded by the later decision to keep Phase 2 open and release on hold."
-  },
-  "gpu_pinned_restore_n5": {
+  "gpu_pinned_restore_ad602_diagnostics_on_n5": {
     "physical_bytes": 769048576,
     "logical_bytes": 769040192,
     "snapshot_merkle_root": "594cc9aa7cfac4eae13ef6e8504656ac8d40ddea9c125c71dc8fb5e967992f15",
@@ -309,6 +374,80 @@
       "copy": 84.2276
     },
     "control_order": "Each trace raw_read_control and hash_only_control ran before full_restore and can warm file/metadata; these are within-run controls, not N5 independent cold observations.",
-    "qualification": "Five verified READY restores from fresh processes on the same snapshot Merkle root; file path varied between restores. OS cache was uncontrolled. Raw-read and hash-only controls preceded restore and may have primed file data/metadata. No pin-off matched comparison or causal pinning-speedup claim; full all-size 95% gate remains unresolved."
-  }
+    "qualification": "Five verified READY restores from fresh processes on the same snapshot Merkle root; file path varied between restores. OS cache was uncontrolled. Raw-read and hash-only controls preceded restore and may have primed file data/metadata. No pin-off matched comparison or causal pinning-speedup claim; full all-size 95% gate remains unresolved.",
+    "current_raw_baseline_median_MBps": 3172.2919253333334,
+    "current_raw_baseline_min_MBps": 3141.547630564784,
+    "current_raw_baseline_max_MBps": 3176.7324066445185,
+    "median_over_current_raw_median_ratio": 0.6738401549323809,
+    "median_over_current_raw_max_ratio": 0.6728982516708898
+  },
+  "gpu_pinned_restore_2a74_debug_n5": {
+    "cohort": "Retained 2a74 diagnostics-enabled/debug N5",
+    "diagnostics_enabled": true,
+    "sample_count": 5,
+    "build_sha256": "cb82447e9d760223cbe724b3799badf7416f5b2e867af64f8283bd3680a69c5c",
+    "physical_bytes": 769048576,
+    "operation_physical_MBps_samples": [
+      2231.0598924865317,
+      2219.899247764365,
+      2165.955737307851,
+      2223.5706033042084,
+      1936.36478909057
+    ],
+    "operation_physical_MBps_median": 2219.899247764365,
+    "operation_physical_MBps_minimum": 1936.36478909057,
+    "operation_physical_MBps_maximum": 2231.0598924865317,
+    "operation_ms_samples": [
+      344.701,
+      346.43399999999997,
+      355.06199999999995,
+      345.86199999999997,
+      397.16100000000006
+    ],
+    "operation_ms_median": 346.43399999999997,
+    "pin_succeeded_each_sample": true,
+    "pinned_bytes_each_sample": 50331648,
+    "pin_ms_median": 2.0678,
+    "slot_wait_events_each_sample": [
+      0,
+      0,
+      0,
+      0,
+      0
+    ],
+    "read_reread_bytes_each_sample": 39231488,
+    "same_snapshot_merkle_root": "594cc9aa7cfac4eae13ef6e8504656ac8d40ddea9c125c71dc8fb5e967992f15",
+    "current_raw_median_ratio": 0.6997777316887713,
+    "qualification": "Observed diagnostic-enabled cohort only; instrumentation controls preceded restore and may warm data. No pin-off comparison or causal speedup qualification."
+  },
+  "gpu_pinned_restore_2a74_production_n5": {
+    "cohort": "Retained 2a74 production N5, diagnostics off",
+    "diagnostics_enabled": false,
+    "sample_count": 5,
+    "build_sha256": "cb82447e9d760223cbe724b3799badf7416f5b2e867af64f8283bd3680a69c5c",
+    "physical_bytes": 769048576,
+    "operation_physical_MBps_samples": [
+      1725.3570545595683,
+      1921.151758904438,
+      1943.990758411842,
+      2195.7571628840547,
+      1960.478275499903
+    ],
+    "operation_physical_MBps_median": 1943.990758411842,
+    "operation_physical_MBps_minimum": 1725.3570545595683,
+    "operation_physical_MBps_maximum": 2195.7571628840547,
+    "operation_ms_median": 395.603,
+    "read_io_ms_median": 381.5248,
+    "copy_ms_median": 84.14799999999997,
+    "pin_succeeded_each_sample": true,
+    "pinned_bytes_each_sample": 50331648,
+    "pin_ms_median": 2.1289,
+    "reread_bytes_each_sample": 72785920,
+    "prefetch_no_slot_events_each_sample": 155,
+    "slot_wait_events_each_sample": 0,
+    "slot_wait_ms_each_sample": 0.0,
+    "current_raw_median_ratio": 0.6128032363249717,
+    "qualification": "Production-path measurement with stage diagnostics disabled. No stage attribution, pin-off comparison, or causal speedup claim. 155 prefetch-no-slot events and zero demanded slot waits are distinct counters; do not infer proven ring starvation."
+  },
+  "cohort_comparison_note": "The ad602 diagnostic-on, 2a74 diagnostic-enabled, and 2a74 production diagnostics-off cohorts are separate observations. The latter two share a build hash but differ in diagnostics mode; these are not controlled pin-on/pin-off tests and do not qualify a speedup."
 }

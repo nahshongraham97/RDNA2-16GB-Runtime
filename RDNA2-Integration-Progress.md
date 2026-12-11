@@ -584,3 +584,11 @@ Phase 5 includes checking LLVM AMDGPU memcpy/memmove loop lowering for gfx1030 a
 ### Latest owner instruction: Phase 2 evidence remains blocking
 
 The owner superseded the earlier Phase 5 deferral: keep integrated restore optimization in Part 2, require exact build hashes, at least five repeats with median/minimum, the exact-size raw ceiling, and separated read/hash/copy evidence before publishing. Do not infer PCIe contention from an SSD Gen3 link; no physical ceiling is established. The release acceptance receipt is now pending. Existing telemetry recorded zero demanded free-slot waits on the first restore, which does not rule out skipped prefetch opportunities. The same ad602 build and saved seed are being reused for five fresh-process restores without repeating cold prefill.
+
+### Production-path check and bounded view-transition fix
+
+The ad602 diagnostic cohort completed five restores: median 2,137.62 MB/s, minimum 1,930.17 MB/s, identical 769,048,576-byte snapshot contents. Independent DiskSpd on the current physical generation measured 3,172.29 MB/s median across five runs (10 extents); the older 44-extent generation's 2,675.27 MB/s is a separate observation.
+
+Candidate 2a74 retained one validated candidate envelope/reader to avoid duplicate selection work. Its diagnostic cohort measured 2,219.90 MB/s median, but the **uninstrumented production path measured only 1,943.99 MB/s median** and exposed 155 skipped-prefetch opportunities on every restore. This candidate is not qualified as a speedup. Instrumentation reopens its reader and primes input, so that cohort cannot substitute for the production result.
+
+The identified view-transition issue is that ready chunks from a later component occupy slots when the preceding component starts streaming. The next candidate reclaims only fully disjoint, quiescent, unborrowed slots at a nonempty component-view transition; it retains the source-generation pin and integrity state, and reauthenticates any later reread. Ring size, presets and the installed application remain unchanged. Focused stream/integrity/restore-capability tests passed 3/3, including a regression for the blocked read-ahead window. Native build and five production restores remain required; no 95% pass or hardware ceiling is claimed.

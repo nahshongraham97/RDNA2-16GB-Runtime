@@ -362,12 +362,10 @@ def prepare(args):
             raise ValueError('Resume READY request fingerprint differs from the seed')
         seed = prior_result.get('seed') or {}
         seed_request = seed.get('request') or {}
-        if (prior_result.get('error_type') != 'HTTPError' or
-                not str(prior_result.get('error', '')).startswith('HTTP Error 501:') or
-                seed_request.get('http_status') != 200 or seed_request.get('done') is not True or
+        if (seed_request.get('http_status') != 200 or seed_request.get('done') is not True or
                 seed_request.get('ready_text_verified') is not True):
-            raise ValueError('Resume is limited to the preserved successful seed with the erase-API HTTP 501 failure')
-        tree = archive_blobs(output / 'archive')
+            raise ValueError('Resume requires a prior result containing a verified successful READY seed')
+        tree = None if args.diagnostics_off else archive_blobs(output / 'archive')
         expected_tree = (seed.get('archive_blob_tree_after_seed') or {}).get('tree_sha256')
         if not expected_tree:
             raise ValueError('Preserved seed receipt lacks its original archive tree identity')
@@ -400,7 +398,11 @@ def prepare(args):
     env.pop('GGML_STORAGE_PIN_STAGING', None)
     if args.pageable_staging:
         env['GGML_STORAGE_PIN_STAGING'] = '0'
-    env['GGML_SSD_RESTORE_DIAGNOSTICS'] = '1'
+    if args.diagnostics_off:
+        env.pop('GGML_SSD_RESTORE_DIAGNOSTICS', None)
+        env.pop('GGML_SSD_RESTORE_TRACE_DIR', None)
+    else:
+        env['GGML_SSD_RESTORE_DIAGNOSTICS'] = '1'
     env['PYTHONDONTWRITEBYTECODE'] = '1'
     plan_receipt = {
         'schema': 1, 'scope': 'One new-binary READY seed followed by five same-snapshot restore attempts; no model-quality claim.',
@@ -412,7 +414,8 @@ def prepare(args):
         'runtime_bin': str(args.runtime_bin), 'profile_source_sha256': file_sha(profile_candidates[0]),
         'copied_profile_sha256': file_sha(copied_profile), 'old_target_physical_bytes': OLD_TARGET_BYTES,
         'launch_argv': argv, 'pin_staging': 'pageable_diagnostic' if args.pageable_staging else 'automatic_default',
-        'trace_schema': 'restore-diagnostics-v1', 'execute_requested': args.execute,
+        'trace_schema': 'disabled' if args.diagnostics_off else 'restore-diagnostics-v1',
+        'execute_requested': args.execute,
     }
     if not args.resume_seed:
         dump(output / 'prepare.private.json', plan_receipt)
@@ -431,10 +434,14 @@ def launch(args, argv, base_env, ordinal):
         raise RuntimeError('Memory reserve refused before Qwen4 process launch')
     process_dir = args.output_dir / 'processes' / f'process-{ordinal:02d}'
     process_dir.mkdir(exist_ok=False)
-    trace_dir = process_dir / 'trace'
-    trace_dir.mkdir(exist_ok=False)
     env = base_env.copy()
-    env['GGML_SSD_RESTORE_TRACE_DIR'] = str(trace_dir)
+    diagnostics_enabled = env.get('GGML_SSD_RESTORE_DIAGNOSTICS') == '1'
+    trace_dir = process_dir / 'trace' if diagnostics_enabled else None
+    if trace_dir is not None:
+        trace_dir.mkdir(exist_ok=False)
+        env['GGML_SSD_RESTORE_TRACE_DIR'] = str(trace_dir)
+    else:
+        env.pop('GGML_SSD_RESTORE_TRACE_DIR', None)
     child = guard = None
     created = None
     with (process_dir / 'server.stdout.log').open('xb') as stdout, (process_dir / 'server.stderr.log').open('xb') as stderr:
@@ -446,8 +453,8 @@ def launch(args, argv, base_env, ordinal):
         guard = RuntimeGuard(child, process_dir)
         guard.start()
         dump(process_dir / 'process.private.json', {'pid': child.pid, 'created': created,
-              'server_sha256': file_sha(args.server), 'trace_dir': str(trace_dir),
-              'diagnostics_enabled': env['GGML_SSD_RESTORE_DIAGNOSTICS'],
+              'server_sha256': file_sha(args.server), 'trace_dir': str(trace_dir) if trace_dir else None,
+              'diagnostics_enabled': diagnostics_enabled,
               'pin_staging': env.get('GGML_STORAGE_PIN_STAGING', 'default')})
         url = f'http://127.0.0.1:{args.port}'
         trusted.wait_ready(child, guard, url, args.ready_timeout)
@@ -502,8 +509,9 @@ def do_request(args, session, payload, ordinal, cid, phase, erase=True):
                       'restore_confirmed_by_ssd_status': False, 'restore_path': None, 'trace': None}
             dump(session['process_dir'] / f'restore-sample-{ordinal:02d}.private.json', sample)
             return sample
-    archive_identity_before = archive_blobs(args.output_dir / 'archive')
-    old_trace_names = {p.name for p in session['trace_dir'].glob('restore-diagnostics-*.json')}
+    archive_identity_before = None if args.diagnostics_off else archive_blobs(args.output_dir / 'archive')
+    old_trace_names = ({p.name for p in session['trace_dir'].glob('restore-diagnostics-*.json')}
+                       if session['trace_dir'] is not None else set())
     request_start_ns = time.perf_counter_ns()
     stats = request_ready(url, {'Content-Type': 'application/json',
                                 'X-Llama-Conversation-Id': cid, 'X-Llama-Branch-Id': 'main'},
@@ -511,7 +519,8 @@ def do_request(args, session, payload, ordinal, cid, phase, erase=True):
     props_status, props = get_json(url + '/props')
     dump(session['process_dir'] / f'storage-status-{ordinal:02d}.private.json', props)
     _, after_slots = get_json(url + '/slots')
-    trace_path = wait_trace(session['trace_dir'], old_trace_names, args.trace_timeout)
+    trace_path = (wait_trace(session['trace_dir'], old_trace_names, args.trace_timeout)
+                  if session['trace_dir'] is not None else None)
     restore = latest_restore(props)
     timing = stats.get('server_timings') or {}
     cache_n = timing.get('cache_n')
@@ -519,8 +528,9 @@ def do_request(args, session, payload, ordinal, cid, phase, erase=True):
     restored = cache_source == 'ssd' and isinstance(cache_n, int) and cache_n > 0 and restore is not None
     trace = summarize_trace(trace_path) if trace_path else None
     snapshot = trace.get('snapshot') if trace else None
-    archive_identity_after = archive_blobs(args.output_dir / 'archive')
-    changed = archive_identity_before['tree_sha256'] != archive_identity_after['tree_sha256']
+    archive_identity_after = None if args.diagnostics_off else archive_blobs(args.output_dir / 'archive')
+    changed = (archive_identity_before['tree_sha256'] != archive_identity_after['tree_sha256']
+               if archive_identity_before is not None else None)
     sample = {
         'ordinal': ordinal, 'phase': phase, 'process_pid': session['child'].pid,
         'request_start_perf_counter_ns': request_start_ns,
@@ -531,6 +541,7 @@ def do_request(args, session, payload, ordinal, cid, phase, erase=True):
         'cache_source': cache_source, 'cache_n': cache_n,
         'restore_confirmed_by_ssd_status': restored,
         'restore_path': restore.get('metrics', {}).get('restore_path') if restore else None,
+        'restore_kind': restore.get('kind') if restore else None,
         'restore_metrics': restore.get('metrics') if restore else None,
         'operation_ms': restore.get('operation_ms') if restore else None,
         'operation_physical_MB_per_second': restore.get('operation_physical_MB_per_second') if restore else None,
@@ -563,16 +574,22 @@ def main():
     parser.add_argument('--model-root', type=Path, default=Path(r'D:\models'))
     parser.add_argument('--port', type=int, default=11567)
     parser.add_argument('--repeats', type=int, default=5)
+    parser.add_argument('--control-probe', action='store_true', help='One separated-stage probe after a validated seed; not throughput qualification.')
     parser.add_argument('--ready-timeout', type=int, default=180)
     parser.add_argument('--request-timeout', type=int, default=600)
     parser.add_argument('--trace-timeout', type=int, default=30)
     parser.add_argument('--pageable-staging', action='store_true')
     parser.add_argument('--restart-only', action='store_true', help='Seed once, then use five fresh-process restores without slot erase.')
     parser.add_argument('--resume-seed', action='store_true',
-                        help='Resume only a preserved successful READY seed that failed at erase HTTP 501')
+                        help='Resume a preserved incomplete run containing a successful READY seed')
+    parser.add_argument('--diagnostics-off', action='store_true',
+                        help='Disable stage instrumentation to measure the production retained-reader path')
     parser.add_argument('--execute', action='store_true')
     args = parser.parse_args()
-    if args.repeats < 5 or args.repeats > 10:
+    control_probe = args.control_probe and args.repeats == 1 and args.resume_seed and not args.diagnostics_off
+    if args.control_probe and not control_probe:
+        raise ValueError('A control probe requires --resume-seed --repeats 1 with diagnostics enabled')
+    if not control_probe and (args.repeats < 5 or args.repeats > 10):
         raise ValueError('Use five to ten bounded restore repeats')
     if not 1 <= args.ready_timeout <= 300 or not 60 <= args.request_timeout <= 1200:
         raise ValueError('Readiness/request timeout outside conservative bounds')
@@ -593,7 +610,9 @@ def main():
               'old_snapshot_target_physical_bytes': OLD_TARGET_BYTES,
               'seed_process_state': 'new server process and empty new archive; not disk-cold',
               'repeat_process_state': 'same process after slot erase unless automatic restart fallback is needed',
-              'trace_control_order': 'raw_read and hash_only run before full_restore in each diagnostic trace; controls may prime file data or metadata, so results are not unprimed or disk-cold.',
+              'diagnostics_enabled': not args.diagnostics_off,
+              'trace_control_order': ('stage diagnostics disabled; production retained-reader path' if args.diagnostics_off else
+                'raw_read and hash_only run before full_restore in each diagnostic trace; controls may prime file data or metadata, so results are not unprimed or disk-cold.'),
               'same_snapshot_required': True, 'repeat_count_requested': args.repeats,
               'request_sha256': request_sha, 'CID': cid, 'samples': []}
     session = None
@@ -608,16 +627,21 @@ def main():
         archive_seed_tree = args.resume_seed_tree
         record['archive_at_resume'] = archive_seed_tree
         record['seed_archive_tree_sha256'] = args.resume_expected_seed_tree_sha256
-        record['archive_changed_since_seed'] = (
+        record['archive_changed_since_seed'] = (None if archive_seed_tree is None else
             archive_seed_tree.get('tree_sha256') != args.resume_expected_seed_tree_sha256)
     else:
         archive_seed_tree = archive_blobs(output / 'archive')
         record['archive_before_seed'] = archive_seed_tree
+    if control_probe:
+        record['scope'] = 'One instrumented separated-stage probe of a validated seed; not an N>=5 throughput qualification.'
+        record['not_N5_qualification'] = True
     try:
         trace_snapshot_identity = None
         restart_fallback = bool(args.resume_seed)
         if args.resume_seed:
-            record['fallback_reason'] = 'Resume mode uses fresh server processes because the slot erase API returned HTTP 501.'
+            record['fallback_reason'] = ('Resume mode measures the production path with diagnostics disabled.'
+                                         if args.diagnostics_off else
+                                         'Resume mode uses fresh server processes because the slot erase API returned HTTP 501.')
             record['snapshot_generation_variation_policy'] = 'Record each exact trace identity; do not abort if READY causes a later rolling generation to replace the prior one.'
         else:
             session = launch(args, argv, env, 1)
@@ -658,7 +682,9 @@ def main():
             for ordinal in ([] if restart_fallback else range(1, args.repeats + 1)):
                 sample = do_request(args, session, payload, ordinal, cid, 'same_process_after_slot_erase')
                 is_private = sample.get('restore_path') == 'private_empty_single_pass'
-                usable = sample['restore_confirmed_by_ssd_status'] and is_private and sample.get('trace')
+                usable = (sample['restore_confirmed_by_ssd_status'] and is_private and
+                          (args.diagnostics_off or sample.get('trace')) and
+                          sample.get('http_status') == 200 and sample.get('done') and sample.get('ready_text_verified'))
                 if ordinal == 1 and not usable:
                     record['same_process_attempt'] = sample
                     stop_owned(session['child'], session['created'], session['guard'])
@@ -687,22 +713,33 @@ def main():
             for ordinal in range(1, args.repeats + 1):
                 process_ordinal = next_process_ordinal + ordinal - 1
                 session = launch(args, argv, env, process_ordinal)
-                before = archive_blobs(output / 'archive')
-                record.setdefault('fallback_archive_tree_before_each_restore', []).append(before)
-                sample = do_request(args, session, payload, ordinal, cid, 'server_restarted_process_cold', erase=False)
-                if (not sample['restore_confirmed_by_ssd_status'] or not sample.get('trace') or
-                        sample.get('restore_path') != 'private_empty_single_pass'):
+                if not args.diagnostics_off:
+                    before = archive_blobs(output / 'archive')
+                    record.setdefault('fallback_archive_tree_before_each_restore', []).append(before)
+                phase = ('server_restarted_production_no_diagnostics' if args.diagnostics_off
+                         else 'server_restarted_process_cold')
+                sample = do_request(args, session, payload, ordinal, cid, phase, erase=False)
+                if (not sample['restore_confirmed_by_ssd_status'] or
+                        (not args.diagnostics_off and not sample.get('trace')) or
+                        sample.get('restore_path') != 'private_empty_single_pass' or
+                        sample.get('http_status') != 200 or not sample.get('done') or
+                        not sample.get('ready_text_verified')):
                     raise RuntimeError(f'Restarted process did not restore the unchanged SSD snapshot on repeat {ordinal}')
                 snapshot = sample.get('snapshot_identity') or {}
-                identity = (snapshot.get('file'), snapshot.get('root'),
-                            snapshot.get('logical_bytes'), snapshot.get('physical_bytes'))
+                metrics = sample.get('restore_metrics') or {}
+                identity = ((snapshot.get('file'), snapshot.get('root'),
+                             snapshot.get('logical_bytes'), snapshot.get('physical_bytes')) if snapshot else
+                            (sample.get('restore_kind'), metrics.get('logical_bytes'), metrics.get('physical_bytes')))
                 if trace_snapshot_identity is None:
                     trace_snapshot_identity = identity
                 record['fallback_snapshot_identities'].append(identity)
                 record['samples'].append(sample)
                 stop_owned(session['child'], session['created'], session['guard'])
                 session = None
-        physical_sizes = [s.get('snapshot_identity', {}).get('physical_bytes') for s in record['samples']]
+        physical_sizes = [((s.get('snapshot_identity') or {}).get('physical_bytes')
+                           if s.get('snapshot_identity') else
+                           (s.get('restore_metrics') or {}).get('physical_bytes'))
+                          for s in record['samples']]
         record['actual_snapshot_physical_bytes'] = physical_sizes
         record['snapshot_matches_769MB_prior_target'] = bool(physical_sizes) and all(x == OLD_TARGET_BYTES for x in physical_sizes)
         record['snapshot_trace_identity'] = trace_snapshot_identity
@@ -710,8 +747,9 @@ def main():
             record['fallback_snapshot_identity_stable'] = len(set(
                 tuple(x) for x in record['fallback_snapshot_identities'])) == 1
         record['capture_complete'] = (len(record['samples']) == args.repeats and all(
-            s['restore_confirmed_by_ssd_status'] and s.get('trace') and
-            s.get('restore_path') == 'private_empty_single_pass' for s in record['samples']))
+            s['restore_confirmed_by_ssd_status'] and (args.diagnostics_off or s.get('trace')) and
+            s.get('restore_path') == 'private_empty_single_pass' and s.get('http_status') == 200 and
+            s.get('done') and s.get('ready_text_verified') for s in record['samples']))
     except Exception as exc:
         record['error_type'] = type(exc).__name__
         record['error'] = str(exc)

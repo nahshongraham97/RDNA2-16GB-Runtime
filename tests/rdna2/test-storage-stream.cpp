@@ -310,6 +310,22 @@ int main(int argc,char**argv){try{
         CHECK(m.slot_wait_events==0 && m.prefetch_no_slot_events>0);
         CHECK(m.prefetch_busy_at_refusal_max==6);
     }
+    {
+        stream_options probe;probe.cache_root=root.u8string();probe.maximum_logical_bytes=bytes;
+        auto reader=stream_reader::open(path.u8string(),result,probe);
+        reader->prefetch_view_begin(6*result.chunk_bytes,bytes);
+        unsigned char header[13];
+        for(uint64_t i=6;i<9;++i){reader->read_at(i*result.chunk_bytes,header,sizeof(header));
+            for(size_t j=0;j<sizeof(header);++j)CHECK(header[j]==pattern(i*result.chunk_bytes+j));}
+        // Starting the preceding component reclaims its three disjoint, ready
+        // future slots, allowing the complete six-slot read-ahead window.
+        reader->prefetch_view_begin(0,6*result.chunk_bytes);
+        reader->read_at(5*result.chunk_bytes,header,sizeof(header));
+        for(size_t j=0;j<sizeof(header);++j)CHECK(header[j]==pattern(5*result.chunk_bytes+j));
+        reader->cancel_and_drain();const auto m=reader->metrics();
+        CHECK(m.prefetch_view_reclaimed_slots==3 && m.io_job_callbacks==9);
+        CHECK(!m.io_pending_requests && !m.io_submitting_requests);
+    }
     stream_options o;o.cache_root=root.u8string();o.maximum_logical_bytes=bytes;
 #ifdef _WIN32
     // Two opens of the same immutable generation must report actual buffered

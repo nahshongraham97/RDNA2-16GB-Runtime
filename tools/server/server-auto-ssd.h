@@ -670,6 +670,7 @@ inline json storage_metrics_json(const llama_storage::stream_metrics &metrics) {
     {"verified_leaf_wait_ms",metrics.verified_leaf_wait_ms},{"verified_leaf_wait_events",metrics.verified_leaf_wait_events},
     {"prefetch_no_slot_events",metrics.prefetch_no_slot_events},{"prefetch_scheduled_leaves",metrics.prefetch_scheduled_leaves},
     {"prefetch_busy_at_refusal_max",metrics.prefetch_busy_at_refusal_max},{"prime_no_slot_events",metrics.prime_no_slot_events},
+    {"prefetch_view_reclaimed_slots",metrics.prefetch_view_reclaimed_slots},
     {"mean_outstanding_scope","software requests in flight; not physical device queue depth"},
     {"hash_backpressure_events",metrics.hash_backpressure_events},{"hash_backpressure_wait_ms",metrics.hash_backpressure_wait_ms},
     {"producer_wait_ms",metrics.producer_wait_ms},{"producer_wait_hash_ms",metrics.producer_wait_hash_ms},{"producer_wait_io_ms",metrics.producer_wait_io_ms},

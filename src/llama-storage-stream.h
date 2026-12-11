@@ -96,6 +96,7 @@ struct stream_metrics {
     uint64_t slot_wait_events=0,verified_leaf_wait_events=0;
     // Repeated lookahead opportunities, not unique leaves or physical-device stalls.
     uint64_t prefetch_no_slot_events=0,prefetch_scheduled_leaves=0,prefetch_busy_at_refusal_max=0,prime_no_slot_events=0;
+    uint64_t prefetch_view_reclaimed_slots=0;
     // Disjoint reader frame substages; guard time is NESTED in frame read.
     // Discovery/bootstrap work remains only in the existing aggregate timer.
     double setup_frame_aux_allocate_ms=0,setup_frame_read_ms=0,setup_frame_validate_ms=0,setup_frame_read_guard_ms=0;

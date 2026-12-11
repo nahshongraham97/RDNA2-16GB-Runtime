@@ -828,6 +828,18 @@ struct stream_reader::impl {
     void prime(uint64_t view_begin,uint64_t view_end){
         require(view_begin<=view_end && view_end<=expected.logical_bytes,"storage initial hint exceeds its logical view");
         std::lock_guard<std::mutex>lock(mutex);check();
+        // A new bounded component view must not be starved by ready chunks
+        // retained from a later/earlier component. Keep the DATA pin and leaf
+        // authentication map, but release only quiescent, unborrowed slots
+        // completely outside this nonempty view. Overlapping/in-flight slots
+        // remain untouched; every later reread still authenticates its bytes.
+        if(view_begin<view_end)for(auto &s:slots){
+            const uint64_t begin=s.index*expected.chunk_bytes;
+            if(s.busy && s.ready && s.io_done && !s.hashing && !s.users &&
+                    (begin>=view_end || (begin<=view_begin && s.logical<=view_begin-begin))){
+                s.busy=false;s.ready=false;++measured.prefetch_view_reclaimed_slots;
+            }
+        }
         const uint64_t first=view_begin/expected.chunk_bytes+(view_begin%expected.chunk_bytes!=0);
         // The final physical leaf may be padded, but its entire logical
         // payload lies inside a view ending at trusted global EOF. Other

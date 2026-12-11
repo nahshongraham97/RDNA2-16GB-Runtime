@@ -13,30 +13,33 @@
 
 The native and matched raw samples use the large framed state (3,214,598,144 physical bytes). The native diagnostic used 2 MiB integrity chunks; it does not measure the production 8 MiB default. Ratios above use the matched raw maximum as the conservative denominator. These three CPU round trips passed exact readback for this size class only; they do not qualify every size and sample under the 95% gate.
 
-## Exact 769 MB read-only raw baseline
+## Current 769 MB read-only raw baseline
 
 | Metric | Result |
 | --- | ---: |
-| Exact snapshot size | 769,048,576 bytes |
-| DiskSpd read samples | 2654.30, 2668.98, 2678.22, 2675.27, 2680.31 MB/s |
-| Median / minimum / maximum | 2675.27 / 2654.30 / 2680.31 MB/s |
+| Physical bytes / snapshot content root | 769,048,576 / `594cc9aa7cfac4eae13ef6e8504656ac8d40ddea9c125c71dc8fb5e967992f15` |
+| DiskSpd read samples | 3141.55, 3160.76, 3176.73, 3174.04, 3172.29 MB/s |
+| Median / minimum / maximum | 3172.29 / 3141.55 / 3176.73 MB/s |
 | Geometry | 1 MiB I/O, queue depth 8, 1 worker, 5 × 3 s |
 | Flags | Unbuffered; software-cache bypass |
-| File extents | 44 (complete read-only extent query) |
+| File extents | 10 (complete read-only metadata) |
+| N5 restore median / current raw median | 67.4% |
 
-This finite-duration DiskSpd run is read-only. It is not a save/write denominator, single-pass restore measurement, or disk-cold qualification.
+The DiskSpd target has the same content root and size as the pinned N5 restore snapshot, but a different physical-generation pathname. This read-only finite-duration baseline is not a single-pass restore or disk-cold measurement; the ratio is a comparison, not a full-matrix gate pass. The earlier physical generation measured 2,675.27 MB/s median across five runs and had 44 extents; it remains a historical result and is not the current denominator.
 
-## Integrated GPU observations (769 MB)
+## Integrated GPU restore cohorts (769 MB)
 
-The historical one-pair result was 2599.06 MB/s save and 1410.86 MB/s restore. A separate five-sample pinned restore campaign completed verified READY requests for 769,048,576 physical bytes across five fresh server processes. All restores had the same Merkle content root (594cc9aa7cfac4eae13ef6e8504656ac8d40ddea9c125c71dc8fb5e967992f15) though their blob file paths differed.
+The historical one-pair result was 2599.06 MB/s save and 1410.86 MB/s restore. Three later restore cohorts are shown separately against the current same-content-root raw median (3172.29 MB/s).
 
-| End-to-end restore | N | Median | Minimum | Maximum |
-| --- | ---: | ---: | ---: | ---: |
-| Pinned 48 MiB staging ring (MB/s) | 5 | **2137.62** | 1930.17 | 2153.46 |
+| Cohort | Diagnostics | N | Median MB/s | Min–max MB/s | Median / current raw median |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Earlier ad602 restore | On | 5 | 2137.62 | 1930.17–2153.46 | 67.4% |
+| Retained 2a74 debug restore | On | 5 | 2219.90 | 1936.36–2231.06 | 70.0% |
+| Retained 2a74 production restore | Off | 5 | 1943.99 | 1725.36–2195.76 | 61.3% |
 
-All five registered the 48 MiB staging ring; pin-time median was 2.2188 ms. Read-I/O median was 293.2995 ms, consumer-copy median 84.2276 ms, and internal reader-total median 303.0725 ms. The end-to-end restore rate uses the full operation timer; these internal stages overlap and should not be summed. Each restore read 808,280,064 bytes, including 39,231,488 reread bytes.
+All cohorts restored 769,048,576 physical bytes with successful 48 MiB staging pinning. The ad602 result is retained for history; the production cohort is the no-diagnostics runtime path. The retained debug and production cohorts share build SHA `cb82447e9d760223cbe724b3799badf7416f5b2e867af64f8283bd3680a69c5c`, but are not a controlled pin-on/pin-off comparison and do not qualify a speedup. The production cohort’s operation median was 395.603 ms, with 381.5248 ms median read I/O and 84.1480 ms median copy wall; its stage instrumentation was disabled, so do not infer stage attribution.
 
-Each trace ran raw-read and hash-only controls before restore (median 240.03 ms and 241.76 ms); they may have primed file data or metadata. OS page-cache state was uncontrolled. All five reported zero demanded slot-wait events; that does not prove ring starvation. No pin-off matched control was run, so this result does not isolate pinning's causal effect. The read-only DiskSpd rate is not a restore denominator, and no PCIe ceiling or bottleneck is established.
+Production reported 155 prefetch-no-slot events and zero demanded slot-wait events per restore, with 72,785,920 reread bytes per restore. These counters describe different conditions; they do not prove ring starvation. Instrumented traces ran raw-read and hash-only controls before restore and may have primed data. OS cache was uncontrolled. No disk-cold, PCIe ceiling, bottleneck, or pinning-causality claim is made.
 
 ## Phase 2 status
 
