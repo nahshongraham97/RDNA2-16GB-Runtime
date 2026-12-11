@@ -19,6 +19,7 @@ using storage_trace_sink=void(*)(void *,uint32_t,uint64_t,uint64_t,uint64_t,uint
 #ifdef LLAMA_STORAGE_TESTING
 // Standalone CPU-test seam only; absent from the native DLL/public C API.
 void test_cancel_next_accepted_submission() noexcept;
+void test_before_next_ready_wait(void (*callback)(void *),void *data) noexcept;
 #endif
 struct stream_options {
     std::string cache_root; // Stable existing root shared by all model/archive callers.

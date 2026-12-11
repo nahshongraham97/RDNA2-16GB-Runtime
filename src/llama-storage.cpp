@@ -1,4 +1,5 @@
 #include "llama-storage.h"
+#include "llama-storage-calibration-policy.h"
 #include "llama-storage-workspace.h"
 
 #include <algorithm>
@@ -581,14 +582,19 @@ llama_storage_status calibrate(const std::wstring & folder, llama_storage_profil
         }
         if(cancelled || deadline_hit)break;
     }
-    // Independent finalist lanes: three fresh trials per top-three geometry,
-    // bounded by the SAME deadline, memory ticket, file pins and disk reserve.
-    // Median rates reject a single lucky race. Within3% of the best median,
-    // prefer a deeper queue, then fewer calls/byte (larger block). The observed
-    // QD1 engine starvation motivates this tie policy, not a minimum forced QD.
+    // Independent finalist lanes are bounded by the SAME deadline, memory
+    // ticket, file pins and disk reserve. Read finalists preserve the top three
+    // sweep candidates plus the best and largest block/depth endpoint per mode.
+    // Median rates reject a single lucky race.
     auto refine=[&](const std::vector<llama_storage_tuning>& candidates,bool writing,llama_storage_tuning& selected){
-        auto finalists=candidates;std::sort(finalists.begin(),finalists.end(),[](const llama_storage_tuning&a,const llama_storage_tuning&b){return a.bytes_per_second>b.bytes_per_second;});if(finalists.size()>3)finalists.resize(3);
-        std::vector<llama_storage_tuning> medians;medians.reserve(3);
+        auto finalists=candidates;
+        if (writing) {
+            std::sort(finalists.begin(),finalists.end(),[](const llama_storage_tuning&a,const llama_storage_tuning&b){return a.bytes_per_second>b.bytes_per_second;});
+            if(finalists.size()>3)finalists.resize(3);
+        } else {
+            finalists=llama_storage_calibration_policy::read_finalists(candidates);
+        }
+        std::vector<llama_storage_tuning> medians;medians.reserve(finalists.size());
         for(const auto&candidate:finalists){std::vector<llama_storage_tuning>trials;trials.reserve(3);
             for(unsigned repeat=0;repeat<3;++repeat){if(interrupted(cb,data,deadline) || !memory_admit())break;
                 const auto trial_start=clock_type::now();sample_file file(folder,writing?candidate.mode:uint32_t(LLAMA_STORAGE_UNBUFFERED));if(!file.valid())break;
@@ -616,6 +622,12 @@ llama_storage_status calibrate(const std::wstring & folder, llama_storage_profil
                 std::fprintf(stderr,"llama_storage_finalist: direction=%s mode=%u block=%u qd=%u trials=3 median_Bps=%.0f\n",writing?"write":"read",candidate.mode,candidate.block_bytes,candidate.queue_depth,trials[1].bytes_per_second);}
         }
         if(medians.empty())return false;
+        if (!writing) {
+            const auto * read = llama_storage_calibration_policy::choose_read_median(medians);
+            if (!read) return false;
+            selected = *read;
+            return true;
+        }
         double best=0;for(const auto&t:medians)best=std::max(best,t.bytes_per_second);
         bool chosen=false;for(const auto&t:medians)if(t.bytes_per_second>=best*.97 && (!chosen || t.queue_depth>selected.queue_depth || (t.queue_depth==selected.queue_depth && t.block_bytes>selected.block_bytes))){selected=t;chosen=true;}
         return true;
@@ -631,7 +643,7 @@ llama_storage_status calibrate(const std::wstring & folder, llama_storage_profil
         return cancelled?LLAMA_STORAGE_CANCELLED:LLAMA_STORAGE_FALLBACK;
     }
     p.calibrated_unix_seconds=unix_seconds();
-    copy_text(p.reason,deadline_hit || !write_median || !read_median?"partial8s sweep: fresh64MiB writes/32MiB reads; incomplete median finalists; cache-sensitive outliers excluded":"64MiB fresh writes/32MiB reads;3-trial median finalists;3% queue-noise tie policy; buffered cache outliers excluded");
+    copy_text(p.reason,deadline_hit || !write_median || !read_median?"partial8s sweep: fresh64MiB writes/32MiB reads; incomplete median finalists; cache-sensitive outliers excluded":"64MiB fresh writes/32MiB reads;3-trial median finalists;read 3% ties prefer unbuffered; buffered cache outliers excluded");
     return LLAMA_STORAGE_READY;
 }
 #endif

@@ -370,6 +370,25 @@ int main(int argc,char**argv){try{
         CHECK(delivered==result.chunk_bytes && m.io_job_callbacks==7 && m.read_reread_bytes==0);
         CHECK(!m.io_pending_requests && !m.io_submitting_requests);
     }
+#ifdef LLAMA_STORAGE_TESTING
+    {
+        stream_options probe;probe.cache_root=root.u8string();probe.maximum_logical_bytes=bytes;
+        auto reader=stream_reader::open(path.u8string(),result,probe);
+        struct waiter_race {stream_reader *reader;uint64_t chunk;unsigned invoked=0;} context{reader.get(),result.chunk_bytes};
+        // Simulate another demand while the outer get has released its mutex
+        // before waiting: authenticate the target, then exhaust the whole ring.
+        test_before_next_ready_wait([](void *arg){
+            auto &c=*static_cast<waiter_race *>(arg);++c.invoked;unsigned char data[13];
+            for(uint64_t leaf=0;leaf<9;++leaf){c.reader->read_at(leaf*c.chunk,data,sizeof(data));
+                for(size_t i=0;i<sizeof(data);++i)CHECK(data[i]==pattern(leaf*c.chunk+i));}
+        },&context);
+        unsigned char data[13];reader->read_at(0,data,sizeof(data));
+        CHECK(context.invoked==1);
+        for(size_t i=0;i<sizeof(data);++i)CHECK(data[i]==pattern(i));
+        reader->cancel_and_drain();const auto m=reader->metrics();
+        CHECK(!m.io_pending_requests && !m.io_submitting_requests && m.read_reread_bytes==0);
+    }
+#endif
     stream_options o;o.cache_root=root.u8string();o.maximum_logical_bytes=bytes;
 #ifdef _WIN32
     // Two opens of the same immutable generation must report actual buffered

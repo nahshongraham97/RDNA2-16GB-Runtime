@@ -2906,6 +2906,7 @@ private:
             metrics["deserialize_definition"]="metadata/parser wall interval excluding source/tensor API calls; not CPU cycles";
             metrics["tensor_copy_ms"]=target.tensor_copy_ms+draft.tensor_copy_ms;
             metrics["tensor_copy_bytes"]=target.tensor_copy_bytes+draft.tensor_copy_bytes;
+            metrics["restore_operation_timing_boundary"]="W starts at auto_ssd_restore_prefix entry and ends after selected-reader cancel/drain and destruction, including backend staging unregister and ring release; includes candidate scan, selected-reader open, prepare, restore, and commit; excludes diagnostic-only raw/hash controls and restore-status/log serialization";
             if(!diagnostics.empty())metrics["restore_diagnostics"]=json::parse(diagnostics.dump());
             record_storage_transfer(cache,"restore",true,reason,elapsed_ms,metrics);
         } catch (...) { /* Telemetry cannot roll back a successful paired commit. */ }
@@ -5524,7 +5525,7 @@ private:
         std::unique_ptr<restore_diagnostic_capture> restore_diagnostics;
         std::string restore_diagnostics_reason;
         bool restore_diagnostics_attempted=false;
-        int64_t restore_diagnostic_control_us=0,restore_diagnostic_extra_open_us=0;
+        int64_t restore_diagnostic_control_us=0;
         uint64_t restore_full_begin_ns=0;
         llama_storage::workspace_ticket reset_optimizer_workspace,reset_spec_workspace;
         common_speculative_ptr reset_ngram;
@@ -5709,14 +5710,13 @@ private:
                     restore_diagnostics->set_control("hash_only",server_auto_ssd::storage_metrics_json(hash));
                     const uint64_t hash_end=restore_trace_now_ns();restore_diagnostics->phase("hash_only_control",hash_begin,hash_end);
                     cache.storage_reader->cancel_and_drain();cache.storage_reader.reset();
-                    restore_diagnostic_control_us=ggml_time_us()-controls_start;
+                    restore_diagnostic_control_us+=ggml_time_us()-controls_start;
                     restore_diagnostics->set_mode(restore_diagnostic_capture::full_restore);
-                    const auto open_start=ggml_time_us();const uint64_t open_begin=restore_trace_now_ns();
+                    const uint64_t open_begin=restore_trace_now_ns();
                     restore_full_begin_ns=open_begin;
                     if(!cache.cached_metadata(metadata,reason,"",!private_epoch,&diagnostic_trace_options)){
                         restore_diagnostics->set_control_error("full_restore_open",reason.c_str());miss_reason=reason;continue;}
                     const uint64_t open_end=restore_trace_now_ns();restore_diagnostics->phase("chosen_reader_open",open_begin,open_end);
-                    restore_diagnostic_extra_open_us=ggml_time_us()-open_start;
                 }
                 size_t nread=0,npacked=0;using restore_ptr=std::unique_ptr<llama_state_seq_restore_plan,decltype(&llama_state_seq_restore_plan_free)>;const auto start=ggml_time_us();
                 const auto layout=cache.framed_state?auto_ssd_read_layout(cache,metadata):auto_ssd_restore_layout{};
@@ -5874,19 +5874,20 @@ private:
                         restore_diagnostics->phase("full_restore",restore_full_begin_ns,full_end_ns);
                         const uint64_t cleanup_begin_ns=restore_trace_now_ns();cache.storage_reader->cancel_and_drain();
                         reader_metrics=cache.storage_reader->metrics();cache.storage_reader.reset();
-                        const uint64_t cleanup_end_ns=restore_trace_now_ns();restore_diagnostics->phase("reader_cleanup_unregister_and_free",cleanup_begin_ns,cleanup_end_ns);
+                        const uint64_t cleanup_end_ns=restore_trace_now_ns();
+                        const int64_t inclusive_us=ggml_time_us()-restore_started;
+                        restore_diagnostics->phase("reader_cleanup_unregister_and_free",cleanup_begin_ns,cleanup_end_ns);
                         const auto full_metrics_json=server_auto_ssd::storage_metrics_json(reader_metrics);
                         restore_diagnostics->set_control("full_restore",full_metrics_json);
                         const char *pin_env=std::getenv("GGML_STORAGE_PIN_STAGING");
                         restore_diagnostics->set_control("storage_pinning",{{"enabled",!(pin_env && std::strcmp(pin_env,"0")==0)},
                             {"environment_value",pin_env?pin_env:"unset"},{"registration_ms",reader_metrics.staging_pin_ms},
                             {"registered_bytes",reader_metrics.staging_pinned_bytes}});
-                        const int64_t inclusive_us=ggml_time_us()-restore_started;
-                        const double excluded_ms=double(restore_diagnostic_control_us+restore_diagnostic_extra_open_us)/1000.0;
+                        const double excluded_ms=double(restore_diagnostic_control_us)/1000.0;
                         const double inclusive_ms=double(std::max<int64_t>(0,inclusive_us))/1000.0;
                         const double measured_ms=std::max(0.0,inclusive_ms-excluded_ms);
                         restore_diagnostics->set_control("timing",{{"end_to_end_including_diagnostics_ms",inclusive_ms},
-                            {"diagnostic_controls_and_extra_open_excluded_ms",excluded_ms},{"restore_operation_ms_excluding_diagnostics",measured_ms}});
+                            {"diagnostic_controls_excluded_ms",excluded_ms},{"restore_operation_ms_excluding_diagnostics",measured_ms}});
                         const auto snapshot=server_auto_ssd::json{{"file",cache.state.u8string()},
                             {"descriptor",server_auto_ssd::storage_json(cache.storage_state)}};
                         const bool trace_written=restore_diagnostics->write(snapshot,cache.model_id.c_str(),cache.kind.c_str(),full_metrics_json);
@@ -5896,7 +5897,9 @@ private:
                             llama_state_seq_stream_get_metrics(plan.get()),llama_state_seq_stream_get_metrics(draft_plan.get()),reader_metrics,diagnostic_summary);
                     }else{
                         cache.storage_reader->cancel_and_drain();reader_metrics=cache.storage_reader->metrics();
-                        record_storage_restore(cache,private_epoch,slot.prompt_cache_reason,(ggml_time_us()-restore_started)/1000.0,candidate.keep,
+                        cache.storage_reader.reset();
+                        const double measured_ms=double(std::max<int64_t>(0,ggml_time_us()-restore_started))/1000.0;
+                        record_storage_restore(cache,private_epoch,slot.prompt_cache_reason,measured_ms,candidate.keep,
                             llama_state_seq_stream_get_metrics(plan.get()),llama_state_seq_stream_get_metrics(draft_plan.get()),reader_metrics);
                     }
                 }

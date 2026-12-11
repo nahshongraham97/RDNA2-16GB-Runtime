@@ -32,6 +32,8 @@ std::mutex budget_mutex;
 std::condition_variable budget_changed;
 #ifdef LLAMA_STORAGE_TESTING
 std::atomic<bool> test_stop_after_accept{false};
+std::atomic<void (*)(void *)> test_ready_wait_callback{nullptr};
+std::atomic<void *> test_ready_wait_data{nullptr};
 #endif
 #ifdef _WIN32
 constexpr uint64_t idle_ring_metadata_bytes=sizeof(workspace_ticket)+sizeof(void*)+sizeof(size_t);
@@ -73,6 +75,10 @@ bool aborted(llama_storage_abort_callback callback,void * data) noexcept {
 workspace & shared_workspace() noexcept {static workspace instance;return instance;}
 #ifdef LLAMA_STORAGE_TESTING
 void test_cancel_next_accepted_submission() noexcept {test_stop_after_accept.store(true,std::memory_order_release);}
+void test_before_next_ready_wait(void (*callback)(void *),void *data) noexcept {
+    test_ready_wait_data.store(data,std::memory_order_release);
+    test_ready_wait_callback.store(callback,std::memory_order_release);
+}
 #endif
 workspace_ticket workspace::try_acquire(uint64_t bytes) noexcept {
     if(!bytes || bytes>workspace_limit_bytes)return {};
@@ -820,6 +826,18 @@ struct stream_reader::impl {
             while(!(target=available())){check();const auto wait_start=steady::now();changed.wait_for(lock,std::chrono::milliseconds(10));measured.slot_wait_ms+=std::chrono::duration<double,std::milli>(steady::now()-wait_start).count();++measured.slot_wait_events;}
             schedule(*target,index);
         }
+        // Reserve before any wait releases mutex: another caller must never
+        // recycle a newly ready target before this waiter can borrow its bytes.
+        ++target->users;
+        try {
+#ifdef LLAMA_STORAGE_TESTING
+        if(auto callback=test_ready_wait_callback.exchange(nullptr,std::memory_order_acq_rel)){
+            lock.unlock();
+            try{callback(test_ready_wait_data.load(std::memory_order_acquire));}
+            catch(...){lock.lock();throw;}
+            lock.lock();
+        }
+#endif
         // Metadata requests name only their demanded leaf; bulk calls bound
         // lookahead to their actual range. Final verification never prefetches
         // a leaf already authenticated by an earlier (possibly sparse) read.
@@ -836,7 +854,9 @@ struct stream_reader::impl {
             schedule(*available,future);++measured.prefetch_scheduled_leaves;
         }
         while(!target->ready){check();const auto wait_start=steady::now();changed.wait_for(lock,std::chrono::milliseconds(10));measured.verified_leaf_wait_ms+=std::chrono::duration<double,std::milli>(steady::now()-wait_start).count();++measured.verified_leaf_wait_events;}
-        ++target->users;return *target;
+        require(target->busy && target->index==index && target->users,"storage ready-leaf reservation was lost");
+        return *target;
+        }catch(...){if(target->users)--target->users;changed.notify_all();throw;}
     }
     void release(slot&s,uint64_t last_prefetch_leaf=0,bool consumed_end=false)noexcept{
         {std::lock_guard<std::mutex>lock(mutex);if(s.users)--s.users;
@@ -918,13 +938,15 @@ struct stream_reader::impl {
     static void raw_complete(void * arg,bool ok)noexcept{auto & slot=*static_cast<raw_completion_slot*>(arg);auto & state=*slot.state;{std::lock_guard<std::mutex> lock(state.mutex);if(!state.done[slot.index]){state.done[slot.index]=1;++state.completed;}if(!ok)state.failed=true;}state.changed.notify_one();}
     stream_metrics diagnostic_raw_read(){
         require(!failed && !closing && !aborted(options.abort,options.abort_data),"raw diagnostic reader is cancelled or failed");{std::lock_guard<std::mutex> lock(mutex);require(std::none_of(slots.begin(),slots.end(),[](const slot & s){return s.busy;}),"raw storage diagnostic requires an idle reader before consumer/prefetch work");}
-        require(measured.profile.read.mode==LLAMA_STORAGE_UNBUFFERED && expected.alignment_bytes%measured.profile.alignment_bytes==0,"raw storage diagnostic requires the pinned generation's aligned unbuffered profile");
+        require(measured.io_mode==LLAMA_STORAGE_BUFFERED || measured.io_mode==LLAMA_STORAGE_UNBUFFERED,"read-only diagnostic requires a valid pinned I/O mode");
+        require(measured.io_mode!=LLAMA_STORAGE_UNBUFFERED || expected.alignment_bytes%measured.profile.alignment_bytes==0,"read-only diagnostic profile alignment mismatch");
         const size_t block=measured.io_block_bytes;const size_t qd=std::max<uint32_t>(1,measured.io_queue_depth);
         require(block>=expected.alignment_bytes && block%expected.alignment_bytes==0,"raw diagnostic block differs from the pinned profile alignment");
         require(qd<=workspace_limit_bytes/block,"raw storage ring exceeds the shared workspace bound");
         auto slot_ticket=shared_workspace().try_acquire(qd*(sizeof(io_job)+sizeof(raw_completion_slot)+sizeof(unsigned char))+256);require(bool(slot_ticket),"raw diagnostic slot workspace is busy");
         FILE_ID_INFO original={},reopened={};require(GetFileInformationByHandleEx(file.value,FileIdInfo,&original,sizeof(original))!=FALSE,"raw diagnostic source identity unavailable");
-        win_handle raw(ReOpenFile(file.value,GENERIC_READ,FILE_SHARE_READ,FILE_FLAG_OVERLAPPED|FILE_FLAG_SEQUENTIAL_SCAN|FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_NO_BUFFERING));
+        win_handle raw(ReOpenFile(file.value,GENERIC_READ,FILE_SHARE_READ,FILE_FLAG_OVERLAPPED|FILE_FLAG_SEQUENTIAL_SCAN|FILE_FLAG_OPEN_REPARSE_POINT|
+            (measured.io_mode==LLAMA_STORAGE_UNBUFFERED?FILE_FLAG_NO_BUFFERING:0)));
         require(raw.value!=INVALID_HANDLE_VALUE && GetFileInformationByHandleEx(raw.value,FileIdInfo,&reopened,sizeof(reopened)) &&
             original.VolumeSerialNumber==reopened.VolumeSerialNumber && std::memcmp(original.FileId.Identifier,reopened.FileId.Identifier,16)==0,"raw diagnostic did not reopen the same pinned DATA file");validate_file(raw.value,parent.name);
         aligned_bytes ring(block*qd);raw_completion_state completions(qd);std::vector<raw_completion_slot> bindings(qd);std::vector<io_job> jobs(qd);
@@ -938,7 +960,7 @@ struct stream_reader::impl {
         }
         raw_io.drain();require(!failed && !closing && !aborted(options.abort,options.abort_data),"raw diagnostic reader is cancelled or failed");
         raw_io.cancel_and_drain();stream_metrics result;result.logical_bytes=expected.logical_bytes;result.physical_bytes=expected.physical_bytes;
-        result.read_bytes=raw_io.bytes();result.profile=measured.profile;result.io_mode=LLAMA_STORAGE_UNBUFFERED;result.io_block_bytes=uint32_t(block);result.io_queue_depth=uint32_t(qd);
+        result.read_bytes=raw_io.bytes();result.profile=measured.profile;result.io_mode=measured.io_mode;result.io_block_bytes=uint32_t(block);result.io_queue_depth=uint32_t(qd);
         result.total_ms=std::chrono::duration<double,std::milli>(steady::now()-started).count();result.read_io_ms=raw_io.duration_ms();
         result.workspace_peak_bytes=shared_workspace().snapshot().peak_reserved_bytes;raw_io.trace(result);return result;
     }

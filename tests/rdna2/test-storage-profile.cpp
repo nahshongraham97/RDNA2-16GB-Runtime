@@ -60,7 +60,7 @@ int main(int argc,char**argv){try{
     const auto path=root.u8string();llama_storage_profile p={};
     CHECK(llama_storage_profile_get(path.c_str(),true,nullptr,nullptr,&p)==LLAMA_STORAGE_READY);
     CHECK(p.schema==LLAMA_STORAGE_PROFILE_SCHEMA);CHECK(p.candidates_completed>0);CHECK(p.workspace_bytes<=32ull*1024*1024);
-    CHECK(p.schema==4);CHECK(p.calibration_bytes>=64ull*1024*1024);CHECK(p.candidates_completed<=64);
+    CHECK(p.schema==5);CHECK(p.calibration_bytes>=64ull*1024*1024);CHECK(p.candidates_completed<=64);
     CHECK(p.alignment_bytes==std::max(p.logical_sector_bytes,p.physical_sector_bytes));
     CHECK(std::isfinite(p.read.bytes_per_second)&&p.read.bytes_per_second>0);CHECK(std::isfinite(p.write.bytes_per_second)&&p.write.bytes_per_second>0);
     CHECK(uint64_t(p.read.block_bytes)*p.read.queue_depth<=p.workspace_bytes);CHECK(uint64_t(p.write.block_bytes)*p.write.queue_depth<=p.workspace_bytes);
@@ -87,12 +87,12 @@ int main(int argc,char**argv){try{
         if(attack==0)bad.resize(7);
         if(attack==1)bad.resize(5000,0);
         if(attack==2)bad[20]^=1;
-        // Schema2/3/4 wire offset688 is read queue_depth;692 is read rate.
+        // Schema2/3/4/5 wire offset688 is read queue_depth;692 is read rate.
         if(attack==3){for(size_t i=688;i<692;++i)bad[i]=255;repair_checksum(bad);}
         if(attack==4){uint64_t nan=0x7ff8000000000001ull;for(unsigned i=0;i<8;++i)bad[692+i]=(unsigned char)(nan>>(8*i));repair_checksum(bad);}
-        // A correctly checksummed/named single-trial profile must not reuse
-        // its selection after schema4's median-finalist adaptation.
-        if(attack==5){bad[8]=3;bad[9]=bad[10]=bad[11]=0;repair_checksum(bad);}
+        // A correctly checksummed/named previous-policy profile must not reuse
+        // its selection after schema5's per-mode read finalist policy.
+        if(attack==5){bad[8]=4;bad[9]=bad[10]=bad[11]=0;repair_checksum(bad);}
         write(profile,bad);
         if(attack>=3){
             static const char hex[]="0123456789abcdef";std::string hash;

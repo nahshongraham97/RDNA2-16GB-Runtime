@@ -7,9 +7,9 @@
 extern "C" {
 #endif
 
-// Schema4 invalidates8MiB/single-trial selections: fresh64MiB writes, independent32MiB
-// reads and bounded three-trial median finalists now inform the profile.
-#define LLAMA_STORAGE_PROFILE_SCHEMA 4u
+// Schema5 forces recalibration with per-mode read finalists and buffered-aware
+// median tie-breaking. The persisted profile structure remains unchanged.
+#define LLAMA_STORAGE_PROFILE_SCHEMA 5u
 
 enum llama_storage_status {
     LLAMA_STORAGE_READY = 0,
