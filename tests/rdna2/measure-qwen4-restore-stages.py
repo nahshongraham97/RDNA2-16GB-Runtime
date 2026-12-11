@@ -304,8 +304,13 @@ def summarize_trace(path):
     trace = json.loads(path.read_bytes())
     if trace.get('schema') != 1 or trace.get('clock_epoch') != 'steady_clock_ns':
         raise ValueError('Unexpected restore trace schema or clock')
-    if trace.get('events_dropped', 0) != 0 or len(trace.get('events', [])) > 8192:
-        raise ValueError('Restore trace is truncated or exceeds its event cap')
+    events = trace.get('events')
+    event_limit = trace.get('event_limit')
+    if not isinstance(event_limit, int) or not 1 <= event_limit <= 16384:
+        raise ValueError('Restore trace declares an invalid event limit')
+    if (not isinstance(events, list) or len(events) > event_limit or
+            trace.get('events_recorded') != len(events) or trace.get('events_dropped') != 0):
+        raise ValueError('Restore trace is truncated, count-mismatched, or exceeds its event cap')
     modes = trace.get('modes')
     if not isinstance(modes, dict):
         controls = trace.get('controls')

@@ -894,6 +894,9 @@ struct policy {
     }
    }
    llama_storage::stream_options options;options.cache_root=storage_profile_root.u8string();
+   // Smaller authenticated leaves bound sparse token/checkpoint discovery
+   // over-read; the 48 MiB transfer ring and stored per-file geometry remain.
+   options.integrity_chunk_bytes=2ull*1024*1024;
    options.logical_bytes=logical_bytes;options.maximum_logical_bytes=max_file;
    const uint64_t physical_bound=llama_storage::stream_physical_size_bound(logical_bytes,options);
    if(physical_bound>max_file)throw std::runtime_error("framed snapshot exceeds per-file policy limit");
