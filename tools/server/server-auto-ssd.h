@@ -805,11 +805,11 @@ struct policy {
  json storage_status() const { return last_stream_metrics; }
 
  template<class Save> bool publish_stream(uint64_t logical_bytes,const json &frames,const std::string &prefix,
-        size_t tokens,const std::string &tools,Save save,std::string &reason) {
+        size_t tokens,const std::string &tools,Save save,std::string &reason,const json &metadata_prefetch=json::array()) {
   last_export_ms=last_hash_ms=last_prior_validation_ms=last_commit_ms=0;
   last_stream_metrics=json::object();
 #if !defined(_WIN32)
-  (void)logical_bytes;(void)frames;(void)prefix;(void)tokens;(void)tools;(void)save;
+  (void)logical_bytes;(void)frames;(void)prefix;(void)tokens;(void)tools;(void)save;(void)metadata_prefetch;
   reason="native streaming cache publication is Windows-only";return false;
 #else
   struct timer {
@@ -928,9 +928,10 @@ struct policy {
    auto metrics=storage_metrics_json(result.metrics);
    if(corrupt_manifest)metrics["manifest_recovery"]={{"action","quarantined_regular_pointer"},{"reason",quarantine_reason}};
    const auto quarantine=parent.name+manifest.stem().wstring()+L".corrupt-"+fs::u8path(publication_nonce()).wstring()+L".json";
-   const json meta={{"schema",4},{"prefix_mode",prefix_mode},{"kind",kind},{"model_id",model_id},
+   json meta={{"schema",4},{"prefix_mode",prefix_mode},{"kind",kind},{"model_id",model_id},
     {"fingerprint",fingerprint},{"tokens",tokens},{"tool_schema_sha256",tools},{"prefix_sha256",prefix},
     {"state_file",name},{"state_bytes",result.physical_bytes},{"storage",storage_json(result)},{"frames",frames}};
+   if (!metadata_prefetch.empty()) meta["metadata_prefetch"]=metadata_prefetch;
    {
     timer clock{last_commit_ms};writer->publish_as(generation.u8string());payload_published=true;
     if(corrupt_manifest)cache_rename(corrupt_manifest->value,quarantine,false);

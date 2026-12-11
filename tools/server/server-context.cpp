@@ -15,6 +15,7 @@
 #include "server-schema.h"
 #include "server-slot-sched.h"
 #include "server-checkpoint-storage.h"
+#include "server-storage-prefetch.h"
 #include "server-stream.h"
 #include "server-memory-archive.h"
 
@@ -5251,6 +5252,8 @@ private:
         uint64_t draft_bytes = 0;
         uint64_t checkpoint_bytes = 0;
         uint64_t logical_bytes = 0;
+        llama_storage::workspace_ticket prefetch_workspace;
+        server_auto_ssd::json metadata_prefetch = server_auto_ssd::json::array();
         llama_storage::workspace_ticket speculative_workspace;
         std::vector<uint8_t> speculative_state;
     };
@@ -5282,6 +5285,32 @@ private:
             result.logical_bytes += bytes;
         };
         add(result.checkpoint_bytes);
+        // Advisory I/O scheduling only. The authenticated SCKP parser remains
+        // authoritative on restore; these offsets never supply descriptors.
+        const size_t checkpoint_count = std::count_if(prompt.checkpoints.begin(),prompt.checkpoints.end(),
+            [max_tokens](const auto &ckpt){return ckpt && ckpt->n_tokens>0 && ckpt->n_tokens<=max_tokens;});
+        if (result.checkpoint_bytes && checkpoint_count<=64) {
+            result.prefetch_workspace=llama_storage::shared_workspace().try_acquire(64*1024);
+            if (result.prefetch_workspace) {
+                uint64_t cursor=result.target_bytes;
+                const uint64_t end=cursor+result.checkpoint_bytes;
+                const auto hint=[&](uint64_t bytes){
+                    if (cursor>end || bytes>end-cursor) throw std::runtime_error("checkpoint prefetch offset exceeds appendix");
+                    result.metadata_prefetch.push_back({cursor,bytes});cursor+=bytes;
+                };
+                hint(12);
+                for (const auto &ckpt:prompt.checkpoints) {
+                    if (!ckpt || ckpt->n_tokens<=0 || ckpt->n_tokens>max_tokens) continue;
+                    hint(sizeof(int64_t)+2*sizeof(llama_pos));
+                    for (const size_t bytes:{ckpt->data_tgt.size(),ckpt->data_dft.size(),ckpt->data_spec.size()}) {
+                        hint(sizeof(uint64_t));
+                        if (cursor>end || bytes>end-cursor) throw std::runtime_error("checkpoint prefetch payload exceeds appendix");
+                        cursor+=bytes;
+                    }
+                }
+                if (cursor!=end) throw std::runtime_error("checkpoint prefetch layout disagrees with serialized appendix");
+            }
+        }
         if (spec) {
             common_speculative_state_workspace bounds;
             if (!common_speculative_state_workspace_query(spec.get(),slot.id,bounds) ||
@@ -5601,6 +5630,24 @@ private:
                 // models need a serialized safe context checkpoint at or before
                 // the shared prefix; their final recurrent state cannot roll back.
                 server_auto_ssd::json verified;std::string reason;if(!cache.cached_metadata(verified,reason,"",!private_epoch)){miss_reason=reason;continue;}
+                if (private_epoch && cache.framed_state && verified.contains("metadata_prefetch")) {
+                    auto hint_workspace=llama_storage::shared_workspace().try_acquire(64*1024);
+                    if (hint_workspace) {
+                        const auto layout=auto_ssd_read_layout(cache,verified);
+                        const auto leaves=server_storage_prefetch::hint_leaves(verified.at("metadata_prefetch"),
+                            layout.target,layout.checkpoints,cache.storage_state.logical_bytes,cache.storage_state.chunk_bytes);
+                        if (!leaves.empty()) {
+                            const uint64_t bytes=cache.storage_state.logical_bytes,chunk=cache.storage_state.chunk_bytes;
+                            // Start token-envelope I/O first, then independent
+                            // sparse metadata leaves while that envelope decodes.
+                            cache.storage_reader->prefetch_view_begin(0,std::min(chunk,bytes));
+                            for (const uint64_t leaf:leaves) {
+                                const uint64_t begin=leaf*chunk;
+                                cache.storage_reader->prefetch_view_begin(begin,begin+std::min(chunk,bytes-begin));
+                            }
+                        }
+                    }
+                }
                 candidate c;c.kind=kind;c.tokens=count;c.hash=m.at("prefix_sha256").get<std::string>();token_workspace token_reservation;server_tokens decoded;llama_tokens packed;
                 if(!read_tokens(cache,packed,decoded,token_reservation) || decoded.size()!=count)continue;
                 const size_t lcp=std::min(decoded.get_common_prefix(task.tokens),task.tokens.size()-1);
@@ -5954,7 +6001,7 @@ private:
                 llama_storage_export_stats exported;
                 const bool saved=cache.publish_stream(estimate,auto_ssd_stream_frames(layout),hash,target.tokens,auto_ssd_tool_hash,[&](llama_storage::stream_writer &writer)->size_t{
                     return auto_ssd_write_stream(writer,slot,packed_tokens,slot.prompt,int64_t(target.tokens),layout,exported);
-                },reason);
+                },reason,layout.metadata_prefetch);
                 record_storage_save(cache,saved,reason,(ggml_time_us()-start)/1000.0,exported);
                 if(saved)SRV_INF("auto_ssd save breakdown: kind=%s producer_export_wall_ms=%.3f parallel_leaf_work_wall_sum_ms=%.3f prior_validation_ms=%.3f commit_ms=%.3f stage_intervals_overlap=true\n",cache.kind.c_str(),cache.last_export_ms,cache.storage_state.metrics.hash_leaf_work_wall_sum_ms,cache.last_prior_validation_ms,cache.last_commit_ms);
                 SRV_INF("auto_ssd capture: model=%s kind=%s tokens=%zu estimated=%" PRIu64 " result=%s ms=%.3f\n",cache.model_id.c_str(),cache.kind.c_str(),target.tokens,estimate,reason.c_str(),(ggml_time_us()-start)/1000.0);
@@ -6006,7 +6053,7 @@ private:
                 llama_storage_export_stats exported;
                 const bool saved=cache.publish_stream(estimate,auto_ssd_stream_frames(layout),hash,count,auto_ssd_tool_hash,[&](llama_storage::stream_writer &writer)->size_t{
                     return auto_ssd_write_stream(writer,slot,packed_tokens,slot.prompt,int64_t(count),layout,exported);
-                },reason);
+                },reason,layout.metadata_prefetch);
                 record_storage_save(cache,saved,reason,(ggml_time_us()-start)/1000.0,exported);
                 SRV_INF("auto_ssd rolling completion: model=%s kind=%s tokens=%zu generated=%d result=%s ms=%.3f\n",
                         cache.model_id.c_str(),cache.kind.c_str(),count,slot.stats.n_gen,reason.c_str(),(ggml_time_us()-start)/1000.0);
