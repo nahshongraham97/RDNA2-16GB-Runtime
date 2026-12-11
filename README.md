@@ -2,11 +2,11 @@
 
 Windows HIP runtime for compatible 16 GB RDNA 2 GPUs, measured on an RX 6800 XT with a Ryzen 7 7800X3D and 16 GB DDR5 RAM. Includes native persistent SSD caching, a durable memory archive, retrieval and automatic context compaction.
 
-The **v0.2.3 candidate adds Qwen4 support and RDNA 2 decode optimizations**, using the TheRock ROCm 10.2.0 toolchain for `gfx1030`. Its llama.cpp upstream pin is [`d521ac526c4ab4e6669b1ef66a8903282e026e21`](https://github.com/ggml-org/llama.cpp/commit/d521ac526c4ab4e6669b1ef66a8903282e026e21). Publication is on hold while Phase 2 storage work is implemented and verified. [Preparation notes](docs/releases/v0.2.3-windows-hip.md) · [Progress and gates](RDNA2-Integration-Progress.md).
+**v0.2.3 adds Qwen4 support and RDNA 2 decode optimizations**, using the TheRock ROCm 10.2.0 toolchain for `gfx1030`. Its llama.cpp upstream pin is [`d521ac526c4ab4e6669b1ef66a8903282e026e21`](https://github.com/ggml-org/llama.cpp/commit/d521ac526c4ab4e6669b1ef66a8903282e026e21). Publication is on hold for the Phase 2 throughput evidence. [Release notes](docs/releases/v0.2.3-windows-hip.md) · [Progress and gates](RDNA2-Integration-Progress.md).
 
 ## Get started
 
-Download the [latest published Windows HIP release](https://github.com/nahshongraham97/RDNA2-AgenticMemory.cpp/releases/latest), extract the complete ZIP and run **Start-RDNA2.cmd**. It contains the runtime, required dependencies, launchers, presets and notices. Models, private app state, benchmarks and the SDK compiler are excluded. Candidate measurements below do not imply that the unpublished v0.2.3 package is available there.
+Download the [latest published Windows HIP release](https://github.com/nahshongraham97/RDNA2-AgenticMemory.cpp/releases/latest), extract the complete ZIP and run **Start-RDNA2.cmd**. It contains the runtime, required dependencies, launchers, presets and notices. Models, private app state, benchmarks and the SDK compiler are excluded. The package records its native build and dependency hashes.
 
 Use the browser chat or connect an OpenAI-compatible Chat Completions client to the server. Native cache/archive/compaction behavior does not require Msty or an app adapter. Optional **Setup-Msty.cmd** adds Msty chat identity, model-selection auto-load and the MCP tool guard; Python 3.10+ is required only for the tool guard. [Installation](docs/install.md) · [Application guides](docs/app-integration.md) · [Build from source](docs/build-windows-hip.md).
 
@@ -39,6 +39,12 @@ The current sweep covers **38 downloaded main models**, using their configured c
 The compatibility measurement used **500,000 configured context** (500,224 allocated), Q8 K/V, batch 512, micro-batch 64 and eight threads. Existing mixed-Q4 main weights and an external IQ4_NL PLE table were used under the owner's downloaded-weight exception; this is not a Q8-weight result. The CPU file-mapped PLE table used explicit lazy loading. Optional LoRA and MTP were not selected. [Report](benchmarks/rx6800xt/qwen4-compatibility-2026-12-10.md) · [SVG](benchmarks/rx6800xt/qwen4-compatibility-2026-12-10.svg) · [JSON](benchmarks/rx6800xt/qwen4-compatibility-2026-12-10.json).
 
 Separate speculative trials verified SSD restart for ngram-mod and an official Q8 MTP head at that saved 500K target preset. Longer output samples failed adoption gates; speculation remains off by default. The hipBLASLt trial also established no qualifying dispatch gain, so its default remains unchanged. [Speculative findings and chart](benchmarks/rx6800xt/qwen4-spec-components-2026-12-10.md) · [hipBLASLt outcome](docs/rdna2/windows-release/v0.2.3-hipblaslt-qualification.json).
+
+## SSD streaming results
+
+![Measured SSD pipeline and integrated restore results](benchmarks/rx6800xt/phase2-storage-throughput-summary-2026-12-11.png)
+
+The native CPU 3.2 GB component measured **2.765 GB/s save and 3.053 GB/s restore** (three-run medians, 2 MiB diagnostic integrity chunks). The new integrated 769 MB restore completed in **419.8 ms (1.83 GB/s)** with 32,044 cached tokens and four new tokens. This is one diagnostic observation, with raw/hash controls preceding the restore; it is not a repeated quality or causal speedup comparison. The runtime default integrity chunk remains 8 MiB. The unmet all-size 95% target and remaining restore attribution stay in Phase 2. [Report and stage definitions](benchmarks/rx6800xt/phase2-storage-throughput-summary-2026-12-11.md) · [SVG](benchmarks/rx6800xt/phase2-storage-throughput-summary-2026-12-11.svg) · [Data](benchmarks/rx6800xt/phase2-storage-throughput-summary-2026-12-11.json).
 
 ## Runtime features
 

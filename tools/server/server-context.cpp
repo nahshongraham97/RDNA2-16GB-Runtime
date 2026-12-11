@@ -5537,6 +5537,13 @@ private:
             struct candidate {std::string kind,hash;size_t tokens=0,keep=0;bool checked=false;bool recurrent_checkpoint=false;};std::vector<candidate> candidates;
             const bool dense=!llama_model_is_recurrent(model_tgt) && !llama_model_is_hybrid(model_tgt);
             struct token_workspace { llama_storage::workspace_ticket packed,decoded; };
+            struct retained_candidate {
+                bool valid=false;size_t keep=0;std::string kind;llama_storage::workspace_ticket metadata_workspace;
+                auto_ssd_restore_layout layout;
+                token_workspace workspace;server_tokens decoded;llama_tokens packed;
+            } retained;
+            auto discard_retained=[&](){if(retained.valid){auto &old=auto_ssd_caches.at(retained.kind);old.storage_reader.reset();old.legacy_reader_pin.reset();retained=retained_candidate{};}};
+            struct retained_cleanup {decltype(discard_retained) & release;~retained_cleanup(){release();}} cleanup{discard_retained};
             auto read_tokens=[&](server_auto_ssd::policy &cache,llama_tokens &packed,server_tokens &decoded,token_workspace &workspace)->bool {
                 size_t count=0;const auto filebytes=std::filesystem::file_size(cache.state);
                 auto prepare_tokens=[&](){
@@ -5572,8 +5579,9 @@ private:
                 prepare_tokens();std::ifstream f(cache.state,std::ios::binary);f.seekg(12);f.read(reinterpret_cast<char*>(packed.data()),std::streamsize(count*sizeof(llama_token)));if(!f)return false;
                 return decode_tokens();
             };
+            const uint64_t candidate_scan_begin_ns=restore_trace_now_ns();uint64_t candidate_scan_end_ns=0;
             for(auto &[kind,cache]:auto_ssd_caches)try{
-                struct release_reader {server_auto_ssd::policy &cache;~release_reader(){cache.storage_reader.reset();cache.legacy_reader_pin.reset();}} release{cache};
+                struct release_reader {server_auto_ssd::policy &cache;bool preserve=false;~release_reader(){if(!preserve){cache.storage_reader.reset();cache.legacy_reader_pin.reset();}}} release{cache};
                 if(std::filesystem::exists(cache.manifest))saw_generation=true;
                 const auto m=server_auto_ssd::read_json(cache.manifest);const auto count=m.at("tokens").get<size_t>();
                 if((m.at("schema")!=3 && m.at("schema")!=4) || m.at("fingerprint")!=auto_ssd.fingerprint || m.at("kind")!=kind || m.at("prefix_mode")!=server_auto_ssd::prefix_mode || count==0 || count>server_auto_ssd::max_prefix_count || count<=live_common)continue;
@@ -5629,21 +5637,46 @@ private:
                     if(!server_auto_ssd::prefer_restore(c.keep,live_common,task.tokens.size()))continue;
                 }
                 // Keep only a descriptor per candidate, never twelve retained token envelopes.
-                expected_restore=true;c.checked=true;candidates.push_back(std::move(c));
+                expected_restore=true;c.checked=true;
+                // Keep one bounded decoded candidate only. It can be reused if
+                // final ranking selects this unique winner; all other readers
+                // and token envelopes are released as each candidate is ranked.
+                if(private_epoch && cache.framed_state && !dense &&
+                   (!retained.valid || c.keep>retained.keep)){
+                    auto metadata_workspace=llama_storage::shared_workspace().try_acquire(4096);
+                    if(metadata_workspace){
+                    discard_retained();retained.valid=true;retained.keep=c.keep;retained.kind=kind;
+                    retained.layout=auto_ssd_read_layout(cache,verified);retained.metadata_workspace=std::move(metadata_workspace);
+                    retained.workspace=std::move(token_reservation);
+                    retained.decoded=std::move(decoded);retained.packed=std::move(packed);release.preserve=true;
+                    }
+                }
+                candidates.push_back(std::move(c));
             }catch(const std::exception&e){miss_reason=e.what();}
             std::sort(candidates.begin(),candidates.end(),[](const auto&a,const auto&c){return a.keep>c.keep;});
+            candidate_scan_end_ns=restore_trace_now_ns();
+            const auto first_candidate=std::find_if(candidates.begin(),candidates.end(),[&](const auto &c){return server_auto_ssd::prefer_restore(c.keep,live_common,task.tokens.size());});
+            if(retained.valid && (first_candidate==candidates.end() || first_candidate->kind!=retained.kind))discard_retained();
+            bool candidate_scan_phase_recorded=false;
             for(auto &candidate:candidates){
                 if(!server_auto_ssd::prefer_restore(candidate.keep,live_common,task.tokens.size()))continue;
-                auto &cache=auto_ssd_caches.at(candidate.kind);server_auto_ssd::json metadata;std::string reason;
+                auto &cache=auto_ssd_caches.at(candidate.kind);llama_storage::workspace_ticket selected_metadata_workspace;
+                server_auto_ssd::json metadata;std::string reason;
                 struct release_reader {server_auto_ssd::policy &cache;~release_reader(){cache.storage_reader.reset();cache.legacy_reader_pin.reset();}} release{cache};
                 if(!restore_diagnostics_attempted){restore_diagnostics_attempted=true;restore_diagnostics=restore_diagnostic_capture::from_environment(restore_diagnostics_reason);
                     if(!restore_diagnostics_reason.empty())SRV_WRN("auto_ssd restore diagnostics disabled: %s\n",restore_diagnostics_reason.c_str());}
+                if(restore_diagnostics && !candidate_scan_phase_recorded){restore_diagnostics->phase("candidate_scan",candidate_scan_begin_ns,candidate_scan_end_ns);candidate_scan_phase_recorded=true;}
                 llama_storage::stream_options diagnostic_trace_options;
                 if(restore_diagnostics){diagnostic_trace_options.trace_sink=restore_diagnostic_capture::sink;diagnostic_trace_options.trace_data=restore_diagnostics.get();restore_diagnostics->set_mode(restore_diagnostic_capture::disabled);}
-                if((!candidate.checked || cache.framed_state) && !cache.cached_metadata(metadata,reason,"",!private_epoch,
+                const bool reuse_retained=retained.valid && retained.kind==candidate.kind;
+                if(!reuse_retained && (!candidate.checked || cache.framed_state) && !cache.cached_metadata(metadata,reason,"",!private_epoch,
                         restore_diagnostics?&diagnostic_trace_options:nullptr)){miss_reason=reason;continue;}
                 token_workspace token_reservation;server_tokens restored;llama_tokens packed;
-                if(!read_tokens(cache,packed,restored,token_reservation))continue;
+                if(reuse_retained){const auto &l=retained.layout;selected_metadata_workspace=std::move(retained.metadata_workspace);
+                    metadata={{"frames",{{"target_bytes",l.target},{"checkpoint_bytes",l.checkpoints},{"draft_bytes",l.draft},
+                        {"spec_bytes",l.spec},{"has_spec",l.has_spec}}}};token_reservation=std::move(retained.workspace);
+                    restored=std::move(retained.decoded);packed=std::move(retained.packed);retained.valid=false;}
+                else if(!read_tokens(cache,packed,restored,token_reservation))continue;
                 if(restored.size()!=candidate.tokens || restored.get_common_prefix(task.tokens)<candidate.keep || candidate.keep>=task.tokens.size())continue;
                 const bool exact_recurrent_prefix=!dense && server_auto_ssd::exact_prefix(task.tokens.size(),restored.size(),restored.get_common_prefix(task.tokens));
                 if(!dense && !exact_recurrent_prefix && !candidate.recurrent_checkpoint)continue;

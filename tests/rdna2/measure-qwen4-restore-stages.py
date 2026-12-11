@@ -197,7 +197,10 @@ def archive_blobs(archive):
 
 
 def trace_metrics(events, stage):
-    selected = [e for e in events if e.get('stage') == stage]
+    def event_stage_name(event):
+        value = event.get('stage')
+        return STAGE_NAMES.get(value, value) if isinstance(value, int) else value
+    selected = [e for e in events if event_stage_name(e) == stage]
     intervals, byte_count = [], 0
     for e in selected:
         start, end = e.get('start_ns'), e.get('end_ns')
@@ -235,17 +238,27 @@ def summarize_trace(path):
         raise ValueError('Restore trace is truncated or exceeds its event cap')
     modes = trace.get('modes')
     if not isinstance(modes, dict):
-        raise ValueError('Restore trace lacks mode accounting')
+        controls = trace.get('controls')
+        if not isinstance(controls, dict):
+            raise ValueError('Restore trace lacks mode/control accounting')
+        modes = controls
     event_modes = {e.get('mode') for e in trace.get('events', [])}
     output = {}
     for mode in ('raw_read', 'hash_only', 'full_restore'):
         meta = modes.get(mode, {})
+        if not isinstance(meta, dict):
+            meta = {}
         mode_events = [e for e in trace.get('events', []) if e.get('mode') == mode]
-        output[mode] = {'ran': meta.get('ran') is True, 'metrics': meta.get('metrics'),
+        metrics = meta.get('metrics')
+        if metrics is None and mode == 'full_restore':
+            metrics = trace.get('full_restore_metrics')
+        output[mode] = {'ran': meta.get('ran') is True or bool(mode_events), 'metrics': metrics,
                         'event_count': len(mode_events),
-                        'stages': {name: trace_metrics(mode_events, stage)
-                                   for stage, name in STAGE_NAMES.items()
-                                   if any(e.get('stage') == stage for e in mode_events)}}
+                        'stages': {name: trace_metrics(mode_events, name)
+                                   for name in STAGE_NAMES.values()
+                                   if any((STAGE_NAMES.get(e.get('stage'), e.get('stage'))
+                                           if isinstance(e.get('stage'), int) else e.get('stage')) == name
+                                          for e in mode_events)}}
         if not output[mode]['ran'] or not mode_events:
             raise ValueError('Trace is missing a completed ' + mode + ' diagnostic')
     snap = trace.get('snapshot')
@@ -311,6 +324,7 @@ def prepare(args):
     if any(model_entry['ini'].get(k) != v for k, v in expected.items()):
         raise ValueError('Qwen4 catalog preset differs from c500k/ngl99/q8_0 expectations')
     payload = trusted.load(source_ready)
+    request_sha = hashlib.sha256(compact(payload).encode('utf-8')).hexdigest()
     if payload.get('model') != trusted.MODEL or len(payload.get('tools', [])) != 134:
         raise ValueError('Saved READY payload must target Qwen4 and advertise all 134 tools')
     if len({t['function']['name'] for t in payload['tools']}) != 134:
@@ -331,16 +345,54 @@ def prepare(args):
     if len(profile_candidates) != 1 or profile_candidates[0].stat().st_size > 4096:
         raise ValueError('Expected exactly one bounded saved D: volume profile')
     output = Path(args.output_dir).absolute()
-    if output.drive.upper() != 'D:' or output.exists() or not output.parent.is_dir():
-        raise ValueError('Choose a fresh D: output directory under an existing D: parent')
-    output.mkdir(exist_ok=False)
-    for name in ('tmp', 'AppData', 'LocalAppData', 'archive', 'llama-cache', 'comgr-cache',
-                 'hip-cache', 'prompt-logs', 'processes'):
-        (output / name).mkdir(exist_ok=False)
-    copied_profile = output / 'archive' / profile_candidates[0].name
-    shutil.copyfile(profile_candidates[0], copied_profile)
-    if file_sha(copied_profile) != file_sha(profile_candidates[0]):
-        raise ValueError('Saved volume profile copy did not verify')
+    prior_result = None
+    if args.resume_seed:
+        output = regular(output, True)
+        if output.drive.upper() != 'D:':
+            raise ValueError('Resume seed output must stay on D:')
+        receipt_path = regular(output / 'prepare.private.json')
+        failed_path = regular(output / 'restore-stage-result.private.json')
+        receipt = json.loads(receipt_path.read_bytes())
+        prior_result = json.loads(failed_path.read_bytes())
+        if receipt.get('current_server_sha256') != file_sha(args.server):
+            raise ValueError('Resume server hash differs from the successful seed binary')
+        if receipt.get('runtime_env_sha256') != file_sha(args.runtime_env):
+            raise ValueError('Resume runtime environment differs from the successful seed')
+        if receipt.get('ready_request_sha256') != request_sha or prior_result.get('request_sha256') != request_sha:
+            raise ValueError('Resume READY request fingerprint differs from the seed')
+        seed = prior_result.get('seed') or {}
+        seed_request = seed.get('request') or {}
+        if (prior_result.get('error_type') != 'HTTPError' or
+                not str(prior_result.get('error', '')).startswith('HTTP Error 501:') or
+                seed_request.get('http_status') != 200 or seed_request.get('done') is not True or
+                seed_request.get('ready_text_verified') is not True):
+            raise ValueError('Resume is limited to the preserved successful seed with the erase-API HTTP 501 failure')
+        tree = archive_blobs(output / 'archive')
+        expected_tree = (seed.get('archive_blob_tree_after_seed') or {}).get('tree_sha256')
+        if not expected_tree:
+            raise ValueError('Preserved seed receipt lacks its original archive tree identity')
+        for name in ('tmp', 'AppData', 'LocalAppData', 'archive', 'llama-cache', 'comgr-cache',
+                     'hip-cache', 'prompt-logs', 'processes'):
+            regular(output / name, True)
+        copied_profile = output / 'archive' / profile_candidates[0].name
+        if file_sha(copied_profile) != receipt.get('copied_profile_sha256'):
+            raise ValueError('Resume archive profile differs from the seed receipt')
+        args.resume_receipt = receipt_path
+        args.resume_result = failed_path
+        args.resume_record = prior_result
+        args.resume_seed_tree = tree
+        args.resume_expected_seed_tree_sha256 = expected_tree
+    else:
+        if output.drive.upper() != 'D:' or output.exists() or not output.parent.is_dir():
+            raise ValueError('Choose a fresh D: output directory under an existing D: parent')
+        output.mkdir(exist_ok=False)
+        for name in ('tmp', 'AppData', 'LocalAppData', 'archive', 'llama-cache', 'comgr-cache',
+                     'hip-cache', 'prompt-logs', 'processes'):
+            (output / name).mkdir(exist_ok=False)
+        copied_profile = output / 'archive' / profile_candidates[0].name
+        shutil.copyfile(profile_candidates[0], copied_profile)
+        if file_sha(copied_profile) != file_sha(profile_candidates[0]):
+            raise ValueError('Saved volume profile copy did not verify')
     args.output_dir = output
     plan = {'preset': model_entry['ini'], 'request_settings': model_entry['request']}
     argv = trusted.argv_for(args, plan, 'off', output)
@@ -350,7 +402,6 @@ def prepare(args):
         env['GGML_STORAGE_PIN_STAGING'] = '0'
     env['GGML_SSD_RESTORE_DIAGNOSTICS'] = '1'
     env['PYTHONDONTWRITEBYTECODE'] = '1'
-    request_sha = hashlib.sha256(compact(payload).encode('utf-8')).hexdigest()
     plan_receipt = {
         'schema': 1, 'scope': 'One new-binary READY seed followed by five same-snapshot restore attempts; no model-quality claim.',
         'existing_run_source': str(run), 'ready_request_source': str(source_ready),
@@ -363,8 +414,9 @@ def prepare(args):
         'launch_argv': argv, 'pin_staging': 'pageable_diagnostic' if args.pageable_staging else 'automatic_default',
         'trace_schema': 'restore-diagnostics-v1', 'execute_requested': args.execute,
     }
-    dump(output / 'prepare.private.json', plan_receipt)
-    return run, source_ready, payload, argv, env, request_sha
+    if not args.resume_seed:
+        dump(output / 'prepare.private.json', plan_receipt)
+    return run, source_ready, payload, argv, env, request_sha, prior_result
 
 
 def launch(args, argv, base_env, ordinal):
@@ -434,12 +486,22 @@ def wait_trace(directory, before_names, timeout=30):
     return None
 
 
-def do_request(args, session, payload, ordinal, cid, phase):
+def do_request(args, session, payload, ordinal, cid, phase, erase=True):
     url = session['url']
     _, before_slots = get_json(url + '/slots')
     if len(before_slots) != 1 or before_slots[0].get('id') != 0 or before_slots[0].get('n_ctx') != 500224:
         raise RuntimeError('Live server slot/context no longer matches the chosen Qwen4 preset')
-    erase_slot(url, session['process_dir'], ordinal)
+    if erase:
+        try:
+            erase_slot(url, session['process_dir'], ordinal)
+        except urllib.error.HTTPError as exc:
+            if exc.code != 501:
+                raise
+            sample = {'ordinal': ordinal, 'phase': phase, 'process_pid': session['child'].pid,
+                      'erase_unsupported': True, 'erase_http_status': exc.code,
+                      'restore_confirmed_by_ssd_status': False, 'restore_path': None, 'trace': None}
+            dump(session['process_dir'] / f'restore-sample-{ordinal:02d}.private.json', sample)
+            return sample
     archive_identity_before = archive_blobs(args.output_dir / 'archive')
     old_trace_names = {p.name for p in session['trace_dir'].glob('restore-diagnostics-*.json')}
     request_start_ns = time.perf_counter_ns()
@@ -505,6 +567,9 @@ def main():
     parser.add_argument('--request-timeout', type=int, default=600)
     parser.add_argument('--trace-timeout', type=int, default=30)
     parser.add_argument('--pageable-staging', action='store_true')
+    parser.add_argument('--restart-only', action='store_true', help='Seed once, then use five fresh-process restores without slot erase.')
+    parser.add_argument('--resume-seed', action='store_true',
+                        help='Resume only a preserved successful READY seed that failed at erase HTTP 501')
     parser.add_argument('--execute', action='store_true')
     args = parser.parse_args()
     if args.repeats < 5 or args.repeats > 10:
@@ -513,7 +578,7 @@ def main():
         raise ValueError('Readiness/request timeout outside conservative bounds')
     if not 1 <= args.trace_timeout <= 120:
         raise ValueError('Trace collection timeout outside bound')
-    run, ready_path, payload, argv, env, request_sha = prepare(args)
+    run, ready_path, payload, argv, env, request_sha, prior_result = prepare(args)
     if not args.execute:
         print(json.dumps({'prepared_only': True, 'model_id': trusted.MODEL, 'tools': 134,
                           'request_sha256': request_sha, 'output_dir': str(args.output_dir),
@@ -532,77 +597,108 @@ def main():
               'same_snapshot_required': True, 'repeat_count_requested': args.repeats,
               'request_sha256': request_sha, 'CID': cid, 'samples': []}
     session = None
-    seed_sample = None
-    archive_seed_tree = archive_blobs(output / 'archive')
-    record['archive_before_seed'] = archive_seed_tree
-    try:
-        session = launch(args, argv, env, 1)
-        _, before_slots = get_json(session['url'] + '/slots')
-        if len(before_slots) != 1 or before_slots[0].get('n_ctx') != 500224:
-            raise RuntimeError('Loaded Qwen4 context differs from the catalog')
-        seed_stats = request_ready(session['url'], {'Content-Type': 'application/json',
-            'X-Llama-Conversation-Id': cid, 'X-Llama-Branch-Id': 'main'}, payload,
-            session['process_dir'], 0, args.request_timeout)
-        _, seed_props = get_json(session['url'] + '/props')
-        dump(session['process_dir'] / 'seed-storage-status.private.json', seed_props)
-        seed_status = latest_restore(seed_props)
+    archive_seed_tree = None
+    if args.resume_seed:
+        record['scope'] = 'Resume the preserved successful READY seed; five fresh-process SSD restores; OS disk cache uncontrolled.'
+        record['seed_process_state'] = 'reused successful seed from prior run; no new READY prefill'
+        record['repeat_process_state'] = 'fresh server process per restore; slot starts empty; no erase endpoint call'
+        record['resumed_from_result'] = str(args.resume_result)
+        record['seed'] = prior_result['seed']
+        record['new_binary_seed_fingerprint'] = prior_result.get('new_binary_seed_fingerprint')
+        archive_seed_tree = args.resume_seed_tree
+        record['archive_at_resume'] = archive_seed_tree
+        record['seed_archive_tree_sha256'] = args.resume_expected_seed_tree_sha256
+        record['archive_changed_since_seed'] = (
+            archive_seed_tree.get('tree_sha256') != args.resume_expected_seed_tree_sha256)
+    else:
         archive_seed_tree = archive_blobs(output / 'archive')
-        record['seed'] = {
-            'process_state': 'new server process; new archive with copied volume profile only',
-            'os_disk_cache_state': 'not controlled; no disk-cold claim',
-            'request': seed_stats,
-            'storage_save': next((x for x in seed_props.get('native_storage', {}).get('recent_transfers', [])
-                                  if x.get('direction') == 'save' and x.get('succeeded') is True), None),
-            'archive_blob_tree_after_seed': archive_seed_tree,
-        }
-        if seed_stats['http_status'] != 200 or not seed_stats['done'] or not seed_stats['ready_text_verified']:
-            raise RuntimeError('New-binary READY seed did not complete exactly')
-        if not archive_seed_tree['files']:
-            raise RuntimeError('Cold READY seed produced no saved archive blob')
-        seed_modules = session['modules']
-        seed_fingerprint_data = {'server_sha256': file_sha(args.server),
-            'module_sha256': sorted((m['name'].lower(), m['sha256']) for m in seed_modules),
-            'request_sha256': request_sha, 'preset': record['seed'],
-            'archive_blob_tree_sha256': archive_seed_tree['tree_sha256']}
-        record['new_binary_seed_fingerprint'] = hashlib.sha256(compact(seed_fingerprint_data).encode()).hexdigest()
+        record['archive_before_seed'] = archive_seed_tree
+    try:
         trace_snapshot_identity = None
-        restart_fallback = False
-        for ordinal in range(1, args.repeats + 1):
-            sample = do_request(args, session, payload, ordinal, cid, 'same_process_after_slot_erase')
-            is_private = sample.get('restore_path') == 'private_empty_single_pass'
-            usable = sample['restore_confirmed_by_ssd_status'] and is_private and sample.get('trace')
-            if ordinal == 1 and not usable:
-                record['same_process_attempt'] = sample
+        restart_fallback = bool(args.resume_seed)
+        if args.resume_seed:
+            record['fallback_reason'] = 'Resume mode uses fresh server processes because the slot erase API returned HTTP 501.'
+            record['snapshot_generation_variation_policy'] = 'Record each exact trace identity; do not abort if READY causes a later rolling generation to replace the prior one.'
+        else:
+            session = launch(args, argv, env, 1)
+            _, before_slots = get_json(session['url'] + '/slots')
+            if len(before_slots) != 1 or before_slots[0].get('n_ctx') != 500224:
+                raise RuntimeError('Loaded Qwen4 context differs from the catalog')
+            seed_stats = request_ready(session['url'], {'Content-Type': 'application/json',
+                'X-Llama-Conversation-Id': cid, 'X-Llama-Branch-Id': 'main'}, payload,
+                session['process_dir'], 0, args.request_timeout)
+            _, seed_props = get_json(session['url'] + '/props')
+            dump(session['process_dir'] / 'seed-storage-status.private.json', seed_props)
+            seed_status = latest_restore(seed_props)
+            archive_seed_tree = archive_blobs(output / 'archive')
+            record['seed'] = {
+                'process_state': 'new server process; new archive with copied volume profile only',
+                'os_disk_cache_state': 'not controlled; no disk-cold claim',
+                'request': seed_stats,
+                'storage_save': next((x for x in seed_props.get('native_storage', {}).get('recent_transfers', [])
+                                      if x.get('direction') == 'save' and x.get('succeeded') is True), None),
+                'archive_blob_tree_after_seed': archive_seed_tree,
+            }
+            if seed_stats['http_status'] != 200 or not seed_stats['done'] or not seed_stats['ready_text_verified']:
+                raise RuntimeError('New-binary READY seed did not complete exactly')
+            if not archive_seed_tree['files']:
+                raise RuntimeError('Cold READY seed produced no saved archive blob')
+            seed_modules = session['modules']
+            seed_fingerprint_data = {'server_sha256': file_sha(args.server),
+                'module_sha256': sorted((m['name'].lower(), m['sha256']) for m in seed_modules),
+                'request_sha256': request_sha, 'preset': record['seed'],
+                'archive_blob_tree_sha256': archive_seed_tree['tree_sha256']}
+            record['new_binary_seed_fingerprint'] = hashlib.sha256(compact(seed_fingerprint_data).encode()).hexdigest()
+            trace_snapshot_identity = None
+            restart_fallback = bool(args.restart_only)
+            if restart_fallback:
+                record['fallback_reason'] = 'Explicit fresh-process restore plan; slot erase unsupported.'
                 stop_owned(session['child'], session['created'], session['guard'])
                 session = None
-                restart_fallback = True
-                break
-            if not usable:
-                raise RuntimeError(f'Restore {ordinal} did not reproduce the same private SSD snapshot')
-            snapshot = sample.get('snapshot_identity') or {}
-            current_identity = (snapshot.get('file'), snapshot.get('root'),
-                                snapshot.get('logical_bytes'), snapshot.get('physical_bytes'))
-            if trace_snapshot_identity is None:
-                trace_snapshot_identity = current_identity
-            elif current_identity != trace_snapshot_identity:
-                raise RuntimeError('Restore diagnostic snapshot identity changed between repetitions')
-            record['samples'].append(sample)
+            for ordinal in ([] if restart_fallback else range(1, args.repeats + 1)):
+                sample = do_request(args, session, payload, ordinal, cid, 'same_process_after_slot_erase')
+                is_private = sample.get('restore_path') == 'private_empty_single_pass'
+                usable = sample['restore_confirmed_by_ssd_status'] and is_private and sample.get('trace')
+                if ordinal == 1 and not usable:
+                    record['same_process_attempt'] = sample
+                    stop_owned(session['child'], session['created'], session['guard'])
+                    session = None
+                    restart_fallback = True
+                    break
+                if not usable:
+                    raise RuntimeError(f'Restore {ordinal} did not reproduce the same private SSD snapshot')
+                snapshot = sample.get('snapshot_identity') or {}
+                current_identity = (snapshot.get('file'), snapshot.get('root'),
+                                    snapshot.get('logical_bytes'), snapshot.get('physical_bytes'))
+                if trace_snapshot_identity is None:
+                    trace_snapshot_identity = current_identity
+                elif current_identity != trace_snapshot_identity:
+                    raise RuntimeError('Restore diagnostic snapshot identity changed between repetitions')
+                record['samples'].append(sample)
         if restart_fallback:
-            record['fallback_reason'] = 'Slot erase did not yield private_empty_single_pass or a confirmed SSD restore; process restart path used.'
+            if not args.resume_seed and not args.restart_only:
+                record['fallback_reason'] = 'Slot erase did not yield private_empty_single_pass or a confirmed SSD restore; process restart path used.'
+            existing_ordinals = [int(p.name.removeprefix('process-')) for p in
+                                 (output / 'processes').glob('process-*') if p.name.removeprefix('process-').isdigit()]
+            next_process_ordinal = max([99, *existing_ordinals]) + 1
+            record['fallback_process_ordinals'] = list(range(next_process_ordinal,
+                                                               next_process_ordinal + args.repeats))
+            record['fallback_snapshot_identities'] = []
             for ordinal in range(1, args.repeats + 1):
-                session = launch(args, argv, env, ordinal + 1)
+                process_ordinal = next_process_ordinal + ordinal - 1
+                session = launch(args, argv, env, process_ordinal)
                 before = archive_blobs(output / 'archive')
                 record.setdefault('fallback_archive_tree_before_each_restore', []).append(before)
-                sample = do_request(args, session, payload, ordinal, cid, 'server_restarted_process_cold')
-                if not sample['restore_confirmed_by_ssd_status'] or not sample.get('trace'):
+                sample = do_request(args, session, payload, ordinal, cid, 'server_restarted_process_cold', erase=False)
+                if (not sample['restore_confirmed_by_ssd_status'] or not sample.get('trace') or
+                        sample.get('restore_path') != 'private_empty_single_pass'):
                     raise RuntimeError(f'Restarted process did not restore the unchanged SSD snapshot on repeat {ordinal}')
                 snapshot = sample.get('snapshot_identity') or {}
                 identity = (snapshot.get('file'), snapshot.get('root'),
                             snapshot.get('logical_bytes'), snapshot.get('physical_bytes'))
                 if trace_snapshot_identity is None:
                     trace_snapshot_identity = identity
-                elif identity != trace_snapshot_identity:
-                    raise RuntimeError('Restore diagnostic snapshot identity changed during restart fallback')
+                record['fallback_snapshot_identities'].append(identity)
                 record['samples'].append(sample)
                 stop_owned(session['child'], session['created'], session['guard'])
                 session = None
@@ -610,8 +706,12 @@ def main():
         record['actual_snapshot_physical_bytes'] = physical_sizes
         record['snapshot_matches_769MB_prior_target'] = bool(physical_sizes) and all(x == OLD_TARGET_BYTES for x in physical_sizes)
         record['snapshot_trace_identity'] = trace_snapshot_identity
+        if record.get('fallback_snapshot_identities'):
+            record['fallback_snapshot_identity_stable'] = len(set(
+                tuple(x) for x in record['fallback_snapshot_identities'])) == 1
         record['capture_complete'] = (len(record['samples']) == args.repeats and all(
-            s['restore_confirmed_by_ssd_status'] and s.get('trace') for s in record['samples']))
+            s['restore_confirmed_by_ssd_status'] and s.get('trace') and
+            s.get('restore_path') == 'private_empty_single_pass' for s in record['samples']))
     except Exception as exc:
         record['error_type'] = type(exc).__name__
         record['error'] = str(exc)
@@ -619,10 +719,13 @@ def main():
         if session is not None:
             stop_owned(session['child'], session['created'], session['guard'])
         record['completed_utc'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
-        dump(output / 'restore-stage-result.private.json', record)
+        result_name = ('restore-stage-resume-' + time.strftime('%Y%m%dT%H%M%SZ', time.gmtime()) +
+                       '-' + str(os.getpid()) + '.private.json'
+                       if args.resume_seed else 'restore-stage-result.private.json')
+        dump(output / result_name, record)
     print(json.dumps({'capture_complete': record['capture_complete'], 'samples': len(record['samples']),
                       'fallback': bool(record.get('fallback_reason')),
-                      'result': str(output / 'restore-stage-result.private.json')}), flush=True)
+                      'result': str(output / result_name)}), flush=True)
     return 0 if record['capture_complete'] else 1
 
 

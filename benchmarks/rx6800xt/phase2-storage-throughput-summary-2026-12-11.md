@@ -1,6 +1,6 @@
 # Phase 2 SSD throughput summary
 
-**Owner-accepted Phase 2 closure includes a small-payload percentage waiver. The strict 95% all-size, all-sample gate is not passed or proven. No all-18 pass is claimed.**
+**Phase 2 remains open. Release is on hold. The strict 95% all-size, all-sample throughput gate is not passed; no all-18 pass is claimed.**
 
 ![Phase 2 SSD throughput summary](phase2-storage-throughput-summary-2026-12-11.png)
 
@@ -11,7 +11,7 @@
 | Save | 2765.10, 2705.64, 2769.49 | 2765.10 | 2848.00, 2557.05, 2501.86 | 2848.00 | 97.1% |
 | Restore | 3055.38, 3053.32, 3052.23 | 3053.32 | 3145.75, 2059.91, 3195.58 | 3195.58 | 95.5% |
 
-The native and raw samples use the large framed state (3,214,598,144 physical bytes). The native diagnostic used 2 MiB integrity chunks; it does not measure the production 8 MiB default. Ratios above use the matched raw maximum as the conservative denominator. All three native round trips in this size class passed exact readback; this does not qualify every size and sample under the 95% gate.
+The native and matched raw samples use the large framed state (3,214,598,144 physical bytes). The native diagnostic used 2 MiB integrity chunks; it does not measure the production 8 MiB default. Ratios above use the matched raw maximum as the conservative denominator. These three CPU round trips passed exact readback for this size class only; they do not qualify every size and sample under the 95% gate.
 
 ## Exact 769 MB read-only raw baseline
 
@@ -24,20 +24,24 @@ The native and raw samples use the large framed state (3,214,598,144 physical by
 | Flags | Unbuffered; software-cache bypass |
 | File extents | 44 (complete read-only extent query) |
 
-This read-only finite-duration DiskSpd run targets the exact same 769,048,576-byte snapshot as the historical integrated GPU observation. It is not a single-pass restore measurement, not a save/write denominator, and does not establish disk-cold performance.
+This finite-duration DiskSpd run is read-only. It is not a save/write denominator, single-pass restore measurement, or disk-cold qualification.
 
-## Integrated GPU historical observation
+## Integrated GPU observations (769 MB)
 
-One historical rolling-state pair measured 2599.06 MB/s save and 1410.86 MB/s restore for 769,048,576 physical bytes. The restore recorded 484.87 ms read I/O (808,280,064 bytes read, including 39,231,488 reread bytes), 99.65 ms consumer-copy wall, 21.61 ms deserialize, 1.80 ms setup, 0 ms hash wait, and unrecorded hash CPU time. These stages overlap; do not sum them. `copy_ms` covers the reader consumer callback, including backend tensor-set calls; it is not isolated PCIe transfer time. This was not a repeated matched raw matrix and does not measure the PCIe ceiling or identify a PCIe bottleneck.
+The historical one-pair result was 2599.06 MB/s save and 1410.86 MB/s restore. A separate five-sample pinned restore campaign completed verified READY requests for 769,048,576 physical bytes across five fresh server processes. All restores had the same Merkle content root (594cc9aa7cfac4eae13ef6e8504656ac8d40ddea9c125c71dc8fb5e967992f15) though their blob file paths differed.
 
-## Owner acceptance and limits
+| End-to-end restore | N | Median | Minimum | Maximum |
+| --- | ---: | ---: | ---: | ---: |
+| Pinned 48 MiB staging ring (MB/s) | 5 | **2137.62** | 1930.17 | 2153.46 |
 
-- The owner accepted closure with a small-payload percentage waiver. This is an administrative waiver, not a measured pass.
-- A 2 ms fixed-overhead allowance is illustrative and unverified; no receipt proves a fixed 2 ms overhead.
-- The strict full-size/full-sample 95% matrix remains unpassed. The CPU diagnostic is not loaded-model inference.
-- No sustained SLC/thermal result or PCIe bottleneck attribution is claimed.
-- The isolated 8 MiB HIP host-registration capability probe passed; the 48 MiB runtime pinned path remains in integration without speed qualification.
+All five registered the 48 MiB staging ring; pin-time median was 2.2188 ms. Read-I/O median was 293.2995 ms, consumer-copy median 84.2276 ms, and internal reader-total median 303.0725 ms. The end-to-end restore rate uses the full operation timer; these internal stages overlap and should not be summed. Each restore read 808,280,064 bytes, including 39,231,488 reread bytes.
+
+Each trace ran raw-read and hash-only controls before restore (median 240.03 ms and 241.76 ms); they may have primed file data or metadata. OS page-cache state was uncontrolled. All five reported zero demanded slot-wait events; that does not prove ring starvation. No pin-off matched control was run, so this result does not isolate pinning's causal effect. The read-only DiskSpd rate is not a restore denominator, and no PCIe ceiling or bottleneck is established.
+
+## Phase 2 status
+
+Phase 2 remains open and release is on hold until the required throughput gate is resolved. An earlier small-payload waiver decision has been superseded. No sustained SLC/thermal result or loaded-model inference rate is claimed.
 
 [PNG](phase2-storage-throughput-summary-2026-12-11.png) | [SVG](phase2-storage-throughput-summary-2026-12-11.svg) | [Data and source hashes](phase2-storage-throughput-summary-2026-12-11.json)
 
-Evidence inputs are listed with SHA-256 provenance in the JSON. Native CPU and matched raw rate data are preserved there by run reference; no receipt was edited.
+Evidence inputs are listed with SHA-256 provenance in the JSON; source receipts remain unmodified.

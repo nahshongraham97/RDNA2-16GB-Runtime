@@ -813,7 +813,13 @@ struct stream_reader::impl {
             if(skip_verified_prefetch && verified[size_t(future)])continue;
             if(std::any_of(slots.begin(),slots.end(),[&](const slot&s){return s.busy && s.index==future;}))continue;
             auto available=std::find_if(slots.begin(),slots.end(),[&](const slot&s){return &s!=target && (!s.busy || (s.ready && !s.users && s.index<index));});
-            if(available==slots.end())break;schedule(*available,future);
+            if(available==slots.end()){
+                ++measured.prefetch_no_slot_events;
+                measured.prefetch_busy_at_refusal_max=std::max<uint64_t>(measured.prefetch_busy_at_refusal_max,
+                    std::count_if(slots.begin(),slots.end(),[](const slot&s){return s.busy;}));
+                break;
+            }
+            schedule(*available,future);++measured.prefetch_scheduled_leaves;
         }
         while(!target->ready){check();const auto wait_start=steady::now();changed.wait_for(lock,std::chrono::milliseconds(10));measured.verified_leaf_wait_ms+=std::chrono::duration<double,std::milli>(steady::now()-wait_start).count();++measured.verified_leaf_wait_events;}
         ++target->users;return *target;
@@ -832,6 +838,7 @@ struct stream_reader::impl {
         // Keep one idle slot for it instead of filling the entire ring ahead.
         size_t idle=size_t(std::count_if(slots.begin(),slots.end(),[](const slot&s){return !s.busy;}));
         if(view_begin%expected.chunk_bytes && idle)--idle;
+        if(first<end && !idle)++measured.prime_no_slot_events;
         for(uint64_t index=first;index<end && idle;++index){
             if(std::any_of(slots.begin(),slots.end(),[&](const slot&s){return s.busy && s.index==index;}))continue;
             auto available=std::find_if(slots.begin(),slots.end(),[](const slot&s){return !s.busy;});

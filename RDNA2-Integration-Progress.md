@@ -573,4 +573,14 @@ The owner accepted administrative Phase 2 closure with a small-payload percentag
 
 The historical integrated sample restored **769,048,576 bytes in 545.093 ms (1.41086 GB/s)**. Its read span was 484.874 ms; overlapping callback durations cannot reconstruct a critical path. A new Microsoft-signed DiskSpd 2.3 read-only test of that exact immutable snapshot used 1 MiB requests, queue depth 8, one thread and unbuffered I/O: five 3-second runs measured **2.65430 / 2.66898 / 2.67822 / 2.67527 / 2.68031 GB/s**, median **2.67527 GB/s**. This is a repeated steady-transfer ceiling, not a finite single-pass restore or a demonstrated disk-cold measurement. A read-only retrieval-pointer query found **44 extents**; fragmentation is recorded, not assigned causality.
 
-Bounded HIP staging registration compiled successfully. The next exact-build test instruments read/hash/consumer intervals and slot waits, and separates raw-read, hash-only and full verified GPU restore. Integrity checks, durable flush, the shared 192 MiB budget, model settings and the installed application remain unchanged. No throughput improvement is claimed before that test completes.
+Bounded HIP staging registration compiled successfully. The exact-build test instruments read/hash/consumer intervals and slot waits, and separates raw-read, hash-only and full verified GPU restore. Integrity checks, durable flush, the shared 192 MiB budget, model settings and the installed application remain unchanged. No throughput improvement is claimed before that test completes.
+
+### Owner amendment: remaining integrated restore tuning moves to Phase 5
+
+After the bounded restore experiment, any unresolved integrated-throughput gap is deferred to **Phase 5**, per the owner's December 11 instruction. This does not turn a failed or unmeasured 95% comparison into a pass. Publish the completed work with its measured limitations; do not add another optimization cycle before release. The installed launcher, presets and app cache remain untouched.
+
+Phase 5 includes checking LLVM AMDGPU memcpy/memmove loop lowering for gfx1030 and determining whether the shipped Clang 24 already includes the relevant patch. The owner's cited global-memory and scratch-memory microbenchmark gains are research leads, not measurements of this fork. CPU staging copies and GPU-device copies must be profiled separately before attributing any benefit or applying a duplicate compiler patch.
+
+### Latest owner instruction: Phase 2 evidence remains blocking
+
+The owner superseded the earlier Phase 5 deferral: keep integrated restore optimization in Part 2, require exact build hashes, at least five repeats with median/minimum, the exact-size raw ceiling, and separated read/hash/copy evidence before publishing. Do not infer PCIe contention from an SSD Gen3 link; no physical ceiling is established. The release acceptance receipt is now pending. Existing telemetry recorded zero demanded free-slot waits on the first restore, which does not rule out skipped prefetch opportunities. The same ad602 build and saved seed are being reused for five fresh-process restores without repeating cold prefill.

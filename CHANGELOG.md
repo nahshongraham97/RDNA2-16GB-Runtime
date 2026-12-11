@@ -2,6 +2,13 @@
 
 ## RDNA2 Windows HIP runtime v0.2.3 - Qwen4 support and decode optimizations
 
+- Added per-volume SSD calibration, bounded IOCP streaming, parallel CNG chunk
+  integrity, transactional restoration, and bounded HIP staging registration.
+  Current integrated restore: 769 MB in 419.8 ms (1.83 GB/s), one diagnostic
+  observation. Remaining 95% throughput tuning stays in Phase 2; release is on hold.
+  The native release is clean source ad602d957, build 14415; installed apps,
+  launchers, presets and caches are unchanged.
+
 - Updated the llama.cpp upstream pin to `d521ac526c4ab4e6669b1ef66a8903282e026e21`
   and rebuilt with the TheRock ROCm 10.2.0 toolchain and Clang 24 for gfx1030.
   Integrated all 14 Navi 21 patches with upstream compatibility and kernel

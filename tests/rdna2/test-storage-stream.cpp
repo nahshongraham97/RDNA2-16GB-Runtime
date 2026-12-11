@@ -297,6 +297,19 @@ int main(int argc,char**argv){try{
     }
 #endif
     const uint64_t bytes=64ull*1024*1024+97;const auto path=root/"ring.bin";const auto result=save(root,path,bytes,false);
+    {
+        stream_options probe;probe.cache_root=root.u8string();probe.maximum_logical_bytes=bytes;
+        auto reader=stream_reader::open(path.u8string(),result,probe);
+        // Ready future leaves can deny lookahead without any demanded free-slot
+        // wait. Count that distinction before changing the ring geometry.
+        reader->prefetch_view_begin(6*result.chunk_bytes,bytes);
+        reader->visit_verified_sequential(0,13,0,bytes,[](uint64_t at,const unsigned char *data,size_t n){
+            CHECK(at==0 && n==13);for(size_t i=0;i<n;++i)CHECK(data[i]==pattern(i));
+        });
+        reader->cancel_and_drain();const auto m=reader->metrics();
+        CHECK(m.slot_wait_events==0 && m.prefetch_no_slot_events>0);
+        CHECK(m.prefetch_busy_at_refusal_max==6);
+    }
     stream_options o;o.cache_root=root.u8string();o.maximum_logical_bytes=bytes;
 #ifdef _WIN32
     // Two opens of the same immutable generation must report actual buffered

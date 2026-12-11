@@ -1,14 +1,14 @@
 {
   "schema": 1,
   "release": "v0.2.3-HIP-Runtime",
-  "scope": "Existing compiled native baseline; final packaging and qualification receipts are independent.",
+  "scope": "Actual final native release build; workload baseline and storage diagnostics retain separate provenance.",
   "source": {
     "repository": "https://github.com/nahshongraham97/RDNA2-AgenticMemory.cpp",
-    "compiled_source_snapshot": "0745953c36a14e646d4e44d7d7ea1525d3946dfd",
-    "embedded_build_commit": "5bbd49641fe8ae699e31c1e1e419e0bf956fa05f",
-    "embedded_build_identifier": "5bbd49641-dirty",
-    "embedded_build_dirty": true,
-    "embedded_build_number": 14401,
+    "compiled_source_snapshot": "ad602d9574512f78dde1e3ca418db0ec0d427bbe",
+    "embedded_build_commit": "ad602d9574512f78dde1e3ca418db0ec0d427bbe",
+    "embedded_build_identifier": "ad602d957",
+    "embedded_build_dirty": false,
+    "embedded_build_number": 14415,
     "native_version": "1.1.1",
     "packaging_source_commit": null,
     "packaging_commit_scope": "Final package manifests record their own committed packaging source.",
@@ -92,19 +92,19 @@
       },
       "CMAKE_C_COMPILER": {
         "type": "STRING",
-        "value": "${SDK_ROOT}/lib/llvm/bin/clang.exe"
+        "value": "D:/Codex/work/RDNA2-16GB-Runtime/toolchain/rocm-10.2.0-gfx103x/lib/llvm/bin/clang.exe"
       },
       "CMAKE_CXX_COMPILER": {
         "type": "STRING",
-        "value": "${SDK_ROOT}/lib/llvm/bin/clang++.exe"
+        "value": "D:/Codex/work/RDNA2-16GB-Runtime/toolchain/rocm-10.2.0-gfx103x/lib/llvm/bin/clang++.exe"
       },
       "CMAKE_C_FLAGS": {
         "type": "STRING",
-        "value": "--rocm-path=${SDK_ROOT} --rocm-device-lib-path=${SDK_ROOT}/lib/llvm/amdgcn/bitcode"
+        "value": "--rocm-path=D:/Codex/work/RDNA2-16GB-Runtime/toolchain/rocm-10.2.0-gfx103x --rocm-device-lib-path=D:/Codex/work/RDNA2-16GB-Runtime/toolchain/rocm-10.2.0-gfx103x/lib/llvm/amdgcn/bitcode"
       },
       "CMAKE_CXX_FLAGS": {
         "type": "STRING",
-        "value": "--rocm-path=${SDK_ROOT} --rocm-device-lib-path=${SDK_ROOT}/lib/llvm/amdgcn/bitcode"
+        "value": "--rocm-path=D:/Codex/work/RDNA2-16GB-Runtime/toolchain/rocm-10.2.0-gfx103x --rocm-device-lib-path=D:/Codex/work/RDNA2-16GB-Runtime/toolchain/rocm-10.2.0-gfx103x/lib/llvm/amdgcn/bitcode"
       },
       "CMAKE_C_FLAGS_RELEASE": {
         "type": "STRING",
@@ -116,19 +116,19 @@
       },
       "CMAKE_PREFIX_PATH": {
         "type": "UNINITIALIZED",
-        "value": "${SDK_ROOT}"
+        "value": "D:/Codex/work/RDNA2-16GB-Runtime/toolchain/rocm-10.2.0-gfx103x"
       },
       "hip_DIR": {
         "type": "UNINITIALIZED",
-        "value": "${SDK_ROOT}/lib/cmake/hip"
+        "value": "D:/Codex/work/RDNA2-16GB-Runtime/toolchain/rocm-10.2.0-gfx103x/lib/cmake/hip"
       },
       "hipblas_DIR": {
         "type": "PATH",
-        "value": "${SDK_ROOT}/lib/cmake/hipblas"
+        "value": "D:/Codex/work/RDNA2-16GB-Runtime/toolchain/rocm-10.2.0-gfx103x/lib/cmake/hipblas"
       },
       "rocblas_DIR": {
         "type": "PATH",
-        "value": "${SDK_ROOT}/lib/cmake/rocblas"
+        "value": "D:/Codex/work/RDNA2-16GB-Runtime/toolchain/rocm-10.2.0-gfx103x/lib/cmake/rocblas"
       },
       "GPU_BUILD_TARGETS": {
         "type": "STRING",
@@ -208,7 +208,7 @@
       },
       "GGML_OPENMP": {
         "type": "BOOL",
-        "value": "ON"
+        "value": "OFF"
       },
       "GGML_OPENMP_FETCH": {
         "type": "BOOL",
@@ -288,7 +288,7 @@
       },
       "CMAKE_MAKE_PROGRAM": {
         "type": "FILEPATH",
-        "value": "${NINJA_EXE}"
+        "value": "C:/PROGRA~2/MICROS~3/2022/BUILDT~1/Common7/IDE/COMMON~1/MICROS~1/CMake/Ninja/ninja.exe"
       }
     },
     "argument_vector_template": [
@@ -377,58 +377,69 @@
       "f8_e4m3-f8_e4m3"
     ],
     "all_flash_attention_quant_pairs": false,
-    "openmp_requested": true,
+    "openmp_requested": false,
     "openmp_enabled": false,
     "openssl_requested": true,
     "openssl_include_found": false,
     "openssl_support_definition_present": false,
-    "basis": "Existing cache and generated build.ninja compile options/definitions; no configure/build/test rerun."
+    "basis": "Final Release CMake cache, generated build-info.cpp, native compile/link logs and eleven SHA-256 artifact hashes; Windows HIP gfx1030.",
+    "storage_staging_registration": "HIP-only bounded storage ring; never whole-model host pinning; shared 192 MiB workspace accounting."
   },
   "runtime_baseline_artifacts": [
     {
-      "path": "bin/llama.dll",
-      "bytes": 5771264,
-      "sha256": "a2ae371365950fab0f09801f32d0358bbe9c28c9c2b3fdee822b32addff88880"
-    },
-    {
-      "path": "bin/ggml.dll",
-      "bytes": 79872,
-      "sha256": "877712ff6c26ef7cb6e8392913414cf062664fba8b3031544b465a29db85e5a1"
-    },
-    {
-      "path": "bin/ggml-base.dll",
-      "bytes": 924160,
-      "sha256": "1c2746c1e4c67172c5635dbfafa79f8b5dcf2a06cd7b9bfd117b37f4256be45a"
-    },
-    {
-      "path": "bin/ggml-cpu.dll",
-      "bytes": 2008576,
-      "sha256": "8873a44feb8d47b0ff5073c293cf336630d8d80811b4ce097eeca86d50c4b87a"
-    },
-    {
-      "path": "bin/ggml-hip.dll",
-      "bytes": 105215488,
-      "sha256": "8b1f913d278c3926ac9c7223d54b2a242d219254463cb5d15e409cfe2146c2b5"
+      "path": "bin/llama-server.exe",
+      "bytes": 9728,
+      "sha256": "0b244cc18a96077840d7adfef5a02cc75da5080aeb8a2fd6ac60b1e09fbdfbfa"
     },
     {
       "path": "bin/llama-server-impl.dll",
-      "bytes": 10703872,
-      "sha256": "510cc50122b60c4d36c2f974b369069d4496599c2018575be0212674ef7ac8fd"
-    },
-    {
-      "path": "bin/llama-server.exe",
-      "bytes": 9728,
-      "sha256": "e56264866bb5756d0d26122215cbbd06fcde55c377c8ec2c326eaaf063c07195"
+      "bytes": 11154944,
+      "sha256": "6795b6c6741e2f5dd9a6d7b279fdeab3784f34eb24de6bab8c909d21e1a7de0f"
     },
     {
       "path": "bin/llama-cli.exe",
       "bytes": 9728,
-      "sha256": "17c9f46882777c3bde75b2ad1fa7bd788470d1d59c9ab3edf4a6cdea35a47f10"
+      "sha256": "7304401f820c20b643579df246ac789adc61235125eba9b01ab0ba5b80b43a78"
     },
     {
-      "path": "bin/llama-bench.exe",
-      "bytes": 9728,
-      "sha256": "fd898ff6c0c5db6b2809ef1792191475d61e364ff9f449ed2091a6f73602bdb7"
+      "path": "bin/llama-cli-impl.dll",
+      "bytes": 1316864,
+      "sha256": "32ac04f16a8adc4b827264a3a151ea145b7828f9d1cb8186a9a493ac3f310212"
+    },
+    {
+      "path": "bin/llama-common.dll",
+      "bytes": 6754304,
+      "sha256": "2317d05ea91a046f9d106a6164775e11ae8767c2b515bfba77c52654ce437e9d"
+    },
+    {
+      "path": "bin/llama.dll",
+      "bytes": 6114304,
+      "sha256": "b51666a81d4fe07d0297f5c84a64f1f28e5b32e745794c881c498328c591072c"
+    },
+    {
+      "path": "bin/mtmd.dll",
+      "bytes": 3129344,
+      "sha256": "f0401e5e7c4e424f55d6c9375315947a0d741496e9e61d83fc7965c661e2fe25"
+    },
+    {
+      "path": "bin/ggml.dll",
+      "bytes": 79872,
+      "sha256": "effb11ed26cce165ead4870296188a788c89860a2d784609dd45707a71ea2d73"
+    },
+    {
+      "path": "bin/ggml-base.dll",
+      "bytes": 924160,
+      "sha256": "83080d52c45c5dea341b35e2d39ff11593f828401f8eeb2661be74f27915e1f9"
+    },
+    {
+      "path": "bin/ggml-cpu.dll",
+      "bytes": 2008576,
+      "sha256": "426060009c37b3c415a35c1b968440d7c62d9aa46c8c93d226aaba3851d14285"
+    },
+    {
+      "path": "bin/ggml-hip.dll",
+      "bytes": 105215488,
+      "sha256": "ad2a95072424e2d7c0030e5e2df342dbdea1d4751f8440800fbcb8567bec920d"
     }
   ],
   "portable_dependency_closure": "The complete package additionally records implementation/common/projector DLLs and matching ROCm runtime/kernel data in package-manifest.json.",
@@ -438,5 +449,11 @@
     },
     "scope": "Portable package only; installed settings and saved presets unchanged."
   },
-  "reproduction_limits": "GGML_NATIVE is recorded exactly; CPU-native tuning depends on build host. Host toolchain state and dirty embedded identity prevent a claim of independently reproduced byte-identical artifacts."
+  "reproduction_limits": "Source, embedded version, compiler distribution and packaged dependency hashes are pinned. An independently reproduced byte-identical rebuild is not claimed; CPU-native tuning and provisioned UI assets are recorded with the build.",
+  "release_gate": {
+    "status": "pending",
+    "strict_storage_gate_passed": false,
+    "remaining_integrated_restore_tuning": "Phase 2.6; no unproven hardware ceiling or Phase 5 deferral",
+    "second_drive_type": "Unavailable; no purchase required"
+  }
 }
