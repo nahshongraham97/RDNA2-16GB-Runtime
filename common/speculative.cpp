@@ -17,6 +17,7 @@
 #include <cstring>
 #include <fstream>
 #include <iomanip>
+#include <limits>
 #include <map>
 #include <random>
 #include <cinttypes>
@@ -2869,6 +2870,7 @@ struct common_speculative_impl_ngram_map_k : public common_speculative_impl {
 };
 
 struct common_speculative_impl_ngram_mod : public common_speculative_impl {
+    static constexpr size_t table_entries = 4*1024*1024;
     common_params_speculative_ngram_mod params;
 
     // shared across all sequences
@@ -2893,10 +2895,15 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
     common_speculative_impl_ngram_mod(
             const common_params_speculative & params,
             uint32_t n_seq)
-        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_NGRAM_MOD, n_seq, params.ngram_mod.n_max)
-        , params(params.ngram_mod)
-        , mod(params.ngram_mod.n_match, 4*1024*1024)
-        , verbose(std::getenv("LLAMA_TRACE") != nullptr) {
+        : common_speculative_impl_ngram_mod(params.ngram_mod, n_seq, std::getenv("LLAMA_TRACE") != nullptr) {}
+
+    common_speculative_impl_ngram_mod(
+            const common_params_speculative_ngram_mod & params,
+            uint32_t n_seq, bool verbose)
+        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_NGRAM_MOD, n_seq, params.n_max)
+        , params(params)
+        , mod(params.n_match, table_entries)
+        , verbose(verbose) {
         static_assert(sizeof(llama_token) == sizeof(common_ngram_mod::entry_t));
 
         SPC_TRC("%s", "adding speculative implementation 'ngram-mod'\n");
@@ -4303,6 +4310,82 @@ struct common_speculative_state_restore_plan {
     std::vector<uint8_t> payload;
     bool clear_all = false;
 };
+
+namespace {
+// One allocation's conservative allocator/alignment allowance for the pinned
+// CRT containers, in addition to its actual requested element bytes.
+constexpr size_t spec_allocation_pad = 32;
+constexpr size_t spec_envelope_bytes = sizeof(uint32_t)*3 + sizeof(llama_seq_id) + sizeof(uint64_t)*2;
+bool spec_workspace_add(size_t &total,size_t count,size_t unit=1) {
+    if (unit && count > (std::numeric_limits<size_t>::max()-total)/unit) { return false; }
+    total += count*unit;return true;
+}
+}
+
+bool common_speculative_state_workspace_query(const common_speculative * spec,
+        llama_seq_id seq_id,common_speculative_state_workspace & out) {
+    out = {};
+    if (!spec) { return true; }
+    if (spec->impls.size()!=1 || seq_id<0) { return false; }
+    const auto &base=*spec->impls.front();
+    if (uint32_t(seq_id)>=base.n_seq) { return false; }
+    if (base.type==COMMON_SPECULATIVE_TYPE_DRAFT_MTP) {
+        const auto &mtp=static_cast<const common_speculative_impl_draft_mtp&>(base);
+        if (mtp.n_embd<=0 || size_t(seq_id)>=mtp.pending_h.size() || mtp.pending_h[size_t(seq_id)].size()!=size_t(mtp.n_embd)) { return false; }
+        size_t payload=sizeof(uint32_t)*3;
+        if (!spec_workspace_add(payload,size_t(mtp.n_embd),sizeof(float))) { return false; }
+        out.serialized_bytes=spec_envelope_bytes;
+        if (!spec_workspace_add(out.serialized_bytes,payload)) { return false; }
+        out.export_output_bytes=out.serialized_bytes;
+        out.export_scratch_bytes=payload;
+        return spec_workspace_add(out.export_output_bytes,spec_allocation_pad) &&
+            spec_workspace_add(out.export_scratch_bytes,spec_allocation_pad);
+    }
+    if (base.type!=COMMON_SPECULATIVE_TYPE_NGRAM_MOD) { return false; }
+    const auto &ngram=static_cast<const common_speculative_impl_ngram_mod&>(base);
+    if (ngram.mod.size()!=common_speculative_impl_ngram_mod::table_entries ||
+            spec->dparams.size()!=base.n_seq || spec->impl_last.size()!=base.n_seq) { return false; }
+    size_t bytes=sizeof(common_speculative)+sizeof(common_speculative_impl_ngram_mod);
+    if (!spec_workspace_add(bytes,common_speculative_impl_ngram_mod::table_entries,sizeof(common_ngram_mod::entry_t)) ||
+        !spec_workspace_add(bytes,base.n_seq,sizeof(common_speculative_impl_ngram_mod::seq_info)) ||
+        !spec_workspace_add(bytes,base.n_seq,sizeof(common_speculative_draft_params)) ||
+        !spec_workspace_add(bytes,base.n_seq,sizeof(common_speculative_impl*)) ||
+        !spec_workspace_add(bytes,1,sizeof(std::unique_ptr<common_speculative_impl>)) ||
+        !spec_workspace_add(bytes,spec->synth_probs.size(),sizeof(double)) ||
+        !spec_workspace_add(bytes,8,spec_allocation_pad)) { return false; }
+    out.ngram_rebuild_bytes=bytes;return true;
+}
+
+bool common_speculative_state_prepare_workspace_query(const common_speculative * spec,
+        llama_seq_id seq_id,const uint8_t *data,size_t size,size_t &bytes) {
+    bytes=0;common_speculative_state_workspace supported;
+    if (!common_speculative_state_workspace_query(spec,seq_id,supported)) { return false; }
+    bytes=sizeof(common_speculative_state_restore_plan)+spec_allocation_pad;
+    if (!size) { return true; }
+    if (!spec || !supported.serialized_bytes || size!=supported.serialized_bytes) { bytes=0;return false; }
+    common_speculative_state_view view;
+    if (!common_speculative_parse_state(seq_id,data,size,view) ||
+        view.type!=uint32_t(spec->impls.front()->type) ||
+        !spec_workspace_add(bytes,view.payload_size) || !spec_workspace_add(bytes,spec_allocation_pad)) { bytes=0;return false; }
+    return true;
+}
+
+common_speculative * common_speculative_ngram_rebuild_init(const common_speculative * source) {
+    common_speculative_state_workspace bounds;
+    if (!common_speculative_state_workspace_query(source,0,bounds) || !bounds.ngram_rebuild_bytes) { return nullptr; }
+    try {
+        const auto &original=static_cast<const common_speculative_impl_ngram_mod&>(*source->impls.front());
+        auto result=std::make_unique<common_speculative>();
+        result->dparams.resize(original.n_seq);
+        result->impl_last.resize(original.n_seq,nullptr);
+        result->synth_probs=source->synth_probs;
+        result->impls.reserve(1);
+        auto impl=std::make_unique<common_speculative_impl_ngram_mod>(original.params,original.n_seq,original.verbose);
+        impl->n_max=original.n_max;
+        result->impls.push_back(std::move(impl));
+        return result.release();
+    } catch (const std::bad_alloc &) { return nullptr; }
+}
 
 common_speculative_state_restore_plan * common_speculative_prepare_state(
         common_speculative * spec,

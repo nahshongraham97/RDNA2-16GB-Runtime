@@ -1,3 +1,7 @@
+#include "llama-memory-export.h"
+
+#include "llama-memory-restore.h"
+
 #include "llama-memory-recurrent.h"
 
 #include "ggml-backend.h"
@@ -939,11 +943,32 @@ size_t llama_memory_recurrent::size_p_bytes() const {
     return size_p_bytes;
 }
 
+bool llama_memory_recurrent::state_restore_can_write_empty() const {
+    if (used != 0) { return false; }
+    for (const auto & cell : cells) {
+        if (!cell.seq_id.empty() || cell.pos >= 0 || cell.src >= 0 || cell.tail >= 0 ||
+                cell.rs_max || cell.rs_pend || cell.rs_rep) {
+            return false;
+        }
+    }
+    for (uint32_t index : rs_idx) { if (index != 0) { return false; } }
+    // src0/rs_z are inputs of the previous graph. With no published cell or
+    // pending replay they are not live references; find_slot regenerates them.
+    return true;
+}
+
 void llama_memory_recurrent::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     GGML_UNUSED(flags);
 
+    size_t selected = 0;
+    for (const auto & cell : cells) {
+        if ((seq_id == -1 && !cell.is_empty()) || cell.has_seq_id(seq_id)) { ++selected; }
+    }
+    llama_restore_metadata_size ranges; ranges.add(selected, 2*sizeof(std::pair<uint32_t,uint32_t>)); ranges.add(64);
+    auto export_workspace = llama_export_workspace(ranges);
     std::vector<std::pair<uint32_t, uint32_t>> cell_ranges; // ranges, from inclusive, to exclusive
     std::vector<std::pair<uint32_t, uint32_t>> cell_ranges_data; // logical source row ranges
+    cell_ranges.reserve(selected); cell_ranges_data.reserve(selected);
     uint32_t cell_count = 0;
 
     // Count the number of cells with the specified seq_id
@@ -1032,47 +1057,37 @@ void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_i
     }
     cell_count &= ~LLAMA_RS_STATE_REPLAY;
 
-    const uint32_t old_head = head;
-    const uint32_t old_used = used;
+    llama_restore_metadata_size budget; budget.add(512);
+    budget.vector(cells); budget.vector(rs_idx);
+    for (const auto & cell : cells) { budget.tree_nodes(cell.seq_id.size() + 1); }
+    io.reserve_metadata(budget.bytes);
+    const uint32_t old_head = head, old_used = used;
     const int32_t old_rs_z = rs_z;
     auto old_cells = cells;
     auto old_rs_idx = rs_idx;
-
+    auto restore_original = [&]() noexcept {
+        head = old_head; used = old_used; rs_z = old_rs_z;
+        cells.swap(old_cells); rs_idx.swap(old_rs_idx);
+    };
     bool res = false;
+    uint32_t restore_head = 0, new_head = 0, new_used = 0;
+    int32_t new_rs_z = -1;
+    std::vector<mem_cell> new_cells;
+    std::vector<uint32_t> new_rs_idx;
     try {
         res = state_read_meta(io, cell_count, seq_id);
+        if (res && n_rs_seq != 0) {
+            if (seq_id == -1) { std::fill(rs_idx.begin(), rs_idx.end(), 0); }
+            else { set_rs_idx(seq_id, 0); }
+        }
+        restore_head = head; new_head = head; new_used = used; new_rs_z = rs_z;
+        // Take ownership of parsed maps instead of cloning them again.
+        new_cells.swap(cells); new_rs_idx.swap(rs_idx);
     } catch (...) {
-        head = old_head;
-        used = old_used;
-        rs_z = old_rs_z;
-        cells = std::move(old_cells);
-        rs_idx = std::move(old_rs_idx);
+        restore_original();
         throw;
     }
-
-    if (res && n_rs_seq != 0) {
-        if (seq_id == -1) {
-            std::fill(rs_idx.begin(), rs_idx.end(), 0);
-        } else {
-            set_rs_idx(seq_id, 0);
-        }
-    }
-
-    const uint32_t restore_head = head;
-    const uint32_t new_head = head;
-    const uint32_t new_used = used;
-    const int32_t new_rs_z = rs_z;
-    auto new_cells = cells;
-    auto new_rs_idx = rs_idx;
-
-    // Parsing and destination selection must not mutate the live cache. The
-    // host/device IO implementations already stage tensor writes, so stage the
-    // matching recurrent metadata on the same commit boundary.
-    head = old_head;
-    used = old_used;
-    rs_z = old_rs_z;
-    cells = std::move(old_cells);
-    rs_idx = std::move(old_rs_idx);
+    restore_original();
 
     try {
         res = res && state_read_data(io, cell_count, restore_head);
@@ -1089,12 +1104,12 @@ void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_i
                   new_used,
                   new_rs_z,
                   new_cells = std::move(new_cells),
-                  new_rs_idx = std::move(new_rs_idx)]() mutable {
+                  new_rs_idx = std::move(new_rs_idx)]() mutable noexcept {
         head = new_head;
         used = new_used;
         rs_z = new_rs_z;
-        cells = std::move(new_cells);
-        rs_idx = std::move(new_rs_idx);
+        cells.swap(new_cells);
+        rs_idx.swap(new_rs_idx);
     });
 }
 
@@ -1246,6 +1261,9 @@ bool llama_memory_recurrent::state_read_meta(llama_io_read_i & io, uint32_t cell
             return true;
         }
 
+        llama_restore_metadata_size incoming;
+        incoming.add(cell_count, 512 + size_t(hparams.n_pos_per_embd())*sizeof(llama_pos));
+        io.reserve_metadata(incoming.bytes);
         llama_batch_allocr balloc(hparams.n_pos_per_embd());
 
         llama_ubatch ubatch = balloc.ubatch_reserve(cell_count, 1);
@@ -1305,6 +1323,9 @@ bool llama_memory_recurrent::state_read_meta(llama_io_read_i & io, uint32_t cell
         // here would make prepare destructive before commit.
         clear(false);
 
+        llama_restore_metadata_size incoming;
+        incoming.add(cell_count, size_t(n_seq_max + 1)*64);
+        io.reserve_metadata(incoming.bytes);
         for (uint32_t i = 0; i < cell_count; ++i) {
             auto & cell = cells[i];
 
@@ -1314,6 +1335,7 @@ bool llama_memory_recurrent::state_read_meta(llama_io_read_i & io, uint32_t cell
             io.read(&pos,      sizeof(pos));
             io.read(&n_seq_id, sizeof(n_seq_id));
 
+            if (n_seq_id > n_seq_max) { return false; }
             cell.pos = pos;
 
             for (uint32_t j = 0; j < n_seq_id; ++j) {

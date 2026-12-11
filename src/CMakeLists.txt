@@ -22,6 +22,11 @@ set(LLAMA_CORE_SOURCES
     llama-impl.cpp
     llama-io.cpp
     llama-storage.cpp
+    llama-storage-stream.cpp
+    llama-storage-status.cpp
+    llama-storage-integrity.cpp
+    llama-storage-standalone.cpp
+    llama-storage-file.cpp
     llama-kvarn.cpp
     llama-kv-cache-tail.cpp
     llama-kv-tail-request.cpp

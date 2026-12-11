@@ -284,6 +284,11 @@ bool llama_memory_hybrid_iswa::state_seq_can_restore(
            mem_recr->state_seq_can_restore(seq_id, flags);
 }
 
+bool llama_memory_hybrid_iswa::state_restore_can_write_empty() const {
+    return mem_attn && mem_recr && mem_attn->state_restore_can_write_empty() &&
+        mem_recr->state_restore_can_write_empty();
+}
+
 void llama_memory_hybrid_iswa::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     const bool include_attn = (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == 0 ||
                               mem_attn->requires_state_for_partial_restore();

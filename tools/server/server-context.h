@@ -89,6 +89,10 @@ struct server_context {
     // not thread-safe, should only be used from the main thread
     server_context_meta get_meta() const;
 
+    // Thread-safe storage telemetry only; does not access a live model/context.
+    // Available during sleep. Transfers describe the last observed model.
+    json get_storage_status() const;
+
     // note: must be set before load_model() is called
     void set_state_callback(server_state_callback_t callback);
 

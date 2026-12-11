@@ -256,6 +256,29 @@ public:
     std::vector<char> serialize() const;
     static server_tokens deserialize(const llama_tokens & packed, bool has_mtmd);
 
+    // SSD-only admission plans. Queries do not serialize/deserialize payloads.
+    // The 16MiB limit applies ONLY to these storage helpers, not ordinary APIs.
+    struct storage_accounting {
+        size_t serialized_bytes = 0;
+        size_t packed_bytes = 0;
+        size_t packed_allocation_bytes = 0;
+        size_t serialize_peak_bytes = 0;       // serializer + packed copy overlap
+        size_t decoded_retained_bytes = 0;
+        size_t decode_peak_bytes = 0;          // INCLUDES caller packed allocation
+        size_t decode_additional_peak_bytes = 0;
+        size_t token_count = 0;
+        size_t media_count = 0;
+        size_t maximum_media_bytes = 0;
+        size_t hash_scratch_peak_bytes = 0;
+    };
+    static constexpr size_t storage_envelope_limit = 16ull * 1024 * 1024;
+    bool query_storage_accounting(storage_accounting & out, size_t limit = storage_envelope_limit) const noexcept;
+    static bool query_deserialize_accounting(const char * packed, size_t bytes, bool has_mtmd,
+        storage_accounting & out, size_t limit = storage_envelope_limit) noexcept;
+    // Byte-identical to ordinary serialize(), exact-sized allocation and direct
+    // MTMD output. Caller reserves serialize_peak_bytes BEFORE calling this.
+    std::vector<char> serialize_bounded(size_t limit = storage_envelope_limit) const;
+
     // for compatibility with speculative decoding
     void set_token(llama_pos pos, llama_token id);
 

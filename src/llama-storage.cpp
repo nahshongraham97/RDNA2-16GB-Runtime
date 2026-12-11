@@ -1,4 +1,5 @@
 #include "llama-storage.h"
+#include "llama-storage-workspace.h"
 
 #include <algorithm>
 #include <atomic>
@@ -28,6 +29,8 @@ namespace {
 constexpr uint64_t mib = 1024ull * 1024;
 constexpr uint64_t workspace_limit = 32 * mib;
 constexpr uint64_t sample_bytes = 8 * mib;
+constexpr uint64_t write_sample_bytes = 64 * mib;
+constexpr uint64_t read_sample_bytes = 32 * mib;
 constexpr uint64_t physical_floor = 512 * mib;
 constexpr uint64_t resident_ceiling = 14000000000ull;
 constexpr uint64_t disk_floor = 20000000000ull;
@@ -144,15 +147,18 @@ bool facts(const char * directory, llama_storage_profile & p, std::wstring & fol
     DWORD count = GetFullPathNameW(folder.c_str(), (DWORD) full.size(), full.data(), nullptr);
     if (count == 0 || count >= full.size()) { error = "cannot resolve cache directory"; return false; }
     folder.assign(full.data());
+    if(folder.size()>=7 && folder.compare(0,4,L"\\\\?\\")==0 && folder[5]==L':')folder.erase(0,4);
     // Pin every ancestor without DELETE sharing. Reject reparse points rather
     // than trusting lexical drive-letter paths; all subsequent file names use
     // the final volume-GUID path while these handles remain alive.
-    if (folder.size() < 3 || folder[1] != L':' || (folder[2] != L'\\' && folder[2] != L'/')) {
+    size_t root_length=folder.size()>=3 && folder[1]==L':' && (folder[2]==L'\\' || folder[2]==L'/')?3:0;
+    if(!root_length && folder.size()>12 && CompareStringOrdinal(folder.data(),11,L"\\\\?\\Volume{",11,TRUE)==CSTR_EQUAL){const auto close=folder.find(L"}\\");if(close!=std::wstring::npos)root_length=close+2;}
+    if (!root_length || root_length>folder.size()) {
         error = "absolute local cache directory required"; return false;
     }
     std::replace(folder.begin(), folder.end(), L'/', L'\\');
-    while (folder.size() > 3 && folder.back() == L'\\') { folder.pop_back(); }
-    for (size_t end = 3;;) {
+    while (folder.size() > 3 && folder.back() == L'\\' && folder[folder.size()-2]!=L'}') { folder.pop_back(); }
+    for (size_t end = root_length;;) {
         const auto path = folder.substr(0, end);
         auto pin = std::make_unique<handle>(CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
                     FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
@@ -164,7 +170,7 @@ bool facts(const char * directory, llama_storage_profile & p, std::wstring & fol
         }
         pins.push_back(std::move(pin));
         if (end == folder.size()) { break; }
-        const auto next = folder.find(L'\\', end + (end == 3 ? 0 : 1));
+        const auto next = folder.find(L'\\', end + (end == root_length ? 0 : 1));
         end = next == std::wstring::npos ? folder.size() : next;
     }
     if (!final_name(pins.back()->value, folder)) { error = "cannot identify pinned cache directory"; return false; }
@@ -303,8 +309,8 @@ bool load_profile(const std::wstring & filename, const std::wstring & folder, ll
         (p.alignment_bytes & (p.alignment_bytes-1)) || p.free_bytes>p.capacity_bytes || !p.capacity_bytes ||
         !tuning_valid(p.read, p.alignment_bytes) || !tuning_valid(p.write, p.alignment_bytes) ||
         p.workspace_bytes > workspace_limit || p.workspace_bytes<uint64_t(p.read.block_bytes)*p.read.queue_depth ||
-        p.workspace_bytes<uint64_t(p.write.block_bytes)*p.write.queue_depth || p.calibration_bytes>512*mib || !std::isfinite(p.calibration_ms) ||
-        p.calibration_ms <= 0 || p.candidates_completed == 0 || p.candidates_completed > 18 ||
+        p.workspace_bytes<uint64_t(p.write.block_bytes)*p.write.queue_depth || p.calibration_bytes>5*1024*mib || !std::isfinite(p.calibration_ms) ||
+        p.calibration_ms <= 0 || p.candidates_completed == 0 || p.candidates_completed > 64 ||
         !std::isfinite(p.last_transfer_ms) || p.last_transfer_ms<0 || p.last_transfer_direction>1 ||
         p.last_transfer_succeeded>1 || p.recalibration_pending>2 || !p.profile_revision || p.profile_revision>0x10000000000000ull || !p.calibrated_unix_seconds || p.calibrated_unix_seconds>unix_seconds()+60) { return false; }
     if(!std::isfinite(p.unbuffered_read_reference_bps) || p.unbuffered_read_reference_bps<=0 || p.unbuffered_read_reference_bps>1e12 ||
@@ -421,10 +427,10 @@ bool interrupted(llama_storage_abort_callback cb, void * data, clock_type::time_
 
 // All pending requests are drained before handle/event/buffer destruction, even
 // on cancellation. Windows storage-driver cancellation latency is not bounded.
-bool transfer(HANDLE file, HANDLE port, unsigned char * memory, uint32_t block, uint32_t depth, bool write,
+bool transfer(HANDLE file, HANDLE port, unsigned char * memory, uint32_t block, uint32_t depth, bool write,uint64_t sample_size,
         llama_storage_abort_callback cb, void * data, clock_type::time_point deadline,
         double & rate, double & latency, uint64_t & transferred, uint32_t & cancelled_pending, uint32_t & drained_pending) {
-    if (!block || !depth || uint64_t(block)*depth>workspace_limit || sample_bytes%block) { return false; }
+    if (!block || !depth || uint64_t(block)*depth>workspace_limit || !sample_size || sample_size>write_sample_bytes || sample_size%block) { return false; }
     // Each file owns its completion port. Immediate successful submissions
     // still queue exactly one completion (no SKIP_COMPLETION_PORT_ON_SUCCESS).
     if (!port || port==INVALID_HANDLE_VALUE) { return false; }
@@ -433,9 +439,9 @@ bool transfer(HANDLE file, HANDLE port, unsigned char * memory, uint32_t block, 
     uint64_t next = 0, complete = 0, count = 0;
     double sum_latency = 0;
     bool ok = true;size_t pending=0;
-    while (complete < sample_bytes && ok) {
+    while (complete < sample_size && ok) {
         if (interrupted(cb, data, deadline)) { ok = false; break; }
-        for (size_t i = 0; i < requests.size() && next < sample_bytes; ++i) {
+        for (size_t i = 0; i < requests.size() && next < sample_size; ++i) {
             auto & r = requests[i];
             if (r.active) { continue; }
             r.ov = {};
@@ -472,7 +478,7 @@ bool transfer(HANDLE file, HANDLE port, unsigned char * memory, uint32_t block, 
     }
     transferred += complete;
     const double seconds = std::chrono::duration<double>(clock_type::now() - start).count();
-    if (!ok || complete != sample_bytes || seconds <= 0 || count == 0) { return false; }
+    if (!ok || complete != sample_size || seconds <= 0 || count == 0) { return false; }
     rate = complete / seconds; latency = sum_latency / count;
     return std::isfinite(rate) && rate > 0;
 }
@@ -485,7 +491,13 @@ struct sample_file {
                     GENERIC_READ|GENERIC_WRITE|DELETE,FILE_SHARE_READ,nullptr,CREATE_NEW,
                     FILE_ATTRIBUTE_NORMAL|FILE_FLAG_OVERLAPPED|FILE_FLAG_SEQUENTIAL_SCAN|FILE_FLAG_DELETE_ON_CLOSE|
                     (mode==LLAMA_STORAGE_UNBUFFERED?FILE_FLAG_NO_BUFFERING:0),nullptr)),
-        port(file.value!=INVALID_HANDLE_VALUE && owned_location(file.value,folder)?CreateIoCompletionPort(file.value,nullptr,1,1):nullptr) {}
+        port(file.value!=INVALID_HANDLE_VALUE && owned_location(file.value,folder)?CreateIoCompletionPort(file.value,nullptr,1,1):nullptr) {
+        if(file.value!=INVALID_HANDLE_VALUE){
+            alignas(8) FILE_IO_PRIORITY_HINT_INFO hint={};hint.PriorityHint=IoPriorityHintNormal;
+            if(!SetFileInformationByHandle(file.value,FileIoPriorityHintInfo,&hint,sizeof(hint)))
+                std::fprintf(stderr,"llama_storage: normal calibration I/O hint unavailable (Win32 %lu); retaining current scheduling\n",(unsigned long)GetLastError());
+        }
+    }
     bool valid() const { return file.value!=INVALID_HANDLE_VALUE && port.value && port.value!=INVALID_HANDLE_VALUE; }
 };
 
@@ -504,41 +516,48 @@ llama_storage_status calibrate(const std::wstring & folder, llama_storage_profil
     const auto start=clock_type::now(),deadline=start+std::chrono::seconds(8);
     if(cb && cb(data)){copy_text(p.reason,"calibration cancelled before allocation");return LLAMA_STORAGE_CANCELLED;}
     if(!memory_admit()){copy_text(p.reason,"calibration admission refused: 512MiB physical floor,14GB resident ceiling or32MiB commit reservation");return LLAMA_STORAGE_FALLBACK;}
-    if(p.free_bytes<disk_floor+4*sample_bytes){copy_text(p.reason,"calibration admission refused: disk reserve");return LLAMA_STORAGE_FALLBACK;}
+    if(p.free_bytes<disk_floor+2*write_sample_bytes+2*read_sample_bytes){copy_text(p.reason,"calibration admission refused: disk reserve");return LLAMA_STORAGE_FALLBACK;}
     handle owned_lock(CreateFileW((folder+L".llama-storage-calibration.lock").c_str(),GENERIC_READ|GENERIC_WRITE|DELETE,
                 0,nullptr,CREATE_NEW,FILE_FLAG_DELETE_ON_CLOSE|FILE_FLAG_OPEN_REPARSE_POINT,nullptr));
     if(owned_lock.value==INVALID_HANDLE_VALUE || !owned_location(owned_lock.value,folder)){
         copy_text(p.reason,"calibration namespace busy or unowned; safe fallback");return LLAMA_STORAGE_FALLBACK;
     }
-    aligned_memory buffer;constexpr size_t buffer_bytes=8*mib;
+    //16MiB backing plus bounded descriptors/pins fits the shared32MiB ticket.
+    //4MiB/QD8 would consume all32MiB before overhead, so it is not admitted.
+    aligned_memory buffer;constexpr size_t buffer_bytes=16*mib;
     buffer.value=VirtualAlloc(nullptr,buffer_bytes,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
     if(!buffer.value){copy_text(p.reason,"calibration allocation failed");return LLAMA_STORAGE_FALLBACK;}
     p.workspace_bytes=workspace_limit;
     auto * bytes=static_cast<unsigned char*>(buffer.value);
     if(BCryptGenRandom(nullptr,bytes,ULONG(buffer_bytes),BCRYPT_USE_SYSTEM_PREFERRED_RNG)<0){copy_text(p.reason,"incompressible calibration initialization unavailable");return LLAMA_STORAGE_FALLBACK;}
     bool cancelled=false,deadline_hit=false;
-    for(uint32_t block:{1048576u,262144u,65536u}){
+    std::vector<llama_storage_tuning> write_candidates,read_candidates;write_candidates.reserve(30);read_candidates.reserve(18);
+    for(uint32_t block:{1048576u,2097152u,4194304u,262144u,65536u}){
         for(uint32_t depth:{1u,4u,8u}){
             double direct_reference=0;
             for(uint32_t mode:{1u,0u}){
                 cancelled=cb&&cb(data);deadline_hit=clock_type::now()>=deadline;
                 if(cancelled || deadline_hit)break;
                 if(block%p.alignment_bytes || uint64_t(block)*depth>buffer_bytes || !memory_admit())continue;
-                sample_file write_file(folder,mode);if(!write_file.valid())continue;
+                const auto write_start=clock_type::now();sample_file write_file(folder,mode);if(!write_file.valid())continue;
                 double wr=0,wl=0,rr=0,rl=0;
-                if(!transfer(write_file.file.value,write_file.port.value,bytes,block,depth,true,cb,data,deadline,wr,wl,p.calibration_bytes,p.cancelled_inflight_requests,p.drained_inflight_requests))continue;
+                if(!transfer(write_file.file.value,write_file.port.value,bytes,block,depth,true,write_sample_bytes,cb,data,deadline,wr,wl,p.calibration_bytes,p.cancelled_inflight_requests,p.drained_inflight_requests))continue;
                 const auto flush_start=clock_type::now();
                 if(!FlushFileBuffers(write_file.file.value))continue;
                 const double flush_ms=std::chrono::duration<double,std::milli>(clock_type::now()-flush_start).count();
-                const double durable=double(sample_bytes)/(double(sample_bytes)/wr+flush_ms/1000.0);
+                const double durable=double(write_sample_bytes)/std::chrono::duration<double>(clock_type::now()-write_start).count();
+                write_candidates.push_back({mode,block,depth,0,durable,wl,wr,flush_ms});
+                if(durable>p.write.bytes_per_second)p.write={mode,block,depth,0,durable,wl,wr,flush_ms};
+                if(block>mib){++p.candidates_completed;
+                    std::fprintf(stderr,"llama_storage_candidate: write_only=1 mode=%u block=%u qd=%u sample_bytes=%llu completed_write=%.0f durable_write=%.0f B/s flush_ms=%.3f\n",mode,block,depth,(unsigned long long)write_sample_bytes,wr,durable,flush_ms);continue;}
                 // Seed a distinct never-buffered file, avoiding an immediate
                 // buffered write/read hit. This alone does not prove a raw
                 // media read; compare against the matching direct reference.
                 sample_file read_file(folder,LLAMA_STORAGE_UNBUFFERED);if(!read_file.valid())continue;
                 double ignored_rate=0,ignored_latency=0;
-                if(!transfer(read_file.file.value,read_file.port.value,bytes,block,depth,true,cb,data,deadline,ignored_rate,ignored_latency,p.calibration_bytes,p.cancelled_inflight_requests,p.drained_inflight_requests) || !FlushFileBuffers(read_file.file.value))continue;
+                if(!transfer(read_file.file.value,read_file.port.value,bytes,block,depth,true,read_sample_bytes,cb,data,deadline,ignored_rate,ignored_latency,p.calibration_bytes,p.cancelled_inflight_requests,p.drained_inflight_requests) || !FlushFileBuffers(read_file.file.value))continue;
                 if(mode==LLAMA_STORAGE_UNBUFFERED){
-                    if(!transfer(read_file.file.value,read_file.port.value,bytes,block,depth,false,cb,data,deadline,rr,rl,p.calibration_bytes,p.cancelled_inflight_requests,p.drained_inflight_requests))continue;
+                    if(!transfer(read_file.file.value,read_file.port.value,bytes,block,depth,false,read_sample_bytes,cb,data,deadline,rr,rl,p.calibration_bytes,p.cancelled_inflight_requests,p.drained_inflight_requests))continue;
                 }else{
                     // Reopen the same owned, exclusively pinned file for a
                     // buffered first read. DuplicateHandle cannot change flags;
@@ -547,21 +566,62 @@ llama_storage_status calibrate(const std::wstring & folder, llama_storage_profil
                                 FILE_FLAG_OVERLAPPED|FILE_FLAG_SEQUENTIAL_SCAN));
                     if(buffered.value==INVALID_HANDLE_VALUE)continue;
                     handle port(CreateIoCompletionPort(buffered.value,nullptr,1,1));
-                    if(!transfer(buffered.value,port.value,bytes,block,depth,false,cb,data,deadline,rr,rl,p.calibration_bytes,p.cancelled_inflight_requests,p.drained_inflight_requests))continue;
+                    if(!transfer(buffered.value,port.value,bytes,block,depth,false,read_sample_bytes,cb,data,deadline,rr,rl,p.calibration_bytes,p.cancelled_inflight_requests,p.drained_inflight_requests))continue;
                 }
                 ++p.candidates_completed;
-                std::fprintf(stderr,"llama_storage_candidate: mode=%u block=%u qd=%u read=%.0f completed_write=%.0f durable_write=%.0f B/s flush_ms=%.3f\n",mode,block,depth,rr,wr,durable,flush_ms);
-                if(durable>p.write.bytes_per_second)p.write={mode,block,depth,0,durable,wl,wr,flush_ms};
+                std::fprintf(stderr,"llama_storage_candidate: mode=%u block=%u qd=%u read=%.0f completed_write=%.0f durable_write=%.0f B/s sample_bytes=%llu flush_ms=%.3f\n",mode,block,depth,rr,wr,durable,(unsigned long long)write_sample_bytes,flush_ms);
                 if(mode==LLAMA_STORAGE_UNBUFFERED){direct_reference=rr;p.unbuffered_read_reference_bps=std::max(p.unbuffered_read_reference_bps,rr);}
                 else p.buffered_read_observed_bps=std::max(p.buffered_read_observed_bps,rr);
                 const bool cache_sensitive=mode==LLAMA_STORAGE_BUFFERED && (direct_reference<=0 || rr>direct_reference*1.20);
                 if(cache_sensitive)p.buffered_read_cache_sensitive=1;
+                if(!cache_sensitive)read_candidates.push_back({mode,block,depth,0,rr,rl,rr,0});
                 if(!cache_sensitive && rr>p.read.bytes_per_second)p.read={mode,block,depth,0,rr,rl,rr,0};
             }
             if(cancelled || deadline_hit)break;
         }
         if(cancelled || deadline_hit)break;
     }
+    // Independent finalist lanes: three fresh trials per top-three geometry,
+    // bounded by the SAME deadline, memory ticket, file pins and disk reserve.
+    // Median rates reject a single lucky race. Within3% of the best median,
+    // prefer a deeper queue, then fewer calls/byte (larger block). The observed
+    // QD1 engine starvation motivates this tie policy, not a minimum forced QD.
+    auto refine=[&](const std::vector<llama_storage_tuning>& candidates,bool writing,llama_storage_tuning& selected){
+        auto finalists=candidates;std::sort(finalists.begin(),finalists.end(),[](const llama_storage_tuning&a,const llama_storage_tuning&b){return a.bytes_per_second>b.bytes_per_second;});if(finalists.size()>3)finalists.resize(3);
+        std::vector<llama_storage_tuning> medians;medians.reserve(3);
+        for(const auto&candidate:finalists){std::vector<llama_storage_tuning>trials;trials.reserve(3);
+            for(unsigned repeat=0;repeat<3;++repeat){if(interrupted(cb,data,deadline) || !memory_admit())break;
+                const auto trial_start=clock_type::now();sample_file file(folder,writing?candidate.mode:uint32_t(LLAMA_STORAGE_UNBUFFERED));if(!file.valid())break;
+                double rate=0,latency=0,flush_ms=0,completed_rate=0;
+                if(writing){
+                    if(!transfer(file.file.value,file.port.value,bytes,candidate.block_bytes,candidate.queue_depth,true,write_sample_bytes,cb,data,deadline,rate,latency,p.calibration_bytes,p.cancelled_inflight_requests,p.drained_inflight_requests))break;
+                    completed_rate=rate;const auto flush=clock_type::now();if(!FlushFileBuffers(file.file.value))break;flush_ms=std::chrono::duration<double,std::milli>(clock_type::now()-flush).count();
+                    rate=double(write_sample_bytes)/std::chrono::duration<double>(clock_type::now()-trial_start).count();
+                }else{
+                    double ignored=0,ignored_latency=0;
+                    if(!transfer(file.file.value,file.port.value,bytes,candidate.block_bytes,candidate.queue_depth,true,read_sample_bytes,cb,data,deadline,ignored,ignored_latency,p.calibration_bytes,p.cancelled_inflight_requests,p.drained_inflight_requests) || !FlushFileBuffers(file.file.value))break;
+                    if(candidate.mode==LLAMA_STORAGE_UNBUFFERED){
+                        if(!transfer(file.file.value,file.port.value,bytes,candidate.block_bytes,candidate.queue_depth,false,read_sample_bytes,cb,data,deadline,rate,latency,p.calibration_bytes,p.cancelled_inflight_requests,p.drained_inflight_requests))break;
+                    }else{
+                        handle buffered(ReOpenFile(file.file.value,GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,FILE_FLAG_OVERLAPPED|FILE_FLAG_SEQUENTIAL_SCAN));
+                        if(buffered.value==INVALID_HANDLE_VALUE)break;handle port(CreateIoCompletionPort(buffered.value,nullptr,1,1));
+                        if(!transfer(buffered.value,port.value,bytes,candidate.block_bytes,candidate.queue_depth,false,read_sample_bytes,cb,data,deadline,rate,latency,p.calibration_bytes,p.cancelled_inflight_requests,p.drained_inflight_requests))break;
+                        double direct=0;for(const auto&reference:candidates)if(reference.mode==LLAMA_STORAGE_UNBUFFERED && reference.block_bytes==candidate.block_bytes && reference.queue_depth==candidate.queue_depth)direct=std::max(direct,reference.bytes_per_second);
+                        p.buffered_read_observed_bps=std::max(p.buffered_read_observed_bps,rate);if(direct<=0 || rate>direct*1.20){p.buffered_read_cache_sensitive=1;break;}
+                    }completed_rate=rate;
+                }
+                ++p.candidates_completed;trials.push_back({candidate.mode,candidate.block_bytes,candidate.queue_depth,0,rate,latency,completed_rate,flush_ms});
+            }
+            if(trials.size()==3){std::sort(trials.begin(),trials.end(),[](const llama_storage_tuning&a,const llama_storage_tuning&b){return a.bytes_per_second<b.bytes_per_second;});medians.push_back(trials[1]);
+                std::fprintf(stderr,"llama_storage_finalist: direction=%s mode=%u block=%u qd=%u trials=3 median_Bps=%.0f\n",writing?"write":"read",candidate.mode,candidate.block_bytes,candidate.queue_depth,trials[1].bytes_per_second);}
+        }
+        if(medians.empty())return false;
+        double best=0;for(const auto&t:medians)best=std::max(best,t.bytes_per_second);
+        bool chosen=false;for(const auto&t:medians)if(t.bytes_per_second>=best*.97 && (!chosen || t.queue_depth>selected.queue_depth || (t.queue_depth==selected.queue_depth && t.block_bytes>selected.block_bytes))){selected=t;chosen=true;}
+        return true;
+    };
+    const bool write_median=refine(write_candidates,true,p.write),read_median=refine(read_candidates,false,p.read);
+    deadline_hit=clock_type::now()>=deadline;
     p.calibration_ms=std::chrono::duration<double,std::milli>(clock_type::now()-start).count();
     cancelled=cancelled||(cb&&cb(data));
     if(cancelled || !p.candidates_completed || !tuning_valid(p.read,p.alignment_bytes) ||
@@ -571,7 +631,7 @@ llama_storage_status calibrate(const std::wstring & folder, llama_storage_profil
         return cancelled?LLAMA_STORAGE_CANCELLED:LLAMA_STORAGE_FALLBACK;
     }
     p.calibrated_unix_seconds=unix_seconds();
-    copy_text(p.reason,deadline_hit?"partial bounded IOCP sweep; buffered cache-sensitive outliers excluded; durable write, not sustained ceilings":"bounded IOCP sweep; buffered cache-sensitive outliers excluded; durable write, not sustained ceilings");
+    copy_text(p.reason,deadline_hit || !write_median || !read_median?"partial8s sweep: fresh64MiB writes/32MiB reads; incomplete median finalists; cache-sensitive outliers excluded":"64MiB fresh writes/32MiB reads;3-trial median finalists;3% queue-noise tie policy; buffered cache outliers excluded");
     return LLAMA_STORAGE_READY;
 }
 #endif
@@ -607,8 +667,10 @@ enum llama_storage_status llama_storage_profile_get(const char * directory, bool
     // A single process-wide32MiB calibration ticket. Other cached volumes can
     // still be queried; no state mutex is held during callbacks or OS I/O.
     std::unique_lock<std::mutex> ticket(calibration_mutex,std::try_to_lock);
+    auto memory_ticket=ticket.owns_lock()?llama_storage::shared_workspace().try_acquire(workspace_limit):llama_storage::workspace_ticket{};
     llama_storage_status status=LLAMA_STORAGE_FALLBACK;
     if(!ticket.owns_lock())copy_text(out->reason,"calibration workspace ticket busy; safe buffered fallback");
+    else if(!memory_ticket)copy_text(out->reason,"shared192MiB storage workspace admission refused; safe buffered fallback");
     else{
         try{status=calibrate(folder,*out,cb,data);}catch(const std::exception&e){copy_text(out->reason,std::string("calibration failed: ")+e.what());}
         catch(...){copy_text(out->reason,"calibration callback or allocation failed");}

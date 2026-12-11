@@ -290,6 +290,21 @@ MTMD_API int32_t            mtmd_input_chunk_save(const mtmd_input_chunk * chunk
 // returns nullptr on failure
 MTMD_API mtmd_input_chunk * mtmd_input_chunk_load(const char * buf, size_t len);
 
+// Narrow storage accounting helpers. No payload/vector allocation during valid
+// queries. Existing save/load APIs and wire versions are unchanged.
+struct mtmd_input_chunk_memory {
+    uint64_t serialized_bytes;
+    uint64_t decoded_heap_bytes;       // private objects/buffers + explicit allocation bookkeeping
+    uint64_t loader_temporary_bytes;   // ordinary loader's private serialization copy
+    uint64_t allocation_count;
+    uint64_t hash_id_bytes;            // active media ID prefix before any embedded NUL
+    uint32_t chunk_type;
+};
+MTMD_API int32_t mtmd_input_chunk_save_size(const mtmd_input_chunk * chunk, size_t * expected_out_len);
+// Direct into already reserved caller storage; no intermediate serialized vector.
+MTMD_API int32_t mtmd_input_chunk_save_to_buffer(const mtmd_input_chunk * chunk, char * out_buf, size_t out_len, size_t * written);
+MTMD_API int32_t mtmd_input_chunk_load_accounting(const char * buf, size_t len, struct mtmd_input_chunk_memory * out);
+
 
 // mtmd_image_tokens
 //

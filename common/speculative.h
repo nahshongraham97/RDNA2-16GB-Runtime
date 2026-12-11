@@ -126,6 +126,29 @@ bool common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id
 // Prepare validates and owns the decoded implementation payload. Commit has no
 // remaining parsing or allocation and cannot fail.
 struct common_speculative_state_restore_plan;
+
+// Native SSD accounting for its supported single-implementation epochs only.
+// Unknown/mixed implementations return false. Sizes cover NEW requested heap
+// bytes plus per-allocation padding; caller reserves before allocation, keeps
+// the spec/input quiescent, and holds tickets until scratch/plan destruction or
+// successful logical publication. Fresh output vectors are required.
+struct common_speculative_state_workspace {
+    size_t serialized_bytes = 0;       // exact SPEC envelope output size
+    size_t export_output_bytes = 0;    // retained output vector + allocation pad
+    size_t export_scratch_bytes = 0;   // simultaneous implementation payload
+    size_t ngram_rebuild_bytes = 0;    // ONE fresh clone-init, excludes prefix copy
+};
+bool common_speculative_state_workspace_query(const common_speculative * spec,
+        llama_seq_id seq_id, common_speculative_state_workspace & out);
+// Input-aware bound for prepare_state (zero-size reset included). A successful
+// query is not semantic approval; normal prepare still validates the payload.
+bool common_speculative_state_prepare_workspace_query(const common_speculative * spec,
+        llama_seq_id seq_id, const uint8_t * data, size_t size, size_t & bytes);
+// Fresh optimizer of the same sole ngRAM-mod type/settings/effective n_max and
+// synthetic probabilities; no model/context/config copies. Caller uses begin()
+// on the desired prefix. Requires ngram_rebuild_bytes held until publication.
+common_speculative * common_speculative_ngram_rebuild_init(const common_speculative * source);
+
 common_speculative_state_restore_plan * common_speculative_prepare_state(
         common_speculative * spec,
         llama_seq_id seq_id,

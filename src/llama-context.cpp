@@ -7,7 +7,10 @@
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-io-file.h"
+#include "llama-io-storage.h"
 #include "llama-io-write-host.h"
+#include "llama-state-stream.h"
+#include "llama-io-storage-legacy.h"
 #include "llama-kv-cache-kvarn.h"
 #include "llama-kv-cache-iswa.h"
 #include "llama-kv-cache-tail.h"
@@ -2492,6 +2495,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 }
 
 int llama_context::encode(const llama_batch_ext & batch_inp) {
+    if (storage_restore_failed) {
+        LLAMA_LOG_ERROR("%s: storage restore epoch is unusable; recreate the context\n", __func__);
+        return -3;
+    }
     greedy_device_logits = nullptr;
     if (batch_inp.tokens.empty()) {
         LLAMA_LOG_ERROR("%s: n_tokens == 0\n", __func__);
@@ -2755,6 +2762,10 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
 }
 
 int llama_context::decode(const llama_batch_ext & batch_inp, bool compact_greedy) {
+    if (storage_restore_failed) {
+        LLAMA_LOG_ERROR("%s: storage restore epoch is unusable; recreate the context\n", __func__);
+        return -3;
+    }
     greedy_device_logits = nullptr;
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
@@ -4506,6 +4517,22 @@ struct llama_state_seq_restore_plan {
     std::unique_ptr<llama_file> file;
     std::unique_ptr<llama_io_read_i> io;
     size_t bytes = 0;
+    llama_context * stream_context = nullptr;
+    llama_context * empty_context = nullptr;
+    llama_io_read_storage * storage_io = nullptr;
+    llama_storage_restore_stats storage_metrics;
+    bool committed = false;
+
+    ~llama_state_seq_restore_plan() {
+        if (!committed && empty_context && storage_io && storage_io->has_private_writes()) {
+            // Drain I/O/hash borrowers before touching dirty private tensors.
+            io.reset();
+            if (!llama_state_storage_discard_empty(empty_context)) {
+                empty_context->poison_storage_restore();
+                LLAMA_LOG_ERROR("storage restore: failed to discard unpublished state; context poisoned\n");
+            }
+        }
+    }
 };
 
 size_t llama_context::state_get_size(llama_state_seq_flags flags) {
@@ -4691,7 +4718,7 @@ llama_state_seq_restore_plan * llama_context::state_seq_prepare_data(
 
 llama_state_seq_restore_plan * llama_context::state_seq_prepare_file(
         llama_seq_id seq_id, const char * filepath, llama_token * tokens_out,
-        size_t n_token_capacity, size_t * n_token_count_out, size_t * n_bytes_out) {
+        size_t n_token_capacity, size_t * n_token_count_out, size_t * n_bytes_out, bool storage_workspace) {
     if (!filepath || !tokens_out || !n_token_count_out || !n_bytes_out ||
             seq_id < 0 || uint32_t(seq_id) >= cparams.n_seq_max ||
             (memory && !memory->state_seq_can_restore(seq_id, 0))) {
@@ -4710,9 +4737,15 @@ llama_state_seq_restore_plan * llama_context::state_seq_prepare_file(
         if (count > n_token_capacity || count > (file.size() - file.tell()) / sizeof(llama_token)) {
             throw std::runtime_error("sequence state token count exceeds capacity or file size");
         }
+        llama_storage::workspace_ticket token_workspace;
+        if (storage_workspace) {
+            token_workspace=llama_storage::shared_workspace().try_acquire(size_t(count)*sizeof(llama_token)+32);
+            if (!token_workspace) throw std::runtime_error("legacy snapshot token scratch exceeds shared workspace");
+        }
         std::vector<llama_token> tokens(count);
         file.read_raw(tokens.data(), sizeof(llama_token) * count);
-        plan->io = std::make_unique<llama_io_read_file>(&file, filepath);
+        if (storage_workspace) plan->io = std::make_unique<llama_io_read_storage_legacy>(&file,filepath);
+        else plan->io = std::make_unique<llama_io_read_file>(&file, filepath);
         if (!state_seq_read_data(*plan->io, seq_id, 0)) {
             throw std::runtime_error("unable to prepare sequence state file");
         }
@@ -4723,6 +4756,85 @@ llama_state_seq_restore_plan * llama_context::state_seq_prepare_file(
         return plan.release();
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error preparing state file: %s\n", __func__, err.what());
+        return nullptr;
+    }
+}
+
+llama_state_seq_restore_plan * llama_context::state_seq_prepare_storage_buffer_file(
+        llama_seq_id seq_id, const char * filepath, uint64_t offset, uint64_t bytes) {
+    if (!filepath || storage_restore_failed || bytes < 8 ||
+            seq_id < 0 || uint32_t(seq_id) >= cparams.n_seq_max ||
+            (memory && !memory->state_seq_can_restore(seq_id,0))) return nullptr;
+    try {
+        auto plan=std::make_unique<llama_state_seq_restore_plan>();
+        plan->file=std::make_unique<llama_file>(filepath,"rb");
+        if(offset>plan->file->size() || bytes>plan->file->size()-offset ||
+                offset>std::numeric_limits<size_t>::max() || bytes>std::numeric_limits<size_t>::max())
+            throw std::runtime_error("legacy draft state subrange exceeds source");
+        plan->file->seek(size_t(offset),SEEK_SET);
+        plan->io=std::make_unique<llama_io_read_storage_legacy>(plan->file.get(),filepath,bytes);
+        uint32_t magic=0;llama_seq_id saved_seq=0;
+        plan->io->read(&magic,sizeof(magic));plan->io->read(&saved_seq,sizeof(saved_seq));
+        GGML_UNUSED(saved_seq);
+        if(magic!=io_magic)throw std::runtime_error("legacy draft buffer header mismatch");
+        state_seq_read_data(*plan->io,seq_id,0);
+        plan->bytes=plan->io->n_bytes();
+        if(plan->bytes!=bytes)throw std::runtime_error("legacy draft buffer has trailing or missing bytes");
+        return plan.release();
+    }catch(const std::exception &error){
+        LLAMA_LOG_ERROR("%s: error preparing legacy draft stream: %s\n",__func__,error.what());return nullptr;
+    }
+}
+
+llama_state_seq_restore_plan * llama_context::state_seq_prepare_stream(
+        const std::shared_ptr<llama_storage::stream_reader> & reader,
+        const char * source_path, llama_seq_id seq_id,
+        llama_token * tokens_out, size_t n_token_capacity,
+        size_t * n_token_count_out, size_t * n_bytes_out,
+        uint64_t offset, uint64_t frame_bytes, bool private_empty) {
+    if (!reader || !source_path || !n_token_count_out || !n_bytes_out || storage_restore_failed ||
+            seq_id < 0 || uint32_t(seq_id) >= cparams.n_seq_max ||
+            (memory && !memory->state_seq_can_restore(seq_id, 0)) ||
+            (private_empty && (!memory || !memory->state_restore_can_write_empty()))) {
+        return nullptr;
+    }
+    try {
+        auto plan = std::make_unique<llama_state_seq_restore_plan>();
+        plan->io = std::make_unique<llama_io_read_storage>(reader, source_path, private_empty, offset, frame_bytes);
+        plan->storage_io = static_cast<llama_io_read_storage *>(plan->io.get());
+        plan->stream_context = this;
+        plan->empty_context = private_empty ? this : nullptr;
+        const auto parse_started = ggml_time_us();
+        uint32_t magic = 0, version = 0, count = 0;
+        plan->io->read(&magic, sizeof(magic));
+        plan->io->read(&version, sizeof(version));
+        plan->io->read(&count, sizeof(count));
+        const uint64_t available = frame_bytes == llama_storage::unknown_logical_bytes ?
+                reader->logical_size() - offset : frame_bytes;
+        if (magic != LLAMA_STATE_SEQ_MAGIC || version != LLAMA_STATE_SEQ_VERSION ||
+                count > n_token_capacity || (count && !tokens_out) || available < 12 ||
+                count > (available - 12) / sizeof(llama_token)) {
+            throw std::runtime_error("invalid streamed sequence file header or token capacity");
+        }
+        plan->io->reserve_metadata(size_t(count) * sizeof(llama_token));
+        std::vector<llama_token> tokens(count);
+        if (count) {
+            plan->io->read(tokens.data(), size_t(count) * sizeof(llama_token));
+        }
+        state_seq_read_data(*plan->io, seq_id, 0);
+        plan->bytes = plan->io->n_bytes();
+        if (frame_bytes != llama_storage::unknown_logical_bytes && plan->bytes != frame_bytes) {
+            throw std::runtime_error("streamed sequence frame has trailing or missing bytes");
+        }
+        if (count) {
+            std::copy(tokens.begin(), tokens.end(), tokens_out);
+        }
+        *n_token_count_out = count;
+        *n_bytes_out = plan->bytes;
+        plan->storage_metrics = plan->storage_io->measured((ggml_time_us()-parse_started)/1000.0);
+        return plan.release();
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: error preparing storage stream: %s\n", __func__, err.what());
         return nullptr;
     }
 }
@@ -4867,6 +4979,37 @@ size_t llama_context::state_seq_save_file(llama_seq_id seq_id, const char * file
     GGML_ASSERT(res == sizeof(uint32_t) * 3 + sizeof(llama_token) * n_token_count + io.n_bytes());
 
     return res;
+}
+
+size_t llama_context::state_seq_write_stream(
+        llama_seq_id seq_id, const llama_token * tokens,
+        size_t n_token_count, llama_io_write_i & sink) {
+    if ((!tokens && n_token_count != 0) ||
+            n_token_count > std::numeric_limits<uint32_t>::max() ||
+            n_token_count > std::numeric_limits<size_t>::max() / sizeof(llama_token) ||
+            seq_id < 0 || uint32_t(seq_id) >= cparams.n_seq_max ||
+            (memory && !memory->state_seq_can_save(seq_id, 0))) {
+        throw std::runtime_error("invalid streamed sequence state request");
+    }
+    if (llama_memory_status_is_fail(memory_update(false))) {
+        return 0;
+    }
+    const size_t begin = sink.n_bytes();
+    const uint32_t magic = LLAMA_STATE_SEQ_MAGIC;
+    const uint32_t version = LLAMA_STATE_SEQ_VERSION;
+    const uint32_t count = uint32_t(n_token_count);
+    sink.write(&magic, sizeof(magic));
+    sink.write(&version, sizeof(version));
+    sink.write(&count, sizeof(count));
+    if (count != 0) {
+        sink.write(tokens, sizeof(llama_token) * n_token_count);
+    }
+    state_seq_write_data(sink, seq_id, 0);
+    const size_t end = sink.n_bytes();
+    if (end < begin) {
+        throw std::runtime_error("streamed sequence state byte counter overflow");
+    }
+    return end - begin;
 }
 
 size_t llama_context::state_write_data(llama_io_write_i & io, llama_state_seq_flags flags) {
@@ -6082,11 +6225,65 @@ llama_state_seq_restore_plan * llama_state_seq_prepare_file(
             seq_id, filepath, tokens_out, n_token_capacity, n_token_count_out, n_bytes_out);
 }
 
+llama_state_seq_restore_plan * llama_state_seq_prepare_storage_legacy_file(
+        llama_context * ctx, const char * filepath, llama_seq_id seq_id,
+        llama_token * tokens_out, size_t n_token_capacity,
+        size_t * n_token_count_out, size_t * n_bytes_out) {
+    if (!ctx || ctx->storage_restore_is_poisoned()) return nullptr;
+    ctx->synchronize();
+    return ctx->state_seq_prepare_file(seq_id,filepath,tokens_out,n_token_capacity,
+        n_token_count_out,n_bytes_out,true);
+}
+
+llama_state_seq_restore_plan * llama_state_seq_prepare_storage_legacy_buffer_file(
+        llama_context * ctx, const char * filepath, llama_seq_id seq_id,
+        uint64_t offset, uint64_t bytes) {
+    if (!ctx || ctx->storage_restore_is_poisoned()) return nullptr;
+    ctx->synchronize();
+    return ctx->state_seq_prepare_storage_buffer_file(seq_id,filepath,offset,bytes);
+}
+
+llama_state_seq_restore_plan * llama_state_seq_prepare_stream(
+        llama_context * ctx, const std::shared_ptr<llama_storage::stream_reader> & reader,
+        const char * source_path, llama_seq_id seq_id,
+        llama_token * tokens_out, size_t n_token_capacity,
+        size_t * n_token_count_out, size_t * n_bytes_out,
+        uint64_t offset, uint64_t frame_bytes, bool private_empty) {
+    if (!ctx) {
+        return nullptr;
+    }
+    ctx->synchronize();
+    return ctx->state_seq_prepare_stream(reader, source_path, seq_id,
+            tokens_out, n_token_capacity, n_token_count_out, n_bytes_out,
+            offset, frame_bytes, private_empty);
+}
+
+bool llama_state_seq_stream_prepare_publication(llama_state_seq_restore_plan * plan) {
+    if (!plan || !plan->io || plan->committed) {
+        return false;
+    }
+    try {
+        if (plan->storage_io) {
+            plan->stream_context->synchronize();
+            plan->storage_io->prepare_publication();
+        }
+        return true;
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: storage publication preparation failed: %s\n", __func__, err.what());
+        return false;
+    }
+}
+
+llama_storage_restore_stats llama_state_seq_stream_get_metrics(const llama_state_seq_restore_plan * plan) {
+    return plan ? plan->storage_metrics : llama_storage_restore_stats{};
+}
+
 size_t llama_state_seq_restore_plan_commit(llama_state_seq_restore_plan * plan) {
     if (plan == nullptr || !plan->io) {
         return 0;
     }
     plan->io->commit();
+    plan->committed = true;
     plan->io.reset();
     return plan->bytes;
 }
@@ -6103,6 +6300,55 @@ size_t llama_state_seq_save_file(llama_context * ctx, const char * filepath, lla
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error saving sequence state file: %s\n", __func__, err.what());
         return 0;
+    }
+}
+
+size_t llama_state_seq_write_stream(
+        llama_context * ctx, llama_seq_id seq_id,
+        const llama_token * tokens, size_t n_token_count,
+        llama_io_write_i & sink) {
+    if (!ctx) {
+        return 0;
+    }
+    ctx->synchronize();
+    try {
+        return ctx->state_seq_write_stream(seq_id, tokens, n_token_count, sink);
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: error streaming sequence state: %s\n", __func__, err.what());
+        return 0;
+    }
+}
+
+bool llama_state_storage_can_write_empty(llama_context * ctx) {
+    if (!ctx || ctx->storage_restore_is_poisoned()) {
+        return false;
+    }
+    try {
+        ctx->synchronize();
+        const auto memory = ctx->get_memory();
+        return memory && memory->state_restore_can_write_empty();
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: cannot certify empty storage: %s\n", __func__, err.what());
+        return false;
+    }
+}
+
+bool llama_state_storage_discard_empty(llama_context * ctx) {
+    if (!ctx) {
+        return false;
+    }
+    try {
+        ctx->synchronize();
+        const auto memory = ctx->get_memory();
+        if (!memory || !memory->state_restore_can_write_empty()) {
+            return false;
+        }
+        memory->clear(true);
+        ctx->synchronize();
+        return memory->state_restore_can_write_empty();
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: empty storage cleanup failed: %s\n", __func__, err.what());
+        return false;
     }
 }
 

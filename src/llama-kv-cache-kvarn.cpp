@@ -1,3 +1,7 @@
+#include "llama-memory-export.h"
+
+#include "llama-memory-restore.h"
+
 #include "llama-kv-cache-kvarn.h"
 
 #include "ggml-backend.h"
@@ -2280,6 +2284,12 @@ uint64_t llama_kv_cache_kvarn::get_kv_tail_planner_timing_ns() const {
     return metadata->get_kv_tail_planner_timing_ns();
 }
 
+bool llama_kv_cache_kvarn::state_restore_can_write_empty() const {
+    // Empty metadata covers all streams, not just the restore sequence. With
+    // no pending copy it publishes no record, stage or exact-tail destination.
+    return metadata && !has_pending_stream_copies() && metadata->state_restore_can_write_empty();
+}
+
 void llama_kv_cache_kvarn::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     // Unlike the dense cache, a sliding ring overwrites its historical body.
     // A partial checkpoint must own that ring, not reference its live records.
@@ -2300,6 +2310,21 @@ void llama_kv_cache_kvarn::state_write(llama_io_write_i & io, llama_seq_id seq_i
     }
     const bool body_only = (flags & LLAMA_STATE_SEQ_FLAGS_BODY_ONLY) != 0;
 
+    llama_restore_metadata_size selected_cells;
+    if (seq_id >= 0) { selected_cells.add(metadata->get_cells(metadata->get_stream_for_seq(seq_id)).get_used()); }
+    else { for (uint32_t stream = 0; stream < n_stream; ++stream) { selected_cells.add(metadata->get_cells(stream).get_used()); } }
+    const size_t source_capacity = selected_cells.bytes;
+    const size_t group_capacity = std::min<size_t>(source_capacity, n_groups_per_stream);
+    const size_t exact_capacity = exact_tail_tokens > 0 && !body_only ? metadata->state_tail_snapshot_size(seq_id) : 0;
+    // These descriptors stay live through every layer's synchronous tensor
+    // export. Shorter-lived selector maps get separate block-local tickets.
+    llama_restore_metadata_size persistent; persistent.add(1024);
+    persistent.add(n_stream, sizeof(uint32_t));
+    persistent.add(exact_capacity, sizeof(int32_t) + 3*sizeof(llama_kv_tail_slot_run));
+    const bool exports_stage_selection = partial_state || (self_contained && !swa) || (!swa && n_stream == 1);
+    persistent.add(exports_stage_selection ? source_capacity : 0, 3*sizeof(llama_kvarn_state_stage_cell));
+    persistent.add(self_contained && !swa ? group_capacity : 0, 3*sizeof(uint32_t));
+    auto export_workspace = llama_export_workspace(persistent);
     std::vector<uint32_t> saved_streams;
     if (seq_id == -1) {
         saved_streams.reserve(n_stream);
@@ -2362,6 +2387,8 @@ void llama_kv_cache_kvarn::state_write(llama_io_write_i & io, llama_seq_id seq_i
     // per-stream.
     uint32_t n_groups_used = n_groups_per_stream;
     if (seq_id >= 0 && !swa) {
+        llama_restore_metadata_size scratch; scratch.add(source_capacity, sizeof(uint32_t)); scratch.add(32);
+        auto source_workspace = llama_export_workspace(scratch);
         const auto source_cells = metadata->state_source_cells(seq_id);
         if (!source_cells.empty()) {
             n_groups_used = std::min(
@@ -2385,6 +2412,9 @@ void llama_kv_cache_kvarn::state_write(llama_io_write_i & io, llama_seq_id seq_i
     std::vector<llama_kvarn_state_stage_cell> selective_stage_cells;
     if (partial_state || state_kind == KVAR_N_STATE_RECORDS_SELECTIVE ||
             state_kind == KVAR_N_STATE_RECORDS_FULL_REMAP_STAGE) {
+        llama_restore_metadata_size scratch; scratch.add(512);
+        scratch.add(source_capacity, 4*sizeof(uint32_t)); scratch.tree_nodes(group_capacity + 1);
+        auto selector_workspace = llama_export_workspace(scratch);
         std::vector<uint32_t> source_cells;
         if (seq_id >= 0) {
             source_cells = metadata->state_source_cells(seq_id);
@@ -2435,6 +2465,11 @@ void llama_kv_cache_kvarn::state_write(llama_io_write_i & io, llama_seq_id seq_i
 
     std::vector<uint32_t> selective_record_groups;
     if (state_kind == KVAR_N_STATE_RECORDS_SELECTIVE) {
+        llama_restore_metadata_size scratch; scratch.add(1024);
+        scratch.add(source_capacity, sizeof(uint32_t) + 4*sizeof(llama_kvarn_state_stage_cell));
+        scratch.tree_nodes(source_capacity + 1); scratch.tree_nodes(group_capacity*3 + 3);
+        scratch.add(group_capacity, 2*sizeof(uint32_t));
+        auto selector_workspace = llama_export_workspace(scratch);
         const auto source_cells = metadata->state_source_cells(seq_id);
         auto stage_only_cells = selective_stage_cells;
         if (!uses_compact_read_indices()) {
@@ -2602,6 +2637,7 @@ void llama_kv_cache_kvarn::state_read_sinfo(
     // Parse into a restore-only metadata cache. The live metadata remains
     // untouched until every KVarN descriptor and payload has validated and the
     // outer state reader commits its queued tensor writes.
+    io.reserve_metadata(metadata->state_restore_metadata_bytes());
     auto metadata_prepared = make_metadata_cache();
     const bool self_contained = (flags & LLAMA_STATE_SEQ_FLAGS_SELF_CONTAINED) != 0;
     if (seq_id >= 0 && ((flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != 0 || self_contained)) {
@@ -2612,6 +2648,8 @@ void llama_kv_cache_kvarn::state_read_sinfo(
     }
     metadata_prepared->state_read_sinfo(io, seq_id, flags, sinfos_out, sinfos_in);
     const auto & state_cell_remap_pairs = metadata_prepared->get_state_cell_remap();
+    llama_restore_metadata_size remap_budget; remap_budget.nodes(state_cell_remap_pairs.size());
+    remap_budget.add(state_cell_remap_pairs.size(), 2*sizeof(void *)); io.reserve_metadata(remap_budget.bytes);
     std::unordered_map<uint32_t, uint32_t> state_cell_remap(
             state_cell_remap_pairs.begin(), state_cell_remap_pairs.end());
     std::vector<std::vector<int32_t>> exact_destinations = metadata_prepared->take_restored_tail_payload_slots();
@@ -2641,6 +2679,7 @@ void llama_kv_cache_kvarn::state_read_sinfo(
         throw std::runtime_error("invalid KVarN cache stream count");
     }
 
+    llama_restore_metadata_size streams_budget; streams_budget.add(n_saved_streams, sizeof(uint32_t)); io.reserve_metadata(streams_budget.bytes);
     std::vector<uint32_t> saved_streams(n_saved_streams);
     for (uint32_t & stream : saved_streams) {
         io.read(&stream, sizeof(stream));
@@ -2740,6 +2779,7 @@ void llama_kv_cache_kvarn::state_read_sinfo(
         if (n_selective_stage_cells > uint64_t(saved_stage_groups)*KVAR_N_GROUP) {
             throw std::runtime_error("invalid KVarN selective stage row count");
         }
+        llama_restore_reserve_vector(io, selective_stage_cells, n_selective_stage_cells);
         selective_stage_cells.resize(n_selective_stage_cells);
         std::set<uint32_t> source_cells;
         std::set<uint32_t> stage_rows;
@@ -2761,6 +2801,7 @@ void llama_kv_cache_kvarn::state_read_sinfo(
         if (n_selective_record_groups > n_groups_per_stream) {
             throw std::runtime_error("invalid KVarN selective record group count");
         }
+        llama_restore_reserve_vector(io, selective_record_groups, n_selective_record_groups);
         selective_record_groups.resize(n_selective_record_groups);
         std::set<uint32_t> unique_groups;
         for (uint32_t & group : selective_record_groups) {
@@ -2804,6 +2845,13 @@ void llama_kv_cache_kvarn::state_read_sinfo(
         throw std::runtime_error("full KVarN state contains selective rows");
     }
 
+    size_t restored_count = 0;
+    for (uint32_t stream = 0; stream < n_stream; ++stream) { restored_count += metadata_prepared->get_cells(stream).get_used(); }
+    llama_restore_metadata_size stage_budget;
+    stage_budget.nodes(restored_count*3); stage_budget.nodes(selective_stage_cells.size()*2);
+    stage_budget.nodes(selective_record_groups.size()*2); stage_budget.add(restored_count,64);
+    io.reserve_metadata(stage_budget.bytes);
+    size_t reserved_row_bytes = 0;
     std::unordered_map<uint32_t, uint32_t> desired_stage_rows;
     std::unordered_map<uint32_t, uint32_t> install_stage_rows;
     if ((state_kind == KVAR_N_STATE_STAGE_ONLY_PARTIAL ||
@@ -2962,6 +3010,7 @@ void llama_kv_cache_kvarn::state_read_sinfo(
                         }
                         io.read_tensor(tensor, offset, row_size);
                     } else {
+                        if (row_size > reserved_row_bytes) { io.reserve_metadata(row_size - reserved_row_bytes); reserved_row_bytes = row_size; }
                         std::vector<uint8_t> row(row_size);
                         io.read(row.data(), row.size());
                         if (install) {
@@ -3004,6 +3053,10 @@ void llama_kv_cache_kvarn::state_read_sinfo(
         }
     }
 
+    if (!metadata->logical_state_swap_compatible(*metadata_prepared)) {
+        throw std::runtime_error("KVarN prepared metadata cannot be published atomically");
+    }
+    io.reserve_metadata(256);
     auto prepared_owner = std::make_shared<std::unique_ptr<llama_kv_cache>>(std::move(metadata_prepared));
     const size_t exact_destination_runs = kvarn_exact_tail_destination_runs(exact_destinations);
     const char * log_function = __func__;
@@ -3011,9 +3064,9 @@ void llama_kv_cache_kvarn::state_read_sinfo(
     io.on_commit([this, prepared_owner, state_kind, version, n_exact_payloads,
                   n_selective_stage_cells, selective_stage_bytes,
                   log_function,
-                  exact_payload_bytes, exact_destination_runs, exact_tensor_ops, on_device]() mutable {
-        metadata->swap_logical_state_from(**prepared_owner);
-        LLAMA_LOG_DEBUG(
+                  exact_payload_bytes, exact_destination_runs, exact_tensor_ops, on_device]() mutable noexcept {
+        metadata->swap_logical_state_unchecked(**prepared_owner);
+        try { LLAMA_LOG_DEBUG(
                 "%s: KVarN state restore: kind=%s version=%u stage_rows=%u stage_bytes=%llu "
                 "payloads=%u tail_bytes=%llu runs=%zu tensor_ops=%zu device=%s\n",
                 log_function, state_kind == KVAR_N_STATE_STAGE_ONLY_PARTIAL ? "partial" :
@@ -3021,7 +3074,7 @@ void llama_kv_cache_kvarn::state_read_sinfo(
                             (state_kind == KVAR_N_STATE_RECORDS_FULL_REMAP_STAGE ? "full-remap" : "full")),
                 version, n_selective_stage_cells, (unsigned long long) selective_stage_bytes,
                 n_exact_payloads, (unsigned long long) exact_payload_bytes,
-                exact_destination_runs, exact_tensor_ops, on_device ? "true" : "false");
+                exact_destination_runs, exact_tensor_ops, on_device ? "true" : "false"); } catch (...) { /* Optional diagnostics cannot fail publication. */ }
     });
 }
 

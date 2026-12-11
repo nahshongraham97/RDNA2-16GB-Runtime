@@ -14,6 +14,7 @@
 
 #include <array>
 #include <map>
+#include <memory>
 #include <vector>
 
 struct llama_model;
@@ -22,6 +23,7 @@ class llama_moe_cache;
 
 class llama_io_read_i;
 class llama_io_write_i;
+namespace llama_storage { class stream_reader; }
 
 // "memory" as in abstract memory for the context
 struct llama_memory_i;
@@ -189,7 +191,21 @@ struct llama_context {
 
     llama_state_seq_restore_plan * state_seq_prepare_file(
             llama_seq_id seq_id, const char * filepath, llama_token * tokens_out,
-            size_t n_token_capacity, size_t * n_token_count_out, size_t * n_bytes_out);
+            size_t n_token_capacity, size_t * n_token_count_out, size_t * n_bytes_out,
+            bool storage_workspace = false);
+
+    llama_state_seq_restore_plan * state_seq_prepare_storage_buffer_file(
+            llama_seq_id seq_id, const char * filepath, uint64_t offset, uint64_t bytes);
+
+    llama_state_seq_restore_plan * state_seq_prepare_stream(
+            const std::shared_ptr<llama_storage::stream_reader> & reader,
+            const char * source_path, llama_seq_id seq_id,
+            llama_token * tokens_out, size_t n_token_capacity,
+            size_t * n_token_count_out, size_t * n_bytes_out,
+            uint64_t offset, uint64_t frame_bytes, bool private_empty);
+
+    void poison_storage_restore() noexcept { storage_restore_failed = true; }
+    bool storage_restore_is_poisoned() const noexcept { return storage_restore_failed; }
 
     bool state_load_file(
             const char * filepath,
@@ -214,6 +230,12 @@ struct llama_context {
             const char * filepath,
      const llama_token * tokens,
                 size_t   n_token_count);
+
+    size_t state_seq_write_stream(
+          llama_seq_id   seq_id,
+     const llama_token * tokens,
+                size_t   n_token_count,
+      llama_io_write_i & sink);
 
     //
     // perf
@@ -252,6 +274,9 @@ struct llama_context {
             int64_t                          t_loop_start);
 
 private:
+    // A failed cleanup cannot resume inference against dirty physical state.
+    // A new context is required; this flag is not serialized into snapshots.
+    bool storage_restore_failed = false;
     //
     // output
     //

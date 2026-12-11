@@ -28,6 +28,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <climits>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <type_traits>
@@ -59,10 +60,30 @@ struct mtmd_serialization {
     uint64_t version = MTMD_SERIALIZATION_VERSION;
     std::vector<char> data;
     size_t read_pos = 0; // cursor used when reading
+    bool count_only = false;
+    char * fixed_output = nullptr;
+    size_t fixed_capacity = 0, output_size = 0;
 
     // for writing
     mtmd_serialization(uint64_t version) : version(version) {
         write(version);
+    }
+    mtmd_serialization(uint64_t version, bool count) : version(version), count_only(count) { write(version); }
+    mtmd_serialization(uint64_t version, char * output, size_t capacity) : version(version),
+        fixed_output(output), fixed_capacity(capacity) { write(version); }
+
+    void write_bytes(const char * bytes, size_t size) {
+        if (count_only || fixed_output) {
+            if (size > std::numeric_limits<size_t>::max() - output_size) throw std::runtime_error("serialization size overflow");
+            if (fixed_output) {
+                if (size > fixed_capacity - output_size) throw std::runtime_error("serialization output is too small");
+                if (size) std::memcpy(fixed_output + output_size, bytes, size);
+            }
+            output_size += size;
+        } else if (size) data.insert(data.end(), bytes, bytes + size);
+    }
+    void write(const std::string & value) {
+        write<uint64_t>(value.size());write_bytes(value.data(),value.size());
     }
 
     // for reading
@@ -81,7 +102,7 @@ struct mtmd_serialization {
         static_assert(std::is_trivially_copyable<T>::value && !std::is_same<T, bool>::value,
             "T must be trivially copyable and not bool");
         const char * p = reinterpret_cast<const char *>(&value);
-        data.insert(data.end(), p, p + sizeof(T));
+        write_bytes(p, sizeof(T));
     }
 
     template <typename T>
@@ -111,7 +132,7 @@ bool mtmd_serialization::read<bool>() {
 template <>
 void mtmd_serialization::write<std::string>(std::string value) {
     write<uint64_t>(value.size());
-    data.insert(data.end(), value.begin(), value.end());
+    write_bytes(value.data(),value.size());
 }
 template <>
 std::string mtmd_serialization::read<std::string>() {
@@ -5079,6 +5100,72 @@ void mtmd_input_chunk_free(mtmd_input_chunk * chunk) {
     if (chunk) {
         delete chunk;
     }
+}
+
+namespace {
+// Structural allocation accounting, not a serialized-byte multiplier. Each
+// allocator request includes64B explicit bookkeeping headroom. Private object
+// sizes come from the actual compiled types; pixel/audio buffers are NOT loaded.
+struct mtmd_storage_scan {
+    const char * bytes;size_t size,pos=0;uint64_t version=0,heap=0,allocations=0;
+    mtmd_storage_scan(const char * p,size_t n):bytes(p),size(n){if(!p)throw std::runtime_error("null media state");version=read<uint64_t>();if(version<2 || version>MTMD_SERIALIZATION_VERSION)throw std::runtime_error("media state version");}
+    template<class T>T read(){if(sizeof(T)>size-pos)throw std::runtime_error("media state truncated");T value;std::memcpy(&value,bytes+pos,sizeof(value));pos+=sizeof(T);return value;}
+    bool flag(){auto n=read<uint8_t>();if(n>1)throw std::runtime_error("media state boolean");return n!=0;}
+    void skip(uint64_t n){if(n>size-pos)throw std::runtime_error("media state span");pos+=size_t(n);}
+    static uint64_t plus(uint64_t a,uint64_t b){if(b>UINT64_MAX-a)throw std::runtime_error("media allocation overflow");return a+b;}
+    static uint64_t times(uint64_t a,uint64_t b){if(b && a>UINT64_MAX/b)throw std::runtime_error("media allocation overflow");return a*b;}
+    void allocation(uint64_t n){if(n){heap=plus(heap,plus(n,64));++allocations;}}
+    uint64_t string(){const uint64_t n=read<uint64_t>();if(n>size-pos)throw std::runtime_error("media ID length");
+        if(n>std::string().capacity()){
+#if defined(_MSVC_STL_VERSION) || defined(_LIBCPP_VERSION)
+            if(n>UINT64_MAX-16)throw std::runtime_error("media ID allocation overflow");allocation((n+16)&~uint64_t(15));
+#elif defined(__GLIBCXX__)
+            allocation(plus(n,1));
+#else
+            throw std::runtime_error("unsupported storage string allocation ABI");
+#endif
+        }
+        const void * zero=std::memchr(bytes+pos,0,size_t(n));const uint64_t hash_bytes=zero?uint64_t(static_cast<const char *>(zero)-(bytes+pos)):n;skip(n);return hash_bytes;}
+    struct batch_info {uint64_t entries=0;int32_t last_nx=0,last_ny=0;};
+    batch_info batch(){flag();const uint64_t n=read<uint64_t>();const uint64_t wire=version>=5?38:version>=3?34:14;
+        if(n>(size-pos)/wire)throw std::runtime_error("media entry count");allocation(times(n,sizeof(mtmd_image_f32)));batch_info info;info.entries=n;
+        for(uint64_t i=0;i<n;++i){flag();flag();read<int32_t>();if(version>=3){const auto suffix=read<int32_t>();if(suffix<0 || suffix>=MTMD_SUFFIX_COUNT)throw std::runtime_error("media suffix");for(unsigned j=0;j<4;++j)read<int32_t>();}
+            info.last_nx=read<int32_t>();info.last_ny=read<int32_t>();if(version>=5){const auto audio=read<int32_t>();if(audio<0 || audio>info.last_nx)throw std::runtime_error("media audio context");}}
+        return info;}
+    uint64_t image(){allocation(sizeof(mtmd_image_tokens));read<uint32_t>();read<uint32_t>();const auto position=read<uint32_t>();if(position>=MTMD_POS_TYPE_COUNT)throw std::runtime_error("media position");read<uint32_t>();read<uint32_t>();
+        const auto id=string();const auto info=batch();if(position==MTMD_POS_TYPE_CANVAS && info.entries && (info.last_nx<=0 || info.last_ny<=0))throw std::runtime_error("media canvas divisor");return id;}
+    uint64_t audio(){allocation(sizeof(mtmd_audio_tokens));read<uint32_t>();const auto id=string();batch();
+        if(version>=4 && flag()){read<uint32_t>();read<uint32_t>();
+#if defined(_MSVC_STL_VERSION)
+            allocation(sizeof(std::_Ref_count_obj2<mtmd_audio_track>));
+#elif defined(__GLIBCXX__)
+            allocation(sizeof(std::_Sp_counted_ptr_inplace<mtmd_audio_track,std::allocator<void>,__gnu_cxx::_S_atomic>));
+#elif defined(_LIBCPP_VERSION)
+            allocation(sizeof(std::__shared_ptr_emplace<mtmd_audio_track,std::allocator<mtmd_audio_track>>));
+#else
+            throw std::runtime_error("unsupported storage shared allocation ABI");
+#endif
+            batch();}
+        return id;}
+};
+}
+
+int32_t mtmd_input_chunk_save_size(const mtmd_input_chunk * chunk,size_t * expected) {
+    if(!chunk || !expected)return -1;
+    try{mtmd_serialization count(MTMD_SERIALIZATION_VERSION,true);chunk->serialize(count);*expected=count.output_size;return 0;}catch(...){*expected=0;return -1;}
+}
+int32_t mtmd_input_chunk_save_to_buffer(const mtmd_input_chunk * chunk,char * output,size_t capacity,size_t * written) {
+    if(written)*written=0;if(!chunk || !output)return -1;
+    try{mtmd_serialization writer(MTMD_SERIALIZATION_VERSION,output,capacity);chunk->serialize(writer);if(written)*written=writer.output_size;return 0;}catch(...){return -1;}
+}
+int32_t mtmd_input_chunk_load_accounting(const char * bytes,size_t size,mtmd_input_chunk_memory * out) {
+    if(!out)return -1;*out={};
+    try{mtmd_storage_scan scan(bytes,size);scan.allocation(sizeof(mtmd_input_chunk));const auto type=scan.read<uint32_t>();if(type>=MTMD_INPUT_CHUNK_TYPE_COUNT)throw std::runtime_error("media type");
+        const auto n=scan.read<uint64_t>();if(n>(size-scan.pos)/sizeof(llama_token))throw std::runtime_error("media token count");scan.allocation(mtmd_storage_scan::times(n,sizeof(llama_token)));scan.skip(n*sizeof(llama_token));
+        const bool image=scan.flag();uint64_t image_id=0,audio_id=0;if(image)image_id=scan.image();const bool audio=scan.flag();if(audio)audio_id=scan.audio();
+        if((type==MTMD_INPUT_CHUNK_TYPE_IMAGE && !image) || (type==MTMD_INPUT_CHUNK_TYPE_AUDIO && !audio) || scan.pos!=size)throw std::runtime_error("media payload mismatch/trailing bytes");
+        out->serialized_bytes=size;out->decoded_heap_bytes=scan.heap;out->allocation_count=scan.allocations;out->loader_temporary_bytes=mtmd_storage_scan::plus(size,64);out->chunk_type=type;out->hash_id_bytes=type==MTMD_INPUT_CHUNK_TYPE_IMAGE?image_id:type==MTMD_INPUT_CHUNK_TYPE_AUDIO?audio_id:0;return 0;
+    }catch(...){*out={};return -1;}
 }
 
 // returns 0 on success

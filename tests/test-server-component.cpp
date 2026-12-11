@@ -149,6 +149,78 @@ static void test_server_tokens_serialize(testing & t) {
     });
 }
 
+static void test_server_tokens_storage_accounting(testing & t) {
+    using plan = server_tokens::storage_accounting;
+    auto check_roundtrip = [&](server_tokens & source, bool media) {
+        plan save, load;
+        t.assert_true("save query", source.query_storage_accounting(save));
+        auto bounded = source.serialize_bounded();
+        t.assert_true("wire compatibility", bounded == source.serialize());
+        t.assert_equal("exact serialized bytes", bounded.size(), save.serialized_bytes);
+        t.assert_equal("exact packed bytes", bounded.size(), save.packed_bytes);
+        t.assert_true("save allocations charged", save.serialize_peak_bytes >= 2 * bounded.size());
+        t.assert_true("load query", server_tokens::query_deserialize_accounting(bounded.data(), bounded.size(), media, load));
+        t.assert_equal("token count", source.size(), load.token_count);
+        t.assert_equal("ticket composition", load.decode_peak_bytes,
+            load.packed_allocation_bytes + load.decode_additional_peak_bytes);
+        t.assert_true("retained accounted", load.decode_peak_bytes >= load.decoded_retained_bytes);
+        llama_tokens packed(bounded.size() / sizeof(llama_token));
+        std::memcpy(packed.data(), bounded.data(), bounded.size());
+        auto restored = server_tokens::deserialize(packed, media);
+        t.assert_true("decoded wire unchanged", restored.serialize() == bounded);
+        t.assert_true("decoded hashes unchanged", restored.get_prefix_hashes() == source.get_prefix_hashes());
+        t.assert_true("small save envelope rejects", !source.query_storage_accounting(save, bounded.size() - 1));
+        t.assert_true("small load envelope rejects", !server_tokens::query_deserialize_accounting(bounded.data(), bounded.size(), media, load, bounded.size() - 1));
+        auto bad = bounded;
+        uint32_t huge = UINT32_MAX;
+        std::memcpy(bad.data() + 8, &huge, sizeof(huge));
+        t.assert_true("inflated token count rejects", !server_tokens::query_deserialize_accounting(bad.data(), bad.size(), media, load));
+        bad = bounded; bad.resize(bad.size() + 4, 0);
+        t.assert_true("trailing words reject", !server_tokens::query_deserialize_accounting(bad.data(), bad.size(), media, load));
+        bad = bounded; bad[4] = 99;
+        t.assert_true("unknown version rejects", !server_tokens::query_deserialize_accounting(bad.data(), bad.size(), media, load));
+        t.assert_true("unaligned input rejects", !server_tokens::query_deserialize_accounting(bounded.data(), bounded.size() - 1, media, load));
+    };
+    server_tokens empty(llama_tokens{}, false);
+    check_roundtrip(empty, false);
+    server_tokens text(llama_tokens(1025, 7), false);
+    check_roundtrip(text, false);
+    plan load;
+    llama_tokens legacy{1,2,3};
+    t.assert_true("legacy accounting", server_tokens::query_deserialize_accounting(
+        reinterpret_cast<const char *>(legacy.data()), legacy.size()*sizeof(llama_token), false, load));
+    t.assert_equal("legacy count", legacy.size(), load.token_count);
+    t.assert_true("fixed 16MiB cap cannot be raised", !server_tokens::query_deserialize_accounting(
+        reinterpret_cast<const char *>(legacy.data()), server_tokens::storage_envelope_limit + 4, false, load, SIZE_MAX));
+    mtmd::input_chunks chunks(mtmd_test_create_input_chunks());
+    for (size_t i=0; i<2; ++i) {
+        size_t size=0, old_size=0, written=0;
+        t.assert_equal("nonallocating media size", 0, mtmd_input_chunk_save_size(chunks[i], &size));
+        t.assert_equal("ordinary media size", 0, mtmd_input_chunk_save(chunks[i], nullptr, 0, &old_size));
+        t.assert_equal("same media size", old_size, size);
+        std::vector<char> direct(size), ordinary(size);
+        t.assert_equal("direct media write", 0, mtmd_input_chunk_save_to_buffer(chunks[i], direct.data(), size, &written));
+        t.assert_equal("ordinary media write", 0, mtmd_input_chunk_save(chunks[i], ordinary.data(), size, &old_size));
+        t.assert_true("media bytes unchanged", direct == ordinary);
+        mtmd_input_chunk_memory memory{};
+        t.assert_equal("media structural accounting", 0, mtmd_input_chunk_load_accounting(direct.data(), direct.size(), &memory));
+        t.assert_equal("media exact serialized bytes", uint64_t(size), memory.serialized_bytes);
+        t.assert_true("media private allocations charged", memory.decoded_heap_bytes > 0);
+        t.assert_true("short media rejects", mtmd_input_chunk_load_accounting(direct.data(), direct.size()-1, &memory) != 0);
+        t.assert_true("small destination rejects", mtmd_input_chunk_save_to_buffer(chunks[i], direct.data(), size-1, &written) != 0);
+        direct.push_back(0);
+        t.assert_true("media trailing byte rejects", mtmd_input_chunk_load_accounting(direct.data(), direct.size(), &memory) != 0);
+    }
+    server_tokens media(llama_tokens(60, 8), true);
+    media.push_back(chunks[1]); media.insert(llama_tokens(130, 9));
+    check_roundtrip(media, true);
+    auto data=media.serialize_bounded();
+    t.assert_true("media requires capability", !server_tokens::query_deserialize_accounting(data.data(), data.size(), false, load));
+    uint32_t invalid_key=UINT32_MAX;
+    std::memcpy(data.data()+16+media.size()*sizeof(llama_token), &invalid_key, sizeof(invalid_key));
+    t.assert_true("out of range media key rejects", !server_tokens::query_deserialize_accounting(data.data(), data.size(), true, load));
+}
+
 static void test_server_tokens_clone(testing & t) {
     server_tokens st(llama_tokens{1, 2, 3}, false);
     server_tokens cl = st.clone();
@@ -240,6 +312,7 @@ static void test_server_tokens(testing & t) {
     t.test("keep_first",    test_server_tokens_keep_first);
     t.test("common_prefix", test_server_tokens_common_prefix);
     t.test("serialize",     test_server_tokens_serialize);
+    t.test("storage_accounting", test_server_tokens_storage_accounting);
     t.test("clone",         test_server_tokens_clone);
     t.test("prefix_hashes", test_server_tokens_prefix_hashes);
 }

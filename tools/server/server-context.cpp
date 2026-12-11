@@ -14,6 +14,7 @@
 #include "server-realtime.h"
 #include "server-schema.h"
 #include "server-slot-sched.h"
+#include "server-checkpoint-storage.h"
 #include "server-stream.h"
 #include "server-memory-archive.h"
 
@@ -22,6 +23,12 @@
 #include "fit.h"
 #include "llama.h"
 #include "../../src/llama-ext.h" // staging API: llama_get_embeddings_pool_span
+#include "../../src/llama-state-stream.h"
+#include "../../src/llama-io-storage.h"
+#include "../../src/llama-storage-status.h"
+extern "C" {
+#include "vendor/hash/sha256/sha256.h"
+}
 #include "log.h"
 #include "sampling.h"
 #include "speculative.h"
@@ -2596,9 +2603,9 @@ static bool add_mtmd_chunk(const server_slot & slot, const mtmd_input_chunk * ch
 // and the slot's private capture/restore code without exposing slot internals.
 static bool server_auto_ssd_prefix_hash(const server_tokens &input,size_t count,std::string &hash) {
     if(count==0 || count>input.size() || count>server_auto_ssd::max_prefix_count)return false;
-    auto prefix=input.clone();prefix.keep_first(count);
-    std::string bytes;bytes.reserve(count*sizeof(llama_token));
-    auto append=[&](const void *p,size_t n){bytes.append(static_cast<const char*>(p),n);};
+    const auto &prefix=input;
+    sha256_t digest;sha256_init(&digest);
+    auto append=[&](const void *p,size_t n){sha256_update(&digest,static_cast<const unsigned char*>(p),n);};
     for(size_t i=0;i<count;){
         const auto token=prefix[i];append(&token,sizeof(token));
         if(token!=LLAMA_TOKEN_NULL){++i;continue;}
@@ -2606,7 +2613,8 @@ static bool server_auto_ssd_prefix_hash(const server_tokens &input,size_t count,
         const auto n=mtmd_input_chunk_get_n_tokens(chunk.get());if(n==0 || i+n>count)return false;
         const std::string_view id=mtmd_input_chunk_get_id(chunk.get());const uint64_t fields[]={i,n,uint64_t(mtmd_input_chunk_get_n_pos(chunk.get())),id.size()};append(fields,sizeof(fields));append(id.data(),id.size());i+=n;
     }
-    hash=hash_sha256_hex(bytes.data(),bytes.size());return true;
+    std::array<unsigned char,32> result;sha256_final(&digest,result.data());
+    hash=server_auto_ssd::storage_hex(result);return true;
 }
 
 struct server_context_impl {
@@ -2687,6 +2695,33 @@ public:
         metrics.reset_bucket();
     }
 
+    json storage_status_snapshot() const {
+        std::lock_guard<std::mutex> guard(storage_status_mutex);
+        auto result = storage_status;
+        const auto workspace = llama_storage::shared_workspace().snapshot();
+        result["workspace"] = {{"limit_bytes",workspace.limit_bytes},
+            {"reserved_bytes",workspace.reserved_bytes},{"peak_reserved_bytes",workspace.peak_reserved_bytes}};
+        const auto history=llama_storage::snapshot_stream_transfers();
+        result["stream_history_available"]=history.available;
+        result["stream_sequence"]=history.latest_sequence;
+        auto & streams=result["recent_streams"]=json::array();
+        for(size_t i=0;i<history.count;++i){
+            const auto & record=history.records[i];
+            const char * stage="none";
+            switch(record.stage){
+                case llama_storage::stream_transfer_stage::payload_finished:stage="payload_finished";break;
+                case llama_storage::stream_transfer_stage::fully_verified:stage="fully_verified";break;
+                case llama_storage::stream_transfer_stage::manifest_published:stage="manifest_published";break;
+                case llama_storage::stream_transfer_stage::failed_or_cancelled:stage="failed_or_cancelled";break;
+                default:break;
+            }
+            streams.push_back({{"sequence",record.sequence},{"direction",record.direction==LLAMA_STORAGE_READ?"read":"write"},
+                {"stage",stage},{"succeeded",record.succeeded},{"reason",record.reason.data()},
+                {"metrics",json::parse(server_auto_ssd::storage_metrics_json(record.metrics).dump())}});
+        }
+        return result;
+    }
+
 private:
     // note: accessing these fields outside of this class is not thread-safe
     // use server_context methods instead
@@ -2702,6 +2737,73 @@ private:
     std::map<std::string,server_auto_ssd::policy> auto_ssd_caches;
     std::vector<auto_ssd_boundary> auto_ssd_targets;
     std::string auto_ssd_tool_hash;
+
+    // HTTP readers use only this bounded copy, never the model-thread policy,
+    // stream reader or cache map. Keep telemetry failure out of state commits.
+    mutable std::mutex storage_status_mutex;
+    json storage_status = {{"required",true},{"state","awaiting_request"},
+        {"scope","last_observed_model"},{"recent_transfers",json::array()}};
+
+    void record_storage_state(const std::string & state, const std::string & reason) noexcept {
+        try {
+            std::lock_guard<std::mutex> guard(storage_status_mutex);
+            storage_status["state"] = state;
+            storage_status["reason"] = reason;
+            storage_status["enabled"] = auto_ssd.enabled;
+            storage_status["model_id"] = auto_ssd.model_id;
+        } catch (...) { /* Observability must not invalidate a native commit. */ }
+    }
+
+    void record_storage_transfer(const server_auto_ssd::policy & cache,
+            const char * direction, bool succeeded, const std::string & reason,
+            double elapsed_ms, const json & observed_metrics) noexcept {
+        try {
+            auto metrics = succeeded ? observed_metrics : json::object(); // Never report stale success metrics for a refusal.
+            json transfer = {{"direction",direction},{"kind",cache.kind},{"model_id",cache.model_id},
+                {"succeeded",succeeded},{"reason",reason},{"operation_ms",elapsed_ms},{"metrics",std::move(metrics)}};
+            if(succeeded && elapsed_ms>0 && observed_metrics.contains("physical_bytes"))
+                transfer["operation_physical_MB_per_second"]=observed_metrics.at("physical_bytes").get<uint64_t>()/(elapsed_ms*1000.0);
+            std::lock_guard<std::mutex> guard(storage_status_mutex);
+            storage_status["state"] = cache.enabled ? "ready" : "policy_unavailable";
+            storage_status["enabled"] = cache.enabled;
+            storage_status["model_id"] = cache.model_id;
+            auto & recent = storage_status["recent_transfers"];
+            recent.push_back(std::move(transfer));
+            if (recent.size() > 8) recent.erase(size_t(0));
+            if (succeeded) {
+                const auto & measured = recent.back().at("metrics");
+                if (measured.contains("profile")) storage_status["profile"] = measured.at("profile");
+            }
+        } catch (...) { /* Bounded telemetry is best effort, not publication. */ }
+    }
+
+    void record_storage_save(server_auto_ssd::policy & cache, bool succeeded,
+            const std::string & reason, double elapsed_ms, const llama_storage_export_stats & exported) noexcept {
+        if(succeeded)llama_storage::record_stream_transfer(cache.storage_state.metrics,LLAMA_STORAGE_WRITE,true,
+            llama_storage::stream_transfer_stage::manifest_published,reason.c_str());
+        try {
+            cache.last_stream_metrics["tensor_export"]={{"host_bytes",exported.host_bytes},{"host_ms",exported.host_ms},
+                {"device_bytes",exported.device_bytes},{"device_ms",exported.device_ms},
+                {"unknown_bytes",exported.unknown_bytes},{"unknown_ms",exported.unknown_ms}};
+            record_storage_transfer(cache,"save",succeeded,reason,elapsed_ms,json::parse(cache.last_stream_metrics.dump()));
+        } catch (...) { /* Native payload/manifest publication has already finished. */ }
+    }
+
+    void record_storage_restore(const server_auto_ssd::policy & cache, bool private_epoch,
+            const std::string & reason, double elapsed_ms, size_t reused_tokens,
+            const llama_storage_restore_stats & target, const llama_storage_restore_stats & draft) noexcept {
+        try {
+            auto metrics=json::parse(server_auto_ssd::storage_metrics_json(cache.storage_reader->metrics()).dump());
+            metrics["restore_path"]=private_epoch?"private_empty_single_pass":"verified_two_pass";
+            metrics["reused_tokens"]=reused_tokens;
+            metrics["native_prepare_ms"]=target.prepare_ms+draft.prepare_ms;
+            metrics["deserialize_ms"]=target.deserialize_ms+draft.deserialize_ms;
+            metrics["deserialize_definition"]="metadata/parser wall interval excluding source/tensor API calls; not CPU cycles";
+            metrics["tensor_copy_ms"]=target.tensor_copy_ms+draft.tensor_copy_ms;
+            metrics["tensor_copy_bytes"]=target.tensor_copy_bytes+draft.tensor_copy_bytes;
+            record_storage_transfer(cache,"restore",true,reason,elapsed_ms,metrics);
+        } catch (...) { /* Telemetry cannot roll back a successful paired commit. */ }
+    }
 
 
     // note: keep these alive - they determine the lifetime of the model, context, etc.
@@ -4690,7 +4792,8 @@ private:
     static constexpr uint32_t SLOT_CKPT_MAGIC   = 0x504b4353;
     static constexpr uint32_t SLOT_CKPT_VERSION = 1;
 
-    static bool ckpt_read(std::ifstream & ifs, void * dst, size_t size, size_t & n_read) {
+    template<typename Input>
+    static bool ckpt_read(Input & ifs, void * dst, size_t size, size_t & n_read) {
         if (!ifs.read((char *) dst, size)) {
             return false;
         }
@@ -4714,8 +4817,16 @@ private:
         n_written += size;
     }
 
-    template<typename Buffer>
-    static void ckpt_write_buf(std::ofstream & ofs, const Buffer & buf, size_t & n_written) {
+    static void ckpt_write(llama_io_write_i & sink, const void * src, size_t size, size_t & n_written) {
+        if (size > std::numeric_limits<size_t>::max() - n_written) {
+            throw std::overflow_error("context checkpoint stream size overflow");
+        }
+        sink.write(src, size);
+        n_written += size;
+    }
+
+    template<typename Sink, typename Buffer>
+    static void ckpt_write_buf(Sink & ofs, const Buffer & buf, size_t & n_written) {
         const uint64_t n = buf.size();
         ckpt_write(ofs, &n, sizeof(n), n_written);
         if (n > 0) {
@@ -4748,11 +4859,43 @@ private:
         return bytes;
     }
 
+    template<typename Sink>
+    size_t write_slot_checkpoint_payload(Sink & sink, const server_prompt & prompt,
+            int64_t max_tokens) const {
+        const size_t append_size = slot_checkpoint_append_size(prompt, max_tokens);
+        if (append_size == 0) {
+            return 0;
+        }
+        size_t n_written = 0;
+        const uint32_t magic   = SLOT_CKPT_MAGIC;
+        const uint32_t version = SLOT_CKPT_VERSION;
+        const uint32_t count   = (uint32_t) std::count_if(prompt.checkpoints.begin(), prompt.checkpoints.end(),
+                [max_tokens](const auto & ckpt) { return ckpt && ckpt->n_tokens > 0 && ckpt->n_tokens <= max_tokens; });
+        ckpt_write(sink, &magic,   sizeof(magic),   n_written);
+        ckpt_write(sink, &version, sizeof(version), n_written);
+        ckpt_write(sink, &count,   sizeof(count),   n_written);
+        for (const auto & ckpt : prompt.checkpoints) {
+            if (!ckpt || ckpt->n_tokens <= 0 || ckpt->n_tokens > max_tokens) {
+                continue;
+            }
+            const auto & cur = *ckpt;
+            ckpt_write(sink, &cur.n_tokens, sizeof(cur.n_tokens), n_written);
+            ckpt_write(sink, &cur.pos_min,  sizeof(cur.pos_min),  n_written);
+            ckpt_write(sink, &cur.pos_max,  sizeof(cur.pos_max),  n_written);
+            ckpt_write_buf(sink, cur.data_tgt,  n_written);
+            ckpt_write_buf(sink, cur.data_dft,  n_written);
+            ckpt_write_buf(sink, cur.data_spec, n_written);
+        }
+        if (n_written != append_size) {
+            throw std::runtime_error("context checkpoint stream size changed while serializing");
+        }
+        return n_written;
+    }
+
     bool save_slot_checkpoints(const std::string & filepath, const server_prompt & prompt,
             int64_t max_tokens, size_t & n_written) const {
         n_written = 0;
-        const size_t append_size = slot_checkpoint_append_size(prompt, max_tokens);
-        if (append_size == 0) {
+        if (slot_checkpoint_append_size(prompt, max_tokens) == 0) {
             return true;
         }
         std::ofstream ofs(std::filesystem::u8path(filepath), std::ios::binary | std::ios::app);
@@ -4760,25 +4903,7 @@ private:
             SRV_WRN("failed to append context checkpoints to '%s'\n", filepath.c_str());
             return false;
         }
-        const uint32_t magic   = SLOT_CKPT_MAGIC;
-        const uint32_t version = SLOT_CKPT_VERSION;
-        const uint32_t count   = (uint32_t) std::count_if(prompt.checkpoints.begin(), prompt.checkpoints.end(),
-                [max_tokens](const auto & ckpt) { return ckpt && ckpt->n_tokens > 0 && ckpt->n_tokens <= max_tokens; });
-        ckpt_write(ofs, &magic,   sizeof(magic),   n_written);
-        ckpt_write(ofs, &version, sizeof(version), n_written);
-        ckpt_write(ofs, &count,   sizeof(count),   n_written);
-        for (const auto & ckpt : prompt.checkpoints) {
-            if (!ckpt || ckpt->n_tokens <= 0 || ckpt->n_tokens > max_tokens) {
-                continue;
-            }
-            const auto & cur = *ckpt;
-            ckpt_write(ofs, &cur.n_tokens, sizeof(cur.n_tokens), n_written);
-            ckpt_write(ofs, &cur.pos_min,  sizeof(cur.pos_min),  n_written);
-            ckpt_write(ofs, &cur.pos_max,  sizeof(cur.pos_max),  n_written);
-            ckpt_write_buf(ofs, cur.data_tgt,  n_written);
-            ckpt_write_buf(ofs, cur.data_dft,  n_written);
-            ckpt_write_buf(ofs, cur.data_spec, n_written);
-        }
+        n_written = write_slot_checkpoint_payload(ofs, prompt, max_tokens);
         ofs.flush();
         // close can report a delayed write failure as well.
         ofs.close();
@@ -4786,8 +4911,8 @@ private:
             SRV_WRN("failed to append context checkpoints to '%s' - the appendix is incomplete\n", filepath.c_str());
             return false;
         }
-        SRV_INF("appended %u context checkpoint(s) (%.3f MiB) to '%s'\n",
-                count, (float) n_written / 1024 / 1024, filepath.c_str());
+        SRV_INF("appended context checkpoints (%.3f MiB) to '%s'\n",
+                (float) n_written / 1024 / 1024, filepath.c_str());
         return true;
     }
 
@@ -4851,6 +4976,82 @@ private:
             SRV_WRN("unable to read context checkpoint appendix in '%s': %s - ignored\n", filepath.c_str(), err.what());
             return 0;
         }
+    }
+
+    struct storage_checkpoint_input {
+        std::shared_ptr<llama_storage::stream_reader> source;
+        uint64_t cursor = 0, limit = 0;
+        bool read(char * destination, size_t bytes) {
+            if (cursor > limit || bytes > limit - cursor) return false;
+            source->read_at(cursor, destination, bytes);
+            cursor += bytes;
+            return true;
+        }
+    };
+
+    struct legacy_checkpoint_reader {
+        static constexpr size_t buffer_bytes=64*1024;
+        // Both SSD callers retain policy.legacy_reader_pin (file + ancestors)
+        // from before SHA verification through this adapter's destruction.
+        // No private llama_file symbols cross the server/core DLL boundary.
+        llama_storage::workspace_ticket control;
+        std::array<char,buffer_bytes> buffer{};
+        std::ifstream file;
+        uint64_t size=0;
+        static llama_storage::workspace_ticket reserve_control(){
+            auto ticket=llama_storage::shared_workspace().try_acquire(buffer_bytes+sizeof(std::ifstream)+1024);
+            if(!ticket)throw std::runtime_error("legacy checkpoint reader control workspace is busy");
+            return ticket;
+        }
+        explicit legacy_checkpoint_reader(const std::string &path):control(reserve_control()) {
+            const auto source=std::filesystem::u8path(path);
+            size=std::filesystem::file_size(source);
+            if(size>server_auto_ssd::max_file_limit)throw std::runtime_error("legacy checkpoint source exceeds file limit");
+            file.open(source,std::ios::binary);
+            if(!file)throw std::runtime_error("legacy checkpoint source unavailable");
+            // Pinned MSVC filebuf refuses setbuf before open; configure it
+            // immediately after opening, before ANY seek/read or lazy buffer.
+            if(!file.rdbuf()->pubsetbuf(buffer.data(),std::streamsize(buffer.size())))
+                throw std::runtime_error("legacy checkpoint bounded file buffer refused");
+        }
+        uint64_t logical_size()const noexcept{return size;}
+        void read_at(uint64_t offset,void *destination,size_t bytes){
+            if(offset>size || bytes>size-offset || offset>uint64_t(std::numeric_limits<std::streamoff>::max()) ||
+                bytes>uint64_t(std::numeric_limits<std::streamsize>::max()) || (bytes && !destination))
+                throw std::runtime_error("legacy checkpoint range exceeds pinned source");
+            file.clear();file.seekg(std::streamoff(offset),std::ios::beg);
+            if(!file || (bytes && !file.read(static_cast<char*>(destination),std::streamsize(bytes))))
+                throw std::runtime_error("legacy checkpoint source seek/read failed");
+        }
+    };
+
+    size_t load_slot_checkpoints_stream(const std::shared_ptr<llama_storage::stream_reader> & source,
+            size_t offset, size_t bytes, server_prompt & prompt,
+            std::vector<llama_storage::workspace_ticket> & reservations) const {
+        if (!bytes) return 0;
+        try {
+            if(!source)throw std::runtime_error("authenticated checkpoint source unavailable");
+            auto state=server_checkpoint_storage::scan(*source,offset,bytes,size_t(prompt.n_tokens()),prompt.tokens.pos_next());
+            auto prepared=server_checkpoint_storage::materialize(*source,state,size_t(std::max(0,params_base.n_ctx_checkpoints)),
+                server_checkpoint_storage::resident_admit);
+            reservations.push_back(std::move(state.workspace));
+            prompt.checkpoints=std::move(prepared);
+            return size_t(state.frame_bytes);
+        } catch(const std::exception &error) {
+            SRV_WRN("invalid authenticated checkpoint appendix: %s\n",error.what());throw;
+        }
+    }
+
+    size_t load_slot_checkpoints_storage_legacy(const std::string &path,size_t offset,server_prompt &prompt,
+            std::vector<llama_storage::workspace_ticket> &reservations) const {
+        try {
+            legacy_checkpoint_reader reader(path);if(offset>reader.logical_size())return 0;
+            auto state=server_checkpoint_storage::scan(reader,offset,reader.logical_size()-offset,size_t(prompt.n_tokens()),
+                prompt.tokens.pos_next(),nullptr,nullptr,false);
+            auto prepared=server_checkpoint_storage::materialize(reader,state,size_t(std::max(0,params_base.n_ctx_checkpoints)),
+                server_checkpoint_storage::resident_admit);
+            reservations.push_back(std::move(state.workspace));prompt.checkpoints=std::move(prepared);return size_t(state.frame_bytes);
+        }catch(const std::exception &error){SRV_WRN("invalid legacy checkpoint appendix: %s\n",error.what());return 0;}
     }
 
     // the live draft state follows the checkpoints: the full draft context and the speculative state
@@ -4932,26 +5133,119 @@ private:
         const bool requested=p.has_dft() || p.has_synth() || std::any_of(p.types.begin(),p.types.end(),[](auto t){return t!=COMMON_SPECULATIVE_TYPE_NONE;});
         return (!requested && !spec && !ctx_dft) || auto_ssd_ngram_rebuild() || auto_ssd_owned_mtp();
     }
-    uint64_t auto_ssd_spec_estimate(const server_slot &slot) const {
-        if(!spec)return 0;
-        std::vector<uint8_t> state;common_speculative_get_state(spec.get(),slot.id,state);
-        if(state.size()>server_auto_ssd::max_spec_state)throw std::runtime_error("speculative state exceeds bounded SSD workspace");
-        const auto bytes=slot.draft_owns_state?llama_state_seq_get_size_ext(ctx_dft,slot.id,LLAMA_STATE_SEQ_FLAGS_NONE):0;
-        return 24+uint64_t(state.size())+(slot.draft_owns_state?uint64_t(bytes)+12:0);
-    }
-    size_t auto_ssd_save_spec(const std::filesystem::path &file,const server_slot &slot) const {
-        if(!spec)return 0;
-        std::vector<uint8_t> state;common_speculative_get_state(spec.get(),slot.id,state);
-        if(state.size()>server_auto_ssd::max_spec_state)throw std::runtime_error("speculative state exceeds bounded SSD workspace");
-        std::unique_ptr<server_auto_ssd::draft_file> draft;
-        if(slot.draft_owns_state){
-            const auto bytes=llama_state_seq_get_size_ext(ctx_dft,slot.id,LLAMA_STATE_SEQ_FLAGS_NONE);
-            if(bytes>server_auto_ssd::max_file_limit-12 || !server_auto_ssd::disk_admit(uint64_t(bytes)+12,std::filesystem::space(file.parent_path()).available))throw std::runtime_error("draft bridge would cross disk reserve/file limit");
-            draft=std::make_unique<server_auto_ssd::draft_file>(file);llama_token dummy=0;
-            const auto written=llama_state_seq_save_file(ctx_dft,draft->path.u8string().c_str(),slot.id,&dummy,0);
-            if(written==0 || written!=std::filesystem::file_size(draft->path))throw std::runtime_error("incomplete native draft sequence file");
+    struct auto_ssd_stream_layout {
+        uint64_t target_bytes = 0;
+        uint64_t draft_bytes = 0;
+        uint64_t checkpoint_bytes = 0;
+        uint64_t logical_bytes = 0;
+        llama_storage::workspace_ticket speculative_workspace;
+        std::vector<uint8_t> speculative_state;
+    };
+
+    static uint64_t auto_ssd_sequence_file_bytes(llama_context * ctx, llama_seq_id seq_id, size_t tokens) {
+        if (tokens > std::numeric_limits<uint32_t>::max()) {
+            throw std::runtime_error("streamed snapshot token count exceeds file format");
         }
-        return server_auto_ssd::append_draft_file(file,draft?draft->path:std::filesystem::path{},state);
+        const uint64_t payload = llama_state_seq_get_size_ext(ctx, seq_id, LLAMA_STATE_SEQ_FLAGS_NONE);
+        // The buffer API counts its 8-byte magic/sequence envelope. The file
+        // representation instead has a 12-byte version/token-count header.
+        if (payload < 8 || uint64_t(tokens) > (server_auto_ssd::max_file_limit - 4) / sizeof(llama_token) ||
+                payload > server_auto_ssd::max_file_limit - 4 - uint64_t(tokens) * sizeof(llama_token)) {
+            throw std::runtime_error("streamed snapshot size is unavailable or exceeds its file limit");
+        }
+        return payload + 4 + uint64_t(tokens) * sizeof(llama_token);
+    }
+
+    auto_ssd_stream_layout auto_ssd_prepare_stream_layout(const server_slot & slot,
+            const llama_tokens & packed, const server_prompt & prompt, int64_t max_tokens) const {
+        auto_ssd_stream_layout result;
+        result.target_bytes = auto_ssd_sequence_file_bytes(ctx_tgt, slot.id, packed.size());
+        result.checkpoint_bytes = slot_checkpoint_append_size(prompt, max_tokens);
+        result.logical_bytes = result.target_bytes;
+        const auto add = [&](uint64_t bytes) {
+            if (bytes > server_auto_ssd::max_file_limit - result.logical_bytes) {
+                throw std::runtime_error("streamed snapshot appendix exceeds the file limit");
+            }
+            result.logical_bytes += bytes;
+        };
+        add(result.checkpoint_bytes);
+        if (spec) {
+            common_speculative_state_workspace bounds;
+            if (!common_speculative_state_workspace_query(spec.get(),slot.id,bounds) ||
+                    bounds.serialized_bytes > server_auto_ssd::max_spec_state) {
+                throw std::runtime_error("streamed speculative state has no bounded export contract");
+            }
+            result.speculative_workspace = llama_storage::shared_workspace().try_acquire(bounds.export_output_bytes);
+            if (bounds.export_output_bytes && !result.speculative_workspace) {
+                throw std::runtime_error("streamed snapshot speculative workspace is busy");
+            }
+            {
+                auto scratch=llama_storage::shared_workspace().try_acquire(bounds.export_scratch_bytes);
+                if(bounds.export_scratch_bytes && !scratch)throw std::runtime_error("streamed speculative export scratch is busy");
+                common_speculative_get_state(spec.get(), slot.id, result.speculative_state);
+            }
+            if (result.speculative_state.size() > server_auto_ssd::max_spec_state ||
+                    result.speculative_state.size() != bounds.serialized_bytes ||
+                    result.speculative_state.capacity() > result.speculative_workspace.bytes()) {
+                throw std::runtime_error("streamed snapshot speculative state exceeds bounded workspace");
+            }
+            if (slot.draft_owns_state) {
+                result.draft_bytes = auto_ssd_sequence_file_bytes(ctx_dft, slot.id, 0);
+            }
+            add(24);
+            add(result.draft_bytes);
+            add(result.speculative_state.size());
+        }
+        return result;
+    }
+
+    size_t auto_ssd_write_stream(llama_storage::stream_writer & writer, const server_slot & slot,
+            const llama_tokens & packed, const server_prompt & prompt, int64_t max_tokens,
+            const auto_ssd_stream_layout & layout, llama_storage_export_stats & exported) const {
+        llama_io_write_storage sink(writer);
+        struct export_report {
+            const llama_io_write_storage & sink;llama_storage_export_stats & out;
+            ~export_report(){out=sink.export_stats();}
+        } report{sink,exported};
+        const size_t target = llama_state_seq_write_stream(ctx_tgt, slot.id,
+                packed.data(), packed.size(), sink);
+        if (target != layout.target_bytes) {
+            throw std::runtime_error("target snapshot size changed during streamed export");
+        }
+        if (write_slot_checkpoint_payload(sink, prompt, max_tokens) != layout.checkpoint_bytes) {
+            throw std::runtime_error("checkpoint appendix changed during streamed export");
+        }
+        if (spec) {
+            const uint32_t magic = server_auto_ssd::draft_magic;
+            const uint32_t version = server_auto_ssd::draft_stream_version;
+            const uint64_t spec_bytes = layout.speculative_state.size();
+            sink.write(&magic, sizeof(magic));
+            sink.write(&version, sizeof(version));
+            sink.write(&layout.draft_bytes, sizeof(layout.draft_bytes));
+            if (layout.draft_bytes) {
+                if (llama_state_seq_write_stream(ctx_dft, slot.id, nullptr, 0, sink) != layout.draft_bytes) {
+                    throw std::runtime_error("draft snapshot size changed during streamed export");
+                }
+            }
+            sink.write(&spec_bytes, sizeof(spec_bytes));
+            if (spec_bytes) {
+                sink.write(layout.speculative_state.data(), size_t(spec_bytes));
+            }
+        }
+        // Flush the shared metadata batch only after target, checkpoint and
+        // optional draft/spec appendices have all been produced. Destruction
+        // never performs fallible I/O; publication requires this explicit end.
+        sink.finish_metadata();
+        if (sink.n_bytes() != layout.logical_bytes) {
+            throw std::runtime_error("streamed snapshot generation is incomplete");
+        }
+        return sink.n_bytes();
+    }
+
+    server_auto_ssd::json auto_ssd_stream_frames(const auto_ssd_stream_layout & layout) const {
+        return {{"target_bytes",layout.target_bytes},{"checkpoint_bytes",layout.checkpoint_bytes},
+                {"draft_bytes",layout.draft_bytes},{"spec_bytes",layout.speculative_state.size()},
+                {"has_spec",spec!=nullptr}};
     }
 
     // returns false to decline the task, it is offered again after the decode is done
@@ -4995,6 +5289,7 @@ private:
             std::string policy_reason;
             const auto configured_path=server_auto_ssd::runtime_policy_path(policy_reason);
             if(configured_path.empty()){
+                record_storage_state("policy_unavailable",policy_reason);
                 SRV_WRN("automatic SSD policy unavailable: %s\n",policy_reason.c_str());
                 return;
             }
@@ -5026,10 +5321,11 @@ private:
                     configured=auto_ssd.configure(generated_path,params_base.model.path,params_base.mmproj.path,config,template_meta,reason,server_auto_ssd::module_path,auto_ssd_auxiliary);
                     if(configured)SRV_WRN("automatic SSD policy fallback: configured policy rejected (%s); using runtime default\n",requested_reason.c_str());
                 }
-                if(!configured){SRV_WRN("auto_ssd policy unavailable: %s%s%s\n",reason.c_str(),default_error.empty()?"":"; default policy: ",default_error.c_str());return;}
+                if(!configured){record_storage_state("policy_unavailable",reason);SRV_WRN("auto_ssd policy unavailable: %s%s%s\n",reason.c_str(),default_error.empty()?"":"; default policy: ",default_error.c_str());return;}
                 for(const auto *kind:{"setup","turn","tools_append"}){auto_ssd_caches[kind]=auto_ssd;auto_ssd_caches[kind].select_kind(kind);}
                 for(size_t n=4096;n<=9*4096;n+=4096){const auto kind="checkpoint_"+std::to_string(n);auto_ssd_caches[kind]=auto_ssd;auto_ssd_caches[kind].select_kind(kind);}
                 SRV_INF("auto_ssd enabled: model=%s mode=incremental_pre_prompt_v1\n",auto_ssd.model_id.c_str());
+                record_storage_state("ready","configured; no transfer measured yet");
             }
             if(!auto_ssd.enabled)return;
             // Only the current conversation's rolling manifest is eligible.
@@ -5045,8 +5341,75 @@ private:
         }catch(const std::exception&e){auto_ssd_targets.clear();SRV_WRN("auto_ssd request metadata skipped: %s\n",e.what());}
     }
 
+    struct auto_ssd_restore_layout {
+        uint64_t target = 0, checkpoints = 0, draft = 0, spec = 0;
+        bool has_spec = false;
+    };
+
+    static auto_ssd_restore_layout auto_ssd_read_layout(const server_auto_ssd::policy & cache, const server_auto_ssd::json & metadata) {
+        const auto & frames = metadata.at("frames");
+        if (!frames.is_object() || frames.size() != 5 || !frames.at("has_spec").is_boolean()) {
+            throw std::runtime_error("invalid stored snapshot component layout");
+        }
+        auto_ssd_restore_layout result;
+        result.target = server_auto_ssd::storage_integer(frames,"target_bytes");
+        result.checkpoints = server_auto_ssd::storage_integer(frames,"checkpoint_bytes");
+        result.draft = server_auto_ssd::storage_integer(frames,"draft_bytes");
+        result.spec = server_auto_ssd::storage_integer(frames,"spec_bytes");
+        result.has_spec = frames.at("has_spec").get<bool>();
+        uint64_t total = result.target;
+        const auto add = [&](uint64_t bytes) {
+            if (bytes > server_auto_ssd::max_file_limit - total) throw std::runtime_error("snapshot component size overflow");
+            total += bytes;
+        };
+        if (result.target < 12 || result.target > server_auto_ssd::max_file_limit ||
+                (result.checkpoints && result.checkpoints < 12) || (result.draft && result.draft < 12) ||
+                result.spec > server_auto_ssd::max_spec_state || (!result.has_spec && (result.draft || result.spec))) {
+            throw std::runtime_error("snapshot component layout exceeds bounds");
+        }
+        add(result.checkpoints);
+        if (result.has_spec) { add(24);add(result.draft);add(result.spec); }
+        if (total != cache.storage_state.logical_bytes) throw std::runtime_error("snapshot components do not cover the logical generation");
+        return result;
+    }
+
+    struct auto_ssd_stored_spec {
+        uint64_t native_offset = 0, native_bytes = 0;
+        llama_storage::workspace_ticket workspace;
+        std::vector<uint8_t> state;
+    };
+
+    static auto_ssd_stored_spec auto_ssd_read_spec_stream(
+            const std::shared_ptr<llama_storage::stream_reader> & reader, const auto_ssd_restore_layout & layout) {
+        auto_ssd_stored_spec result;
+        if (!layout.has_spec) return result;
+        const uint64_t offset = layout.target + layout.checkpoints;
+        storage_checkpoint_input input{reader,offset,reader->logical_size()};
+        uint32_t magic = 0, version = 0;uint64_t native = 0;size_t read = 0;
+        if (!ckpt_read(input,&magic,4,read) || !ckpt_read(input,&version,4,read) ||
+                !ckpt_read(input,&native,8,read) || magic != server_auto_ssd::draft_magic ||
+                version != server_auto_ssd::draft_stream_version || native != layout.draft) {
+            throw std::runtime_error("stored speculative envelope mismatch");
+        }
+        result.native_offset = offset + 16;result.native_bytes = native;
+        input.cursor += native;
+        uint64_t bytes = 0;
+        if (!ckpt_read(input,&bytes,8,read) || bytes != layout.spec) throw std::runtime_error("stored speculative state length mismatch");
+        if (bytes) {
+            result.workspace = llama_storage::shared_workspace().try_acquire(bytes + 64);
+            if (!result.workspace) throw std::runtime_error("stored speculative state exceeds shared workspace");
+            result.state.resize(size_t(bytes));
+            if (!input.read(reinterpret_cast<char *>(result.state.data()),size_t(bytes))) throw std::runtime_error("truncated stored speculative state");
+        }
+        if (input.cursor != reader->logical_size()) throw std::runtime_error("stored speculative envelope has trailing bytes");
+        return result;
+    }
+
     bool auto_ssd_restore_prefix(server_slot &slot,const server_task &task,bool selected) noexcept {
         bool commit_started=false;
+        bool saw_generation=false,expected_restore=false;
+        const auto restore_started=ggml_time_us();
+        llama_storage::workspace_ticket reset_optimizer_workspace,reset_spec_workspace;
         common_speculative_ptr reset_ngram;
         using spec_restore_ptr=std::unique_ptr<common_speculative_state_restore_plan,decltype(&common_speculative_state_restore_plan_free)>;
         spec_restore_ptr reset_spec(nullptr,common_speculative_state_restore_plan_free);
@@ -5057,51 +5420,95 @@ private:
             if(auto_ssd_restore_task==task.id){if(!selected || auto_ssd_restore_retry)return false;auto_ssd_restore_retry=true;}
             else{auto_ssd_restore_task=task.id;auto_ssd_restore_committed=false;auto_ssd_restore_retry=false;}
             const size_t live_common=slot.prompt.tokens.get_common_prefix(task.tokens);
+            const bool private_epoch=llama_state_storage_can_write_empty(ctx_tgt) &&
+                (!auto_ssd_owned_mtp() || llama_state_storage_can_write_empty(ctx_dft));
             server_auto_ssd::lock owned(auto_ssd.dir/"auto-v3.lock");if(!owned)return false;
             struct candidate {std::string kind,hash;size_t tokens=0,keep=0;bool checked=false;bool recurrent_checkpoint=false;};std::vector<candidate> candidates;
             const bool dense=!llama_model_is_recurrent(model_tgt) && !llama_model_is_hybrid(model_tgt);
-            auto read_tokens=[&](server_auto_ssd::policy &cache,llama_tokens &packed,server_tokens &decoded)->bool {
+            struct token_workspace { llama_storage::workspace_ticket packed,decoded; };
+            auto read_tokens=[&](server_auto_ssd::policy &cache,llama_tokens &packed,server_tokens &decoded,token_workspace &workspace)->bool {
                 size_t count=0;const auto filebytes=std::filesystem::file_size(cache.state);
+                auto prepare_tokens=[&](){
+                    if(!count || count>server_auto_ssd::max_token_envelope_bytes/sizeof(llama_token))throw std::runtime_error("invalid bounded snapshot token count");
+                    workspace.packed=llama_storage::shared_workspace().try_acquire(count*sizeof(llama_token)+64);
+                    if(!workspace.packed)throw std::runtime_error("snapshot packed tokens exceed shared workspace");
+                    packed.resize(count);
+                };
+                auto decode_tokens=[&](){
+                    server_tokens::storage_accounting accounting;
+                    if(!server_tokens::query_deserialize_accounting(reinterpret_cast<const char*>(packed.data()),packed.size()*sizeof(llama_token),mctx!=nullptr,accounting,server_auto_ssd::max_token_envelope_bytes))
+                        throw std::runtime_error("snapshot decoded token metadata exceeds bounds");
+                    workspace.decoded=llama_storage::shared_workspace().try_acquire(accounting.decode_additional_peak_bytes);
+                    if(accounting.decode_additional_peak_bytes && !workspace.decoded)throw std::runtime_error("snapshot decoded tokens exceed shared workspace");
+                    decoded=server_tokens::deserialize(packed,mctx!=nullptr);return decoded.size()>0;
+                };
+                if(cache.framed_state){
+                    if(!cache.storage_reader)throw std::runtime_error("authenticated storage reader is unavailable");
+                    uint32_t header[3]={};cache.storage_reader->read_at(0,header,sizeof(header));
+                    count=header[2];
+                    if(header[0]!=LLAMA_STATE_SEQ_MAGIC || header[1]!=LLAMA_STATE_SEQ_VERSION ||
+                       count>server_auto_ssd::max_token_envelope_bytes/sizeof(llama_token) ||
+                       cache.storage_state.logical_bytes<12 || count>(cache.storage_state.logical_bytes-12)/sizeof(llama_token)){
+                        miss_reason="invalid authenticated snapshot token header";return false;
+                    }
+                    prepare_tokens();
+                    if(count)cache.storage_reader->read_at(12,packed.data(),count*sizeof(llama_token));
+                    return decode_tokens();
+                }
                 if(!llama_state_seq_load_file(ctx_tgt,cache.state.u8string().c_str(),slot.id,nullptr,0,&count) || count>filebytes/sizeof(llama_token)){miss_reason="invalid snapshot token header";return false;}
                 if(count>server_auto_ssd::max_token_envelope_bytes/sizeof(llama_token)){miss_reason="snapshot token envelope exceeds bounded metadata workspace";return false;}
                 const auto refusal=server_auto_ssd::admission_detail(filebytes,server_auto_ssd::available_ram(),server_auto_ssd::process_ram());if(!refusal.empty()){miss_reason=refusal;return false;}
-                packed.resize(std::max<size_t>(1,count));std::ifstream f(cache.state,std::ios::binary);f.seekg(12);f.read(reinterpret_cast<char*>(packed.data()),std::streamsize(count*sizeof(llama_token)));if(!f)return false;
-                decoded=server_tokens::deserialize(packed,mctx!=nullptr);return decoded.size()>0;
+                prepare_tokens();std::ifstream f(cache.state,std::ios::binary);f.seekg(12);f.read(reinterpret_cast<char*>(packed.data()),std::streamsize(count*sizeof(llama_token)));if(!f)return false;
+                return decode_tokens();
             };
             for(auto &[kind,cache]:auto_ssd_caches)try{
+                struct release_reader {server_auto_ssd::policy &cache;~release_reader(){cache.storage_reader.reset();cache.legacy_reader_pin.reset();}} release{cache};
+                if(std::filesystem::exists(cache.manifest))saw_generation=true;
                 const auto m=server_auto_ssd::read_json(cache.manifest);const auto count=m.at("tokens").get<size_t>();
-                if(m.at("schema")!=3 || m.at("fingerprint")!=auto_ssd.fingerprint || m.at("kind")!=kind || m.at("prefix_mode")!=server_auto_ssd::prefix_mode || count==0 || count>server_auto_ssd::max_prefix_count || count<=live_common)continue;
+                if((m.at("schema")!=3 && m.at("schema")!=4) || m.at("fingerprint")!=auto_ssd.fingerprint || m.at("kind")!=kind || m.at("prefix_mode")!=server_auto_ssd::prefix_mode || count==0 || count>server_auto_ssd::max_prefix_count || count<=live_common)continue;
                 std::string hash;
-                if(count<task.tokens.size() && auto_ssd_prefix_hash(task.tokens,count,hash) && m.at("prefix_sha256")==hash){candidates.push_back({kind,hash,count,count,false});continue;}
+                if(count<task.tokens.size() && auto_ssd_prefix_hash(task.tokens,count,hash) && m.at("prefix_sha256")==hash){expected_restore=true;candidates.push_back({kind,hash,count,count,false});continue;}
                 // An owned speculative epoch may only restore an exact saved
                 // prefix triple. Never trim only its target state after an edit.
                 if(auto_ssd_owned_mtp()){miss_reason="owned MTP snapshot requires an exact prefix triple";continue;}
                 // Dense caches may reuse a causal LCP after an edit. Recurrent
                 // models need a serialized safe context checkpoint at or before
                 // the shared prefix; their final recurrent state cannot roll back.
-                server_auto_ssd::json verified;std::string reason;if(!cache.cached_metadata(verified,reason)){miss_reason=reason;continue;}
-                candidate c;c.kind=kind;c.tokens=count;c.hash=m.at("prefix_sha256").get<std::string>();server_tokens decoded;llama_tokens packed;
-                if(!read_tokens(cache,packed,decoded) || decoded.size()!=count)continue;
+                server_auto_ssd::json verified;std::string reason;if(!cache.cached_metadata(verified,reason,"",!private_epoch)){miss_reason=reason;continue;}
+                candidate c;c.kind=kind;c.tokens=count;c.hash=m.at("prefix_sha256").get<std::string>();token_workspace token_reservation;server_tokens decoded;llama_tokens packed;
+                if(!read_tokens(cache,packed,decoded,token_reservation) || decoded.size()!=count)continue;
                 const size_t lcp=std::min(decoded.get_common_prefix(task.tokens),task.tokens.size()-1);
                 if(!dense){
                     size_t state_bytes=0,npacked=0;
                     using restore_ptr=std::unique_ptr<llama_state_seq_restore_plan,decltype(&llama_state_seq_restore_plan_free)>;
-                    restore_ptr state_plan(llama_state_seq_prepare_file(ctx_tgt,cache.state.u8string().c_str(),slot.id,packed.data(),packed.size(),&npacked,&state_bytes),llama_state_seq_restore_plan_free);
-                    if(!state_plan || npacked!=packed.size() || !decoded.validate(ctx_tgt)){miss_reason="native recurrent snapshot validation failed";continue;}
-                    server_prompt saved; saved.tokens=std::move(decoded);
-                    if(load_slot_checkpoints(cache.state.u8string(),state_bytes,saved)==0){miss_reason="no persisted recurrent checkpoint at a matching boundary";continue;}
-                    const auto reuse=server_prompt_plan_reuse(saved,task.tokens,prompt_reuse_alignment(),0,false);
-                    c.keep=reuse.restorable_tokens;
-                    SRV_INF("auto_ssd recurrent candidate: kind=%s saved_tokens=%zu requested_tokens=%zu common_prefix=%zu restorable_tokens=%zu checkpoints=%zu\n",
-                            kind.c_str(),count,task.tokens.size(),saved.tokens.get_common_prefix(task.tokens),c.keep,saved.checkpoints.size());
-                    std::string checkpoint_tokens;
-                    for (const auto & checkpoint : saved.checkpoints) {
-                        if (!checkpoint) continue;
-                        if (!checkpoint_tokens.empty()) checkpoint_tokens += ",";
-                        checkpoint_tokens += std::to_string(checkpoint->n_tokens);
+                    auto layout=cache.framed_state?auto_ssd_read_layout(cache,verified):auto_ssd_restore_layout{};
+                    restore_ptr state_plan(nullptr,llama_state_seq_restore_plan_free);
+                    if(cache.framed_state){
+                        // Only inspect authenticated token/checkpoint metadata
+                        // while ranking candidates. Prepare/copy the selected
+                        // native target once, after its source is pinned again.
+                        state_bytes=size_t(layout.target);npacked=packed.size();
+                    }else{
+                        state_plan.reset(llama_state_seq_prepare_storage_legacy_file(ctx_tgt,cache.state.u8string().c_str(),slot.id,packed.data(),packed.size(),&npacked,&state_bytes));
+                        if(!state_plan){miss_reason="native recurrent snapshot validation failed";continue;}
                     }
-                    SRV_INF("auto_ssd recurrent checkpoint positions: kind=%s positions=%s\n",
-                            kind.c_str(), checkpoint_tokens.c_str());
+                    if(npacked!=packed.size() || !decoded.validate(ctx_tgt)){miss_reason="native recurrent snapshot validation failed";continue;}
+                    server_checkpoint_storage::manifest checkpoint_metadata;
+                    if(cache.framed_state){
+                        checkpoint_metadata=server_checkpoint_storage::scan(*cache.storage_reader,state_bytes,layout.checkpoints,
+                            decoded.size(),decoded.pos_next());
+                    }else{
+                        legacy_checkpoint_reader reader(cache.state.u8string());
+                        if(state_bytes>reader.logical_size())throw std::runtime_error("legacy checkpoint offset exceeds source");
+                        checkpoint_metadata=server_checkpoint_storage::scan(reader,state_bytes,reader.logical_size()-state_bytes,
+                            decoded.size(),decoded.pos_next(),nullptr,nullptr,false);
+                    }
+                    const auto reuse=server_checkpoint_storage::plan_reuse(checkpoint_metadata,decoded,task.tokens,
+                        prompt_reuse_alignment(),size_t(std::max(0,params_base.n_ctx_checkpoints)));
+                    c.keep=reuse.restorable_tokens;
+                    SRV_INF("auto_ssd recurrent candidate metadata: kind=%s saved_tokens=%zu requested_tokens=%zu common_prefix=%zu restorable_tokens=%zu checkpoints=%zu resident_payload_bytes=%" PRIu64 "\n",
+                        kind.c_str(),count,task.tokens.size(),decoded.get_common_prefix(task.tokens),c.keep,
+                        checkpoint_metadata.entries.size(),checkpoint_metadata.payload_bytes);
                     if(c.keep==0 || !server_auto_ssd::prefer_restore(c.keep,live_common,task.tokens.size()))continue;
                     c.recurrent_checkpoint=true;
                 }else{
@@ -5111,62 +5518,122 @@ private:
                     if(!server_auto_ssd::prefer_restore(c.keep,live_common,task.tokens.size()))continue;
                 }
                 // Keep only a descriptor per candidate, never twelve retained token envelopes.
-                c.checked=true;candidates.push_back(std::move(c));
+                expected_restore=true;c.checked=true;candidates.push_back(std::move(c));
             }catch(const std::exception&e){miss_reason=e.what();}
             std::sort(candidates.begin(),candidates.end(),[](const auto&a,const auto&c){return a.keep>c.keep;});
             for(auto &candidate:candidates){
                 if(!server_auto_ssd::prefer_restore(candidate.keep,live_common,task.tokens.size()))continue;
                 auto &cache=auto_ssd_caches.at(candidate.kind);server_auto_ssd::json metadata;std::string reason;
-                if(!candidate.checked && !cache.cached_metadata(metadata,reason)){miss_reason=reason;continue;}
-                server_tokens restored;llama_tokens packed;
-                if(!read_tokens(cache,packed,restored))continue;
+                struct release_reader {server_auto_ssd::policy &cache;~release_reader(){cache.storage_reader.reset();cache.legacy_reader_pin.reset();}} release{cache};
+                if((!candidate.checked || cache.framed_state) && !cache.cached_metadata(metadata,reason,"",!private_epoch)){miss_reason=reason;continue;}
+                token_workspace token_reservation;server_tokens restored;llama_tokens packed;
+                if(!read_tokens(cache,packed,restored,token_reservation))continue;
                 if(restored.size()!=candidate.tokens || restored.get_common_prefix(task.tokens)<candidate.keep || candidate.keep>=task.tokens.size())continue;
                 const bool exact_recurrent_prefix=!dense && server_auto_ssd::exact_prefix(task.tokens.size(),restored.size(),restored.get_common_prefix(task.tokens));
                 if(!dense && !exact_recurrent_prefix && !candidate.recurrent_checkpoint)continue;
                 size_t nread=0,npacked=0;using restore_ptr=std::unique_ptr<llama_state_seq_restore_plan,decltype(&llama_state_seq_restore_plan_free)>;const auto start=ggml_time_us();
-                restore_ptr plan(llama_state_seq_prepare_file(ctx_tgt,cache.state.u8string().c_str(),slot.id,packed.data(),packed.size(),&npacked,&nread),llama_state_seq_restore_plan_free);
+                const auto layout=cache.framed_state?auto_ssd_read_layout(cache,metadata):auto_ssd_restore_layout{};
+                restore_ptr plan(cache.framed_state?
+                    llama_state_seq_prepare_stream(ctx_tgt,cache.storage_reader,cache.state.u8string().c_str(),slot.id,packed.data(),packed.size(),&npacked,&nread,0,layout.target,private_epoch):
+                    llama_state_seq_prepare_storage_legacy_file(ctx_tgt,cache.state.u8string().c_str(),slot.id,packed.data(),packed.size(),&npacked,&nread),llama_state_seq_restore_plan_free);
                 if(!plan || npacked!=packed.size() || !restored.validate(ctx_tgt)){miss_reason="native snapshot validation failed";continue;}
+                std::vector<llama_storage::workspace_ticket> checkpoint_workspace;
                 server_prompt restored_prompt;restored_prompt.tokens=std::move(restored);
-                const size_t restored_checkpoint_bytes=load_slot_checkpoints(cache.state.u8string(),nread,restored_prompt);
+                const size_t restored_checkpoint_bytes=cache.framed_state?
+                    load_slot_checkpoints_stream(cache.storage_reader,nread,size_t(layout.checkpoints),restored_prompt,checkpoint_workspace):
+                    load_slot_checkpoints_storage_legacy(cache.state.u8string(),nread,restored_prompt,checkpoint_workspace);
+                if(cache.framed_state && restored_checkpoint_bytes!=layout.checkpoints)throw std::runtime_error("authenticated checkpoint component failed validation");
                 if(candidate.recurrent_checkpoint){
                     const auto reuse=server_prompt_plan_reuse(restored_prompt,task.tokens,prompt_reuse_alignment(),0,false);
                     if(restored_checkpoint_bytes==0 || reuse.restorable_tokens<candidate.keep){miss_reason="persisted recurrent checkpoint validation failed";continue;}
                 }
+                llama_storage::workspace_ticket legacy_appendix_workspace;
+                auto_ssd_stored_spec streamed_spec;
                 server_auto_ssd::draft_appendix appendix;
-                server_prompt_data legacy;
+                uint64_t legacy_native_offset=0,legacy_native_bytes=0;
                 restore_ptr draft_plan(nullptr,llama_state_seq_restore_plan_free);
+                llama_storage::workspace_ticket speculative_plan_workspace,rebuilt_optimizer_workspace;
                 spec_restore_ptr spec_plan(nullptr,common_speculative_state_restore_plan_free);
                 common_speculative_ptr rebuilt_ngram;
                 size_t draft_commit_bytes=0;
                 if(spec){
                     const auto appendix_offset=nread+restored_checkpoint_bytes;
-                    const auto file_size=std::filesystem::file_size(cache.state);
-                    if(appendix_offset>=file_size){miss_reason="snapshot has no speculative epoch appendix";continue;}
-                    uint32_t magic=0,version=0;std::ifstream header(cache.state,std::ios::binary);header.seekg(std::streamoff(appendix_offset));header.read(reinterpret_cast<char*>(&magic),4);header.read(reinterpret_cast<char*>(&version),4);
-                    if(!header || magic!=SLOT_DRAFT_MAGIC)throw std::runtime_error("invalid speculative appendix header");
-                    if(version==server_auto_ssd::draft_stream_version){appendix=server_auto_ssd::read_draft_file(cache.state,appendix_offset);}
-                    else if(version==SLOT_DRAFT_VERSION){
-                        // Retain small legacy v1 compatibility; never allocate a
-                        // multi-GB raw draft vector while reading an SSD snapshot.
-                        if(file_size-appendix_offset>32ull*1024*1024)throw std::runtime_error("legacy draft appendix exceeds bounded workspace");
-                        (void)read_slot_draft(cache.state.u8string(),appendix_offset,legacy);appendix.spec=std::move(legacy.spec);
-                    }else throw std::runtime_error("unsupported speculative appendix version");
+                    if(cache.framed_state){
+                        if(!layout.has_spec)throw std::runtime_error("snapshot has no speculative epoch appendix");
+                        streamed_spec=auto_ssd_read_spec_stream(cache.storage_reader,layout);
+                        appendix.spec=std::move(streamed_spec.state);
+                    }else{
+                        const auto file_size=std::filesystem::file_size(cache.state);
+                        if(appendix_offset>=file_size){miss_reason="snapshot has no speculative epoch appendix";continue;}
+                        legacy_appendix_workspace=llama_storage::shared_workspace().try_acquire(server_auto_ssd::max_spec_state+64*1024+128);
+                        if(!legacy_appendix_workspace)throw std::runtime_error("legacy speculative stream exceeds shared workspace");
+                        std::array<char,64*1024> header_buffer;
+                        uint32_t magic=0,version=0;std::ifstream header;
+                        header.open(cache.state,std::ios::binary);
+                        if(!header || !header.rdbuf()->pubsetbuf(header_buffer.data(),std::streamsize(header_buffer.size())))
+                            throw std::runtime_error("legacy speculative header bounded file buffer refused");
+                        header.seekg(std::streamoff(appendix_offset));header.read(reinterpret_cast<char*>(&magic),4);header.read(reinterpret_cast<char*>(&version),4);
+                        if(!header || magic!=SLOT_DRAFT_MAGIC)throw std::runtime_error("invalid speculative appendix header");
+                        if(version==server_auto_ssd::draft_stream_version){
+                            appendix=server_auto_ssd::read_draft_file(cache.state,appendix_offset);
+                        }
+                        else if(version==SLOT_DRAFT_VERSION){
+                            // v1 stored the native buffer header inside the file.
+                            // Keep that KV as a bounded file view, not a raw vector.
+                            uint64_t native=0,spec_bytes=0;header.read(reinterpret_cast<char*>(&native),8);
+                            if(!header || file_size-appendix_offset<24 || native>file_size-appendix_offset-24 || (native && native<8))
+                                throw std::runtime_error("legacy draft buffer length mismatch");
+                            legacy_native_offset=appendix_offset+16;legacy_native_bytes=native;
+                            header.seekg(std::streamoff(legacy_native_offset+native));header.read(reinterpret_cast<char*>(&spec_bytes),8);
+                            if(!header || spec_bytes>server_auto_ssd::max_spec_state || spec_bytes!=file_size-appendix_offset-24-native)
+                                throw std::runtime_error("legacy speculative state length mismatch");
+                            appendix.spec.resize(size_t(spec_bytes));
+                            if(spec_bytes)header.read(reinterpret_cast<char*>(appendix.spec.data()),std::streamsize(spec_bytes));
+                            if(!header)throw std::runtime_error("truncated legacy speculative state");
+                        }else throw std::runtime_error("unsupported speculative appendix version");
+                    }
                     if(auto_ssd_ngram_rebuild()){
-                        if(appendix.native || !legacy.drft.empty() || !common_speculative_validate_state(spec.get(),slot.id,appendix.spec))throw std::runtime_error("ngram snapshot epoch mismatch");
-                        rebuilt_ngram.reset(common_speculative_init(params_base.speculative,1));
-                        reset_ngram.reset(common_speculative_init(params_base.speculative,1));
+                        if(appendix.native || streamed_spec.native_bytes || legacy_native_bytes || !appendix.spec.empty() || !common_speculative_validate_state(spec.get(),slot.id,appendix.spec))throw std::runtime_error("ngram snapshot epoch mismatch");
+                        common_speculative_state_workspace bounds;
+                        if(!common_speculative_state_workspace_query(spec.get(),slot.id,bounds) || !bounds.ngram_rebuild_bytes)
+                            throw std::runtime_error("ngram rebuild has no bounded allocation contract");
+                        rebuilt_optimizer_workspace=llama_storage::shared_workspace().try_acquire(bounds.ngram_rebuild_bytes);
+                        reset_ngram.reset();reset_optimizer_workspace.reset();
+                        reset_optimizer_workspace=llama_storage::shared_workspace().try_acquire(bounds.ngram_rebuild_bytes);
+                        if(!rebuilt_optimizer_workspace || !reset_optimizer_workspace)throw std::runtime_error("ngram rebuild exceeds shared workspace");
+                        rebuilt_ngram.reset(common_speculative_ngram_rebuild_init(spec.get()));
+                        reset_ngram.reset(common_speculative_ngram_rebuild_init(spec.get()));
                         if(!rebuilt_ngram || !reset_ngram)throw std::runtime_error("could not prepare bounded ngram rebuild");
+                        auto prefix_workspace=llama_storage::shared_workspace().try_acquire(restored_prompt.tokens.size()*sizeof(llama_token)+32);
+                        if(!prefix_workspace)throw std::runtime_error("ngram prefix copy exceeds shared workspace");
                         auto prefix=restored_prompt.tokens.get_text_tokens();if(prefix.size()<candidate.keep)throw std::runtime_error("ngram rebuild needs an exact text prefix");prefix.resize(candidate.keep);
                         common_speculative_begin(rebuilt_ngram.get(),slot.id,prefix);
                     }else{
                         if(!auto_ssd_owned_mtp() || candidate.keep!=candidate.tokens || appendix.spec.empty())throw std::runtime_error("MTP restore requires a complete owned epoch and pending state");
-                        if(appendix.native){llama_token dummy=0;size_t token_count=0;draft_plan.reset(llama_state_seq_prepare_file(ctx_dft,appendix.native->path.u8string().c_str(),slot.id,&dummy,1,&token_count,&draft_commit_bytes));if(token_count!=0)throw std::runtime_error("draft bridge unexpectedly contains prompt tokens");}
-                        else if(!legacy.drft.empty()){draft_commit_bytes=legacy.drft.size();draft_plan.reset(llama_state_seq_prepare_data_ext(ctx_dft,legacy.drft.data(),legacy.drft.size(),slot.id,LLAMA_STATE_SEQ_FLAGS_NONE));}
+                        if(cache.framed_state && streamed_spec.native_bytes){
+                            llama_token dummy=0;size_t token_count=0;
+                            draft_plan.reset(llama_state_seq_prepare_stream(ctx_dft,cache.storage_reader,cache.state.u8string().c_str(),slot.id,&dummy,1,&token_count,&draft_commit_bytes,
+                                streamed_spec.native_offset,streamed_spec.native_bytes,private_epoch));
+                            if(token_count!=0)throw std::runtime_error("streamed draft unexpectedly contains prompt tokens");
+                        }
+                        else if(appendix.native){llama_token dummy=0;size_t token_count=0;draft_plan.reset(llama_state_seq_prepare_storage_legacy_file(ctx_dft,appendix.native->path.u8string().c_str(),slot.id,&dummy,1,&token_count,&draft_commit_bytes));if(token_count!=0)throw std::runtime_error("draft bridge unexpectedly contains prompt tokens");}
+                        else if(legacy_native_bytes){draft_commit_bytes=size_t(legacy_native_bytes);draft_plan.reset(llama_state_seq_prepare_storage_legacy_buffer_file(ctx_dft,cache.state.u8string().c_str(),slot.id,legacy_native_offset,legacy_native_bytes));}
                         if(!draft_plan)throw std::runtime_error("missing or incompatible owned draft sequence state");
+                        size_t plan_bytes=0,reset_bytes=0;
+                        if(!common_speculative_state_prepare_workspace_query(spec.get(),slot.id,appendix.spec.data(),appendix.spec.size(),plan_bytes) ||
+                           !common_speculative_state_prepare_workspace_query(spec.get(),slot.id,nullptr,0,reset_bytes))
+                            throw std::runtime_error("speculative preparation has no bounded allocation contract");
+                        speculative_plan_workspace=llama_storage::shared_workspace().try_acquire(plan_bytes);
+                        reset_spec.reset();reset_spec_workspace.reset();
+                        reset_spec_workspace=llama_storage::shared_workspace().try_acquire(reset_bytes);
+                        if(!speculative_plan_workspace || !reset_spec_workspace)throw std::runtime_error("speculative restore exceeds shared workspace");
                         spec_plan.reset(common_speculative_prepare_state(spec.get(),slot.id,appendix.spec.data(),appendix.spec.size()));
                         reset_spec.reset(common_speculative_prepare_state(spec.get(),slot.id,nullptr,0));
                         if(!spec_plan || !reset_spec)throw std::runtime_error("incompatible MTP pending state");
                     }
+                    if(!llama_state_seq_stream_prepare_publication(plan.get()) ||
+                       (draft_plan && !llama_state_seq_stream_prepare_publication(draft_plan.get())))
+                        throw std::runtime_error("paired snapshot verification failed before publication");
                     const server_prompt_restore_transaction_io io{
                         true,auto_ssd_owned_mtp(),true,
                         [&](server_prompt_state_kind kind,server_prompt_state_view){return kind==SERVER_PROMPT_STATE_MAIN?bool(plan):(kind==SERVER_PROMPT_STATE_DRAFT?bool(draft_plan):bool(rebuilt_ngram || spec_plan));},
@@ -5177,7 +5644,11 @@ private:
                             else if(llama_state_seq_restore_plan_commit(draft_plan.get())!=draft_commit_bytes)throw std::runtime_error("native draft commit failed");
                         }};
                     if(!server_prompt_restore_transaction({nullptr,nread},{nullptr,draft_commit_bytes},{appendix.spec.data(),appendix.spec.size()},io))throw std::runtime_error("speculative SSD transaction rejected before commit");
-                }else{commit_started=true;if(llama_state_seq_restore_plan_commit(plan.get())!=nread)throw std::runtime_error("native prefix commit failed");}
+                }else{
+                    if(cache.framed_state && layout.has_spec)throw std::runtime_error("unexpected speculative state in ordinary snapshot");
+                    if(!llama_state_seq_stream_prepare_publication(plan.get()))throw std::runtime_error("snapshot verification failed before publication");
+                    commit_started=true;if(llama_state_seq_restore_plan_commit(plan.get())!=nread)throw std::runtime_error("native prefix commit failed");
+                }
                 if(candidate.keep<candidate.tokens && dense){
                     auto *memory=llama_get_memory(ctx_tgt);
                     if(!llama_memory_seq_rm(memory,slot.id,llama_pos(candidate.keep),-1) || llama_memory_seq_pos_max(memory,slot.id)!=llama_pos(candidate.keep-1)){
@@ -5189,7 +5660,7 @@ private:
                         if((*it)->n_tokens>int64_t(candidate.keep))it=restored_prompt.checkpoints.erase(it);else ++it;
                     }
                 }
-                // Preparation was non-mutating. Commit succeeded; discard stale
+                // Logical publication was deferred. Commit succeeded; discard stale
                 // live checkpoints/counters only now, then publish restored tokens.
                 slot.prompt_reset_after_memory_clear();
                 if(spec){slot.spec_draft.clear();slot.spec_draft_q.clear();slot.spec_prompt.clear();slot.spec_i_batch.clear();slot.spec_is_replay=false;slot.i_batch=-1;}
@@ -5198,12 +5669,19 @@ private:
                 slot.prompt_cache_source="ssd";slot.prompt_cache_reason=candidate.recurrent_checkpoint?"recurrent_checkpoint_ssd_restored":(candidate.keep<candidate.tokens?"causal_lcp_ssd_restored":"full_pre_prompt_restored");
                 cache.last_capture=candidate.hash;auto_ssd_restore_committed=true;
                 for(auto &x:auto_ssd_targets)if(x.kind==cache.kind && x.hash==candidate.hash)x.pending=false;
-                SRV_INF("auto_ssd restored: model=%s kind=%s tokens=%zu saved_tokens=%zu requested_tokens=%zu new_tokens=%zu replaced_live_common=%zu bytes=%zu ms=%.3f\n",cache.model_id.c_str(),cache.kind.c_str(),candidate.keep,candidate.tokens,task.tokens.size(),server_auto_ssd::uncached_tokens(task.tokens.size(),candidate.keep),live_common,nread,(ggml_time_us()-start)/1000.0);return true;
+                if(cache.framed_state && cache.storage_reader){
+                    record_storage_restore(cache,private_epoch,slot.prompt_cache_reason,(ggml_time_us()-restore_started)/1000.0,candidate.keep,
+                        llama_state_seq_stream_get_metrics(plan.get()),llama_state_seq_stream_get_metrics(draft_plan.get()));
+                }
+                SRV_INF("auto_ssd restored: model=%s kind=%s tokens=%zu saved_tokens=%zu requested_tokens=%zu new_tokens=%zu replaced_live_common=%zu bytes=%zu ms=%.3f native_prepare_and_commit_ms=%.3f\n",cache.model_id.c_str(),cache.kind.c_str(),candidate.keep,candidate.tokens,task.tokens.size(),server_auto_ssd::uncached_tokens(task.tokens.size(),candidate.keep),live_common,nread,(ggml_time_us()-restore_started)/1000.0,(ggml_time_us()-start)/1000.0);return true;
             }
+            if(live_common==0)record_storage_state(!saw_generation?"cold_start":(expected_restore?"restore_failed":"cache_miss"),
+                !saw_generation?"no existing snapshot generation; ordinary cold prefill":miss_reason);
             if(live_common>0)SRV_INF("auto_ssd not preferred: requested_tokens=%zu live_common=%zu reason=%s; retaining live-prefix reuse (full input preserved)\n",task.tokens.size(),live_common,miss_reason.c_str());
             else SRV_INF("auto_ssd miss: requested_tokens=%zu reused_tokens=0 new_tokens=%zu reason=%s; falling back to standard prefill (full input preserved)\n",task.tokens.size(),task.tokens.size(),miss_reason.c_str());
             return false;
         }catch(const std::exception&e){
+            record_storage_state("restore_failed",e.what());
             if(commit_started){
                 for(auto *ctx:{ctx_tgt,draft_owns_state?ctx_dft:nullptr})if(ctx){auto *memory=llama_get_memory(ctx);if(!llama_memory_seq_rm(memory,slot.id,-1,-1))llama_memory_clear(memory,true);llama_synchronize(ctx);}
                 if(reset_ngram){spec.swap(reset_ngram);slot.spec=spec.get();}else if(reset_spec)common_speculative_state_restore_plan_commit(reset_spec.get());
@@ -5224,20 +5702,6 @@ private:
         return false;
     }
 
-    bool auto_ssd_envelope_fits(const server_tokens &tokens) const {
-        const uint64_t limit=server_auto_ssd::max_token_envelope_bytes;
-        uint64_t bytes=19+uint64_t(tokens.size())*sizeof(llama_token); // Header plus final padding.
-        if(bytes>limit)return false;
-        for(size_t i=0;i<tokens.size();){
-            if(tokens[i]!=LLAMA_TOKEN_NULL){++i;continue;}
-            const auto &chunk=tokens.find_chunk(i);if(!chunk)return false;
-            const auto n=mtmd_input_chunk_get_n_tokens(chunk.get());size_t payload=0;
-            if(!n || n>tokens.size()-i || mtmd_input_chunk_save(chunk.get(),nullptr,0,&payload)!=0 || !payload || bytes>limit-8 || payload>limit-bytes-8)return false;
-            bytes+=8+payload;i+=n;
-        }
-        return true;
-    }
-
     void auto_ssd_capture_prefix() noexcept {
         if(!auto_ssd.enabled || slots.size()!=1)return;auto &slot=slots.front();
         if(!slot.task || slot.task->type!=SERVER_TASK_TYPE_COMPLETION)return;
@@ -5246,24 +5710,23 @@ private:
             if(target.kind.rfind("rolling_",0)==0)continue;
             if(!server_auto_ssd::should_split(target.pending,slot.prompt.tokens.size(),target.tokens))continue;target.pending=false;
             try {
+                const auto start=ggml_time_us();
                 if(llama_memory_seq_pos_max(llama_get_memory(ctx_tgt),slot.id)!=slot.prompt.tokens.pos_next()-1)throw std::runtime_error("full prefix was not evaluated exactly");
                 std::string hash;if(!auto_ssd_prefix_hash(slot.prompt.tokens,target.tokens,hash) || hash!=target.hash)throw std::runtime_error("prefix identity changed");
                 if(const auto refused=server_auto_ssd::admission_reason(1,server_auto_ssd::available_ram(),server_auto_ssd::process_ram()))throw std::runtime_error(refused);
-                if(!auto_ssd_envelope_fits(slot.prompt.tokens))throw std::runtime_error("token envelope exceeds bounded metadata workspace");
-                const auto packed=slot.prompt.tokens.serialize();llama_tokens packed_tokens(packed.size()/sizeof(llama_token));std::memcpy(packed_tokens.data(),packed.data(),packed.size());
-                auto roundtrip=server_tokens::deserialize(packed_tokens,mctx!=nullptr);if(roundtrip.size()!=target.tokens || roundtrip.get_common_prefix(slot.prompt.tokens)!=target.tokens)throw std::runtime_error("prefix envelope roundtrip failed");
-                const auto payload=llama_state_seq_get_size_ext(ctx_tgt,slot.id,LLAMA_STATE_SEQ_FLAGS_NONE);if(payload==0)throw std::runtime_error("prefix state is not serializable");
-                const size_t checkpoint_bytes=slot_checkpoint_append_size(slot.prompt,int64_t(target.tokens));
-                const uint64_t estimate=uint64_t(payload)+packed.size()+12+checkpoint_bytes+auto_ssd_spec_estimate(slot);auto &cache=auto_ssd_caches.at(target.kind);std::string reason;const auto start=ggml_time_us();
-                const bool saved=cache.publish(estimate,hash,target.tokens,auto_ssd_tool_hash,[&](const std::filesystem::path &file)->size_t{
-                    const size_t nwrite_base=llama_state_seq_save_file(ctx_tgt,file.u8string().c_str(),slot.id,packed_tokens.data(),packed_tokens.size());
-                    if(nwrite_base==0)return 0;
-                    size_t written_checkpoints=0;
-                    if(!save_slot_checkpoints(file.u8string(),slot.prompt,int64_t(target.tokens),written_checkpoints))return 0;
-                    const auto written_spec=auto_ssd_save_spec(file,slot);
-                    return nwrite_base+written_checkpoints+written_spec;
+                server_tokens::storage_accounting accounting;
+                if(!slot.prompt.tokens.query_storage_accounting(accounting,server_auto_ssd::max_token_envelope_bytes))throw std::runtime_error("token envelope exceeds bounded metadata workspace");
+                auto envelope_workspace=llama_storage::shared_workspace().try_acquire(accounting.serialize_peak_bytes);
+                if(!envelope_workspace)throw std::runtime_error("token serialization exceeds shared workspace");
+                const auto packed=slot.prompt.tokens.serialize_bounded(server_auto_ssd::max_token_envelope_bytes);llama_tokens packed_tokens(packed.size()/sizeof(llama_token));std::memcpy(packed_tokens.data(),packed.data(),packed.size());
+                const auto layout=auto_ssd_prepare_stream_layout(slot,packed_tokens,slot.prompt,int64_t(target.tokens));
+                const uint64_t estimate=layout.logical_bytes;auto &cache=auto_ssd_caches.at(target.kind);std::string reason;
+                llama_storage_export_stats exported;
+                const bool saved=cache.publish_stream(estimate,auto_ssd_stream_frames(layout),hash,target.tokens,auto_ssd_tool_hash,[&](llama_storage::stream_writer &writer)->size_t{
+                    return auto_ssd_write_stream(writer,slot,packed_tokens,slot.prompt,int64_t(target.tokens),layout,exported);
                 },reason);
-                SRV_INF("auto_ssd save breakdown: kind=%s export_ms=%.3f hash_ms=%.3f prior_validation_ms=%.3f commit_ms=%.3f\n",cache.kind.c_str(),cache.last_export_ms,cache.last_hash_ms,cache.last_prior_validation_ms,cache.last_commit_ms);
+                record_storage_save(cache,saved,reason,(ggml_time_us()-start)/1000.0,exported);
+                if(saved)SRV_INF("auto_ssd save breakdown: kind=%s producer_export_wall_ms=%.3f parallel_leaf_work_wall_sum_ms=%.3f prior_validation_ms=%.3f commit_ms=%.3f stage_intervals_overlap=true\n",cache.kind.c_str(),cache.last_export_ms,cache.storage_state.metrics.hash_leaf_work_wall_sum_ms,cache.last_prior_validation_ms,cache.last_commit_ms);
                 SRV_INF("auto_ssd capture: model=%s kind=%s tokens=%zu estimated=%" PRIu64 " result=%s ms=%.3f\n",cache.model_id.c_str(),cache.kind.c_str(),target.tokens,estimate,reason.c_str(),(ggml_time_us()-start)/1000.0);
                 if(!saved)SRV_WRN("auto_ssd save skipped: kind=%s reason=%s; continuing standard prefill with full prompt and previous snapshots preserved\n",target.kind.c_str(),reason.c_str());
             }catch(const std::exception&e){SRV_WRN("auto_ssd capture skipped: kind=%s reason=%s; continuing standard prefill with full prompt and previous snapshots preserved\n",target.kind.c_str(),e.what());}
@@ -5285,6 +5748,7 @@ private:
             SLT_WRN(slot,"%s","automatic SSD rolling capture deferred: speculative proposals are not quiescent\n");return;
         }
         try {
+            const auto preparation_started=ggml_time_us();
             const auto memory_pos_max=llama_memory_seq_pos_max(llama_get_memory(ctx_tgt),slot.id);
             if(slot.prompt.tokens.pos_next()<=0 || slot.prompt.tokens.pos_next()-1!=memory_pos_max)
                 throw std::runtime_error("completed token prefix does not match evaluated KV positions");
@@ -5294,34 +5758,26 @@ private:
             if(!auto_ssd_prefix_hash(slot.prompt.tokens,count,hash))throw std::runtime_error("completed rolling prefix hash failed");
             const auto refusal=server_auto_ssd::admission_detail(1,server_auto_ssd::available_ram(),server_auto_ssd::process_ram());
             if(!refusal.empty())throw std::runtime_error(refusal);
-            if(!auto_ssd_envelope_fits(slot.prompt.tokens))throw std::runtime_error("completed token envelope exceeds bounded metadata workspace");
-
-            const auto packed=slot.prompt.tokens.serialize();
+            server_tokens::storage_accounting accounting;
+            if(!slot.prompt.tokens.query_storage_accounting(accounting,server_auto_ssd::max_token_envelope_bytes))throw std::runtime_error("completed token envelope exceeds bounded metadata workspace");
+            auto envelope_workspace=llama_storage::shared_workspace().try_acquire(accounting.serialize_peak_bytes);
+            if(!envelope_workspace)throw std::runtime_error("completed token serialization exceeds shared workspace");
+            const auto packed=slot.prompt.tokens.serialize_bounded(server_auto_ssd::max_token_envelope_bytes);
             llama_tokens packed_tokens(packed.size()/sizeof(llama_token));
             std::memcpy(packed_tokens.data(),packed.data(),packed.size());
-            auto roundtrip=server_tokens::deserialize(packed_tokens,mctx!=nullptr);
-            if(roundtrip.size()!=count || roundtrip.get_common_prefix(slot.prompt.tokens)!=count)
-                throw std::runtime_error("completed rolling envelope roundtrip failed");
-            const auto payload=llama_state_seq_get_size_ext(ctx_tgt,slot.id,LLAMA_STATE_SEQ_FLAGS_NONE);
-            if(payload==0)throw std::runtime_error("completed rolling state is not serializable");
-
-            server_prompt completed_prompt;
-            completed_prompt.tokens=slot.prompt.tokens.clone();
-            completed_prompt.checkpoints=slot.prompt.checkpoints;
-            const size_t checkpoint_bytes=slot_checkpoint_append_size(completed_prompt,int64_t(count));
-            const uint64_t estimate=uint64_t(payload)+packed.size()+12+checkpoint_bytes+auto_ssd_spec_estimate(slot);
+            // The model thread is quiescent here; serialize the authoritative
+            // prompt directly without cloning its token/media/checkpoint state.
+            const auto layout=auto_ssd_prepare_stream_layout(slot,packed_tokens,slot.prompt,int64_t(count));
+            const uint64_t estimate=layout.logical_bytes;
             for(auto &target:auto_ssd_targets) {
                 if(target.kind.rfind("rolling_",0)!=0)continue;
                 auto &cache=auto_ssd_caches.at(target.kind);
-                std::string reason;const auto start=ggml_time_us();
-                const bool saved=cache.publish(estimate,hash,count,auto_ssd_tool_hash,[&](const std::filesystem::path &file)->size_t{
-                    const size_t nwrite_base=llama_state_seq_save_file(ctx_tgt,file.u8string().c_str(),slot.id,packed_tokens.data(),packed_tokens.size());
-                    if(nwrite_base==0)return 0;
-                    size_t written_checkpoints=0;
-                    if(!save_slot_checkpoints(file.u8string(),completed_prompt,int64_t(count),written_checkpoints))return 0;
-                    const auto written_spec=auto_ssd_save_spec(file,slot);
-                    return nwrite_base+written_checkpoints+written_spec;
+                std::string reason;const auto start=preparation_started;
+                llama_storage_export_stats exported;
+                const bool saved=cache.publish_stream(estimate,auto_ssd_stream_frames(layout),hash,count,auto_ssd_tool_hash,[&](llama_storage::stream_writer &writer)->size_t{
+                    return auto_ssd_write_stream(writer,slot,packed_tokens,slot.prompt,int64_t(count),layout,exported);
                 },reason);
+                record_storage_save(cache,saved,reason,(ggml_time_us()-start)/1000.0,exported);
                 SRV_INF("auto_ssd rolling completion: model=%s kind=%s tokens=%zu generated=%d result=%s ms=%.3f\n",
                         cache.model_id.c_str(),cache.kind.c_str(),count,slot.stats.n_gen,reason.c_str(),(ggml_time_us()-start)/1000.0);
                 if(saved) {
@@ -8057,6 +8513,10 @@ server_response_reader server_context::get_response_reader() {
     return impl->get_response_reader();
 }
 
+json server_context::get_storage_status() const {
+    return impl->storage_status_snapshot();
+}
+
 server_context_meta server_context::get_meta() const {
     auto bos_id = llama_vocab_bos(impl->vocab);
     auto eos_id = llama_vocab_eos(impl->vocab);
@@ -9091,13 +9551,16 @@ void server_routes::init_routes() {
 
     this->get_props = [this](const server_http_req &) {
         auto res = create_response(true);
-        // note: do NOT use ctx_server here, this endpoint must be accessible during sleep
+        // No live model/context access: this endpoint must work during sleep.
+        json properties;
         if (queue_tasks.is_sleeping()) {
             std::unique_lock<std::mutex> lock(mutex_cache);
-            res->ok(cached_props);
+            properties = cached_props;
         } else {
-            res->ok(get_res_props(*meta, params, false));
+            properties = get_res_props(*meta, params, false);
         }
+        properties["native_storage"] = ctx_server.storage_status_snapshot();
+        res->ok(properties);
         return res;
     };
 

@@ -71,4 +71,10 @@ public:
         }
         stage_tensor_set(tensor, payload.host->data() + source_offset, offset, size);
     }
+
+    // Reserve ADDITIONAL temporary restore metadata before allocating clones,
+    // maps or descriptors. Storage readers hold all tickets until commit/abort.
+    // Other in-memory readers preserve their existing allocation policy.
+    // The base does not treat model-resident state as an I/O workspace pool.
+    virtual void reserve_metadata(size_t bytes) { (void) bytes; }
 };

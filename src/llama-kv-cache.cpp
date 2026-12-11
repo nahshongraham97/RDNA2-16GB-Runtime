@@ -1,4 +1,9 @@
+#include "llama-memory-export.h"
+
+#include "llama-memory-restore.h"
+
 #include "llama-kv-cache.h"
+#include "llama-kv-restore-budget.h"
 #include "llama-kv-cache-state.h"
 #include "llama-kv-cache-update.h"
 
@@ -2926,7 +2931,7 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
                 cells.rm(idx);
             }
 
-            cells.pos_set(idx, ubatch.pos[i]);
+            cells.pos_set(idx, ubatch.pos[i], tail_preparing);
 
             if (ubatch.is_pos_2d() || ubatch.token) {
                 llama_kv_cell_ext ext;
@@ -2951,7 +2956,7 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
 
             for (int32_t iseq = 0; iseq < ubatch.n_seq_id[i]; iseq++) {
                 const llama_seq_id owner = ubatch.seq_id[i][iseq];
-                cells.seq_add(idx, owner);
+                cells.seq_add(idx, owner, tail_preparing);
                 if (allocation_group_size > 1 && n_stream == 1) {
                     allocation_seq_heads[size_t(owner)] = idx + 1;
                 }
@@ -4639,6 +4644,9 @@ private:
 }
 
 struct llama_kv_cache::state_v2_manifest {
+    // First member: outlives every exported container below, including NRVO/
+    // moves back to state_write(). Empty for reader-created manifests.
+    llama_storage::workspace_ticket export_workspace;
     struct cell {
         llama_pos pos = 0;
         llama_kv_cell_ext ext {};
@@ -4695,6 +4703,26 @@ struct llama_kv_cache::state_v2_manifest {
 llama_kv_cache::state_v2_manifest llama_kv_cache::state_v2_collect(
         llama_seq_id seq_id, bool body_only) const {
     state_v2_manifest result;
+    const auto included = [&](const llama_kv_cells & cells, uint32_t i) {
+        return !cells.is_empty(i) && (seq_id == -1 || (cells.seq_has(i, seq_id) &&
+            !llama_hparams::is_masked_swa(n_swa, swa_type, cells.pos_get(i), cells.seq_pos_max(seq_id))));
+    };
+    llama_restore_metadata_size exported; exported.add(1024);
+    exported.add(n_stream, sizeof(state_v2_manifest::stream) + 32);
+    for (const auto & cells : v_cells) {
+        for (uint32_t i = 0; i < cells.size(); ++i) {
+            if (!included(cells, i)) { continue; }
+            exported.add(1, sizeof(state_v2_manifest::cell) + sizeof(uint32_t) + 32);
+            for (llama_seq_id id = 0; id < int32_t(n_seq_max); ++id) {
+                if ((seq_id == -1 || id == seq_id) && cells.seq_has(i, id)) { exported.add(sizeof(llama_seq_id)); }
+            }
+        }
+    }
+    exported.add(layers.size(), sizeof(state_v2_manifest::body_layer) + sizeof(state_v2_manifest::tail_layer));
+    const size_t exact_count = !body_only && has_tail_overlay() ? tail->snapshot_size(seq_id) : 0;
+    exported.add(exact_count, sizeof(state_v2_manifest::tail_record) + 3*sizeof(int32_t));
+    exported.add(n_seq_max, sizeof(llama_kv_tail_provenance) + sizeof(uint32_t));
+    result.export_workspace = llama_export_workspace(exported);
     result.body_only = body_only;
     result.v_trans = v_trans ? 1u : 0u;
     result.n_pos_per_embd = hparams.n_pos_per_embd();
@@ -4704,6 +4732,10 @@ llama_kv_cache::state_v2_manifest llama_kv_cache::state_v2_collect(
     for (uint32_t s = 0; s < n_stream; ++s) {
         const auto & cells = v_cells[s];
         auto & saved = result.streams[s];
+        size_t selected = 0;
+        for (uint32_t i = 0; i < cells.size(); ++i) { if (included(cells, i)) { ++selected; } }
+        saved.cells.reserve(selected);
+        saved.payload_runs.reserve(selected); // each selected cell can begin a run
         uint32_t previous = UINT32_MAX;
         for (uint32_t i = 0; i < cells.size(); ++i) {
             bool include = !cells.is_empty(i) && (seq_id == -1 || cells.seq_has(i, seq_id));
@@ -4719,6 +4751,11 @@ llama_kv_cache::state_v2_manifest llama_kv_cache::state_v2_collect(
             if (result.n_pos_per_embd > 1) {
                 cell.ext = cells.ext_get(i);
             }
+            size_t memberships = 0;
+            for (llama_seq_id current = 0; current < int32_t(n_seq_max); ++current) {
+                if ((seq_id == -1 || current == seq_id) && cells.seq_has(i, current)) { ++memberships; }
+            }
+            cell.seq_ids.reserve(memberships);
             for (llama_seq_id current = 0; current < int32_t(n_seq_max); ++current) {
                 if ((seq_id == -1 || current == seq_id) && cells.seq_has(i, current)) {
                     cell.seq_ids.push_back(current);
@@ -4763,7 +4800,12 @@ llama_kv_cache::state_v2_manifest llama_kv_cache::state_v2_collect(
     }
 
     GGML_ASSERT(tail);
+    llama_restore_metadata_size scratch;
+    scratch.add(exact_count, sizeof(llama_kv_tail_snapshot_entry)); scratch.nodes(exact_count);
+    scratch.add(exact_count, 2*sizeof(void *)); scratch.add(256);
+    auto collect_workspace = llama_export_workspace(scratch);
     result.tail_ordinal = tail_ordinal;
+    result.tail_records.reserve(exact_count);
     result.tail_payload_slots = state_tail_payload_slots(seq_id);
     result.tail_payload_count = uint32_t(result.tail_payload_slots.size());
     std::unordered_map<int32_t, uint32_t> payload_by_slot;
@@ -4905,9 +4947,12 @@ llama_kv_cache::state_v2_manifest llama_kv_cache::state_v2_read_manifest(
             result.v_trans != uint32_t(v_trans) || result.n_pos_per_embd != hparams.n_pos_per_embd()) {
         throw std::runtime_error("KV tail state body layout does not match the context");
     }
-    if (result.saved_n_seq_max == 0 || (seq_id == -1 && result.saved_n_seq_max > n_seq_max)) {
+    if (result.saved_n_seq_max == 0 || result.saved_n_seq_max > LLAMA_MAX_SEQ || (seq_id == -1 && result.saved_n_seq_max > n_seq_max)) {
         throw std::runtime_error("KV tail state sequence capacity does not fit the context");
     }
+    llama_restore_reserve_vector(io, result.body_layers, layer_count);
+    llama_restore_metadata_size scratch;
+    scratch.tree_nodes(result.saved_n_seq_max + 1); io.reserve_metadata(scratch.bytes);
     result.body_layers.resize(layer_count);
     for (uint32_t i = 0; i < layer_count; ++i) {
         auto & saved = result.body_layers[i];
@@ -4933,6 +4978,7 @@ llama_kv_cache::state_v2_manifest llama_kv_cache::state_v2_read_manifest(
         }
     }
 
+    llama_restore_reserve_vector(io, result.streams, stream_count);
     result.streams.resize(stream_count);
     uint64_t per_sequence_cells = 0;
     uint32_t nonempty_streams = 0;
@@ -4950,6 +4996,7 @@ llama_kv_cache::state_v2_manifest llama_kv_cache::state_v2_read_manifest(
         }
         per_sequence_cells += cell_count;
         auto & stream = result.streams[s];
+        llama_restore_reserve_vector(io, stream.payload_runs, run_count);
         stream.payload_runs.resize(run_count);
         uint64_t run_total = 0;
         for (uint32_t & run : stream.payload_runs) {
@@ -4962,7 +5009,13 @@ llama_kv_cache::state_v2_manifest llama_kv_cache::state_v2_read_manifest(
         if (run_total != cell_count) {
             throw std::runtime_error("KV tail state body payload runs do not cover the cells");
         }
+        llama_restore_reserve_vector(io, stream.cells, cell_count);
         stream.cells.resize(cell_count);
+        // One ticket per stream, not per cell: valid long contexts must not
+        // exhaust the reader's bounded ticket bookkeeping.
+        llama_restore_metadata_size memberships;
+        memberships.add(cell_count, size_t(result.saved_n_seq_max)*sizeof(llama_seq_id) + 32);
+        io.reserve_metadata(memberships.bytes);
         for (auto & cell : stream.cells) {
             if (version >= LLAMA_KV_TAIL_STATE_VERSION_V4) {
                 io.read(&cell.source_cell, sizeof(cell.source_cell));
@@ -5016,6 +5069,11 @@ llama_kv_cache::state_v2_manifest llama_kv_cache::state_v2_read_manifest(
         throw std::runtime_error("invalid KV tail state manifest dimensions");
     }
 
+    llama_restore_reserve_vector(io, result.tail_records, record_count);
+    llama_restore_metadata_size exact_scratch;
+    exact_scratch.add(result.tail_payload_count); exact_scratch.add(n_seq_max, sizeof(uint32_t));
+    exact_scratch.tree_nodes(record_count + 1); exact_scratch.add(result.saved_n_seq_max);
+    io.reserve_metadata(exact_scratch.bytes);
     result.tail_records.resize(record_count);
     std::vector<bool> payload_referenced(result.tail_payload_count, false);
     std::vector<uint32_t> records_per_destination(n_seq_max, 0);
@@ -5059,6 +5117,7 @@ llama_kv_cache::state_v2_manifest llama_kv_cache::state_v2_read_manifest(
         throw std::runtime_error("KV tail state contains an unreferenced payload");
     }
 
+    llama_restore_reserve_vector(io, result.tail_layers, tail_layer_count);
     result.tail_layers.resize(tail_layer_count);
     for (uint32_t i = 0; i < tail_layer_count; ++i) {
         auto & saved = result.tail_layers[i];
@@ -5083,6 +5142,7 @@ llama_kv_cache::state_v2_manifest llama_kv_cache::state_v2_read_manifest(
             LLAMA_KV_TAIL_DEGRADED_BODY_ONLY_STATE |
             LLAMA_KV_TAIL_DEGRADED_HISTORICAL_OP |
             LLAMA_KV_TAIL_DEGRADED_STATE_RESTORE;
+    llama_restore_reserve_vector(io, result.provenance, provenance_count);
     result.provenance.resize(provenance_count);
     std::vector<bool> provenance_seen(result.saved_n_seq_max, false);
     for (auto & saved : result.provenance) {
@@ -5104,7 +5164,8 @@ llama_kv_cache::state_v2_manifest llama_kv_cache::state_v2_read_manifest(
         throw std::runtime_error("incomplete KV tail state degradation provenance");
     }
     if (version >= LLAMA_KV_TAIL_STATE_VERSION) {
-        result.tail_write_cursors.resize(provenance_count);
+        llama_restore_reserve_vector(io, result.tail_write_cursors, provenance_count);
+    result.tail_write_cursors.resize(provenance_count);
         for (uint32_t & cursor : result.tail_write_cursors) {
             io.read(&cursor, sizeof(cursor));
             if (cursor >= tail_arena_stride) {
@@ -5206,6 +5267,33 @@ std::vector<std::vector<uint32_t>> llama_kv_cache::state_v2_read_payload_and_ins
     const bool self_contained = (flags & LLAMA_STATE_SEQ_FLAGS_SELF_CONTAINED) != 0;
     const bool reference_only_partial =
             (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != 0 && body_payload_size == 0;
+    // Charge transient placement maps plus incoming model-map nodes before
+    // these unpublished allocations are made. Existing tensor storage is not charged.
+    llama_restore_metadata_size bitmap_scratch;
+    bitmap_scratch.add(n_stream, sizeof(std::bitset<LLAMA_MAX_SEQ>));
+    io.reserve_metadata(bitmap_scratch.bytes);
+    std::vector<std::bitset<LLAMA_MAX_SEQ>> bitmap_sequences(n_stream);
+    for (uint32_t stream = 0; stream < manifest.streams.size(); ++stream) {
+        const uint32_t destination = seq_id >= 0 ? seq_to_stream.at(seq_id) : stream;
+        for (const auto & cell : manifest.streams[stream].cells) {
+            if (seq_id >= 0) { bitmap_sequences.at(destination).set(seq_id); }
+            else { for (llama_seq_id saved : cell.seq_ids) { bitmap_sequences.at(destination).set(saved); } }
+        }
+    }
+    llama_restore_metadata_size placement;
+    placement.add(n_stream, sizeof(std::vector<uint32_t>));
+    for (uint32_t stream = 0; stream < n_stream; ++stream) {
+        placement.add(bitmap_sequences[stream].count(), ((v_cells[stream].size()+63)/64)*sizeof(uint64_t));
+    }
+    for (const auto & stream : manifest.streams) {
+        placement.tree_nodes(stream.cells.size()*3);
+        placement.add(stream.cells.size(), 32);
+        for (const auto & cell : stream.cells) { placement.tree_nodes(cell.seq_ids.size()); }
+    }
+    placement.add(manifest.tail_payload_count, sizeof(std::vector<int32_t>));
+    placement.nodes(manifest.tail_records.size()*2);
+    placement.add(manifest.tail_records.size(), 16);
+    io.reserve_metadata(placement.bytes);
     state_cell_remap.clear();
     std::vector<body_chunk> body_chunks;
     std::vector<tail_chunk> tail_chunks;
@@ -5225,6 +5313,7 @@ std::vector<std::vector<uint32_t>> llama_kv_cache::state_v2_read_payload_and_ins
                 for (uint32_t run : stream.payload_runs) {
                     body_chunk chunk { s, l, ordinal, run, 0, true, {} };
                     chunk.data = io.read_payload(checked_bytes(manifest.body_layers[l].k_row, run));
+                    llama_restore_grow_vector(io, body_chunks);
                     body_chunks.push_back(std::move(chunk));
                     ordinal += run;
                 }
@@ -5238,7 +5327,8 @@ std::vector<std::vector<uint32_t>> llama_kv_cache::state_v2_read_payload_and_ins
                     for (uint32_t run : stream.payload_runs) {
                         body_chunk chunk { s, l, ordinal, run, 0, false, {} };
                         chunk.data = io.read_payload(checked_bytes(manifest.body_layers[l].v_unit, run));
-                        body_chunks.push_back(std::move(chunk));
+                        llama_restore_grow_vector(io, body_chunks);
+                    body_chunks.push_back(std::move(chunk));
                         ordinal += run;
                     }
                 }
@@ -5252,7 +5342,8 @@ std::vector<std::vector<uint32_t>> llama_kv_cache::state_v2_read_payload_and_ins
                         for (uint32_t run : stream.payload_runs) {
                             body_chunk chunk { s, l, ordinal, run, j, false, {} };
                             chunk.data = io.read_payload(checked_bytes(manifest.body_layers[l].v_unit, run));
-                            body_chunks.push_back(std::move(chunk));
+                            llama_restore_grow_vector(io, body_chunks);
+                    body_chunks.push_back(std::move(chunk));
                             ordinal += run;
                         }
                     }
@@ -5271,11 +5362,13 @@ std::vector<std::vector<uint32_t>> llama_kv_cache::state_v2_read_payload_and_ins
                 if (manifest.tail_layers[l].has_k) {
                     tail_chunk chunk { l, payload, true, {} };
                     chunk.data = io.read_payload(size_t(manifest.tail_layers[l].k_row));
+                    llama_restore_grow_vector(io, tail_chunks);
                     tail_chunks.push_back(std::move(chunk));
                 }
                 if (manifest.tail_layers[l].has_v) {
                     tail_chunk chunk { l, payload, false, {} };
                     chunk.data = io.read_payload(size_t(manifest.tail_layers[l].v_row));
+                    llama_restore_grow_vector(io, tail_chunks);
                     tail_chunks.push_back(std::move(chunk));
                 }
             }
@@ -5736,6 +5829,39 @@ bool llama_kv_cache::requires_state_for_partial_restore() const {
     return n_swa > 0 || has_tail_overlay();
 }
 
+size_t llama_kv_cache::state_restore_metadata_bytes() const noexcept {
+    llama_restore_metadata_size size; size.add(1024);
+    for (const auto & cells : v_cells) { size.add(cells.state_restore_metadata_bytes()); }
+    size.vector(v_heads); size.vector(allocation_seq_heads); size.vector(allocation_group_stage_slots); size.vector(seq_to_stream);
+    size.vector(tail_generations); for (const auto & v : tail_generations) { size.vector(v); }
+    size.vector(tail_generations_before_batch); for (const auto & v : tail_generations_before_batch) { size.vector(v); }
+    size.vector(tail_write_slots); size.vector(restored_tail_payload_slots);
+    for (const auto & v : restored_tail_payload_slots) { size.vector(v); }
+    size.vector(state_cell_remap); size.vector(sc_info.ssrc); size.vector(sc_info.sdst);
+    size.vector(sc_info.tail_src_slots); size.vector(sc_info.tail_dst_slots);
+    if (tail) { size.add(tail->state_restore_metadata_bytes()); }
+    return size.bytes;
+}
+
+bool llama_kv_cache::state_restore_can_write_empty() const {
+    // A shared owner may be in use by a different context, even when this
+    // view's selected sequence is empty. Such layouts need a real joint lease.
+    if (other || !v_cells_impl || v_cells_impl.use_count() != 1 || !sc_info.empty() ||
+            tail_preparing || tail_graph_started) {
+        return false;
+    }
+    for (const auto & cells : v_cells) {
+        if (cells.get_used() != 0 || cells.get_has_shift()) { return false; }
+        for (uint32_t i = 0; i < cells.size(); ++i) {
+            if (!cells.is_empty(i)) { return false; }
+        }
+    }
+    for (const auto & slots : restored_tail_payload_slots) {
+        if (!slots.empty()) { return false; }
+    }
+    return !tail || tail->state_restore_can_write_empty();
+}
+
 void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
@@ -5848,14 +5974,17 @@ void llama_kv_cache::state_read_sinfo(
         std::vector<std::vector<uint64_t>> generations;
         std::vector<std::vector<uint64_t>> generations_before_batch;
         uint64_t ordinal;
+        uint32_t remap_group_size, write_levels;
+        bool preparing, graph_started;
         std::vector<int64_t> write_slots;
         std::vector<std::vector<int32_t>> restored_slots;
         std::vector<std::pair<uint32_t, uint32_t>> remap;
         stream_copy_info stream_copy;
-        std::shared_ptr<llama_kv_tail_store> tail_state;
+        std::unique_ptr<llama_kv_tail_store> tail_state;
     };
 
     auto capture = [&]() {
+        io.reserve_metadata(state_restore_metadata_bytes());
         auto state = std::make_shared<logical_state>();
         state->cells = v_cells;
         state->heads = v_heads;
@@ -5865,67 +5994,47 @@ void llama_kv_cache::state_read_sinfo(
         state->generations = tail_generations;
         state->generations_before_batch = tail_generations_before_batch;
         state->ordinal = tail_ordinal;
+        state->remap_group_size = state_remap_group_size; state->write_levels = tail_write_levels;
+        state->preparing = tail_preparing; state->graph_started = tail_graph_started;
         state->write_slots = tail_write_slots;
         state->restored_slots = restored_tail_payload_slots;
         state->remap = state_cell_remap;
         state->stream_copy = sc_info;
         if (tail) {
-            state->tail_state = std::shared_ptr<llama_kv_tail_store>(tail->clone_logical_state().release());
+            state->tail_state = tail->clone_logical_state();
         }
         return state;
     };
-    auto install = [this](const logical_state & state) {
+    auto install = [this](logical_state & state) noexcept {
         GGML_ASSERT(v_cells.size() == state.cells.size());
-        for (uint32_t stream = 0; stream < v_cells.size(); ++stream) {
-            v_cells[stream].set(0, state.cells[stream]);
-        }
-        v_heads = state.heads;
-        allocation_seq_heads = state.allocation_heads;
-        allocation_group_stage_slots = state.allocation_stage_slots;
-        seq_to_stream = state.seq_streams;
-        tail_generations = state.generations;
-        tail_generations_before_batch = state.generations_before_batch;
-        tail_ordinal = state.ordinal;
-        tail_write_slots = state.write_slots;
-        restored_tail_payload_slots = state.restored_slots;
-        state_cell_remap = state.remap;
-        sc_info = state.stream_copy;
-        if (tail) {
-            GGML_ASSERT(state.tail_state);
-            tail->clone_logical_state_from(*state.tail_state);
-        }
+        using std::swap;
+        for (uint32_t stream = 0; stream < v_cells.size(); ++stream) { swap(v_cells[stream], state.cells[stream]); }
+        swap(v_heads, state.heads); swap(allocation_seq_heads, state.allocation_heads);
+        swap(allocation_group_stage_slots, state.allocation_stage_slots); swap(seq_to_stream, state.seq_streams);
+        swap(tail_generations, state.generations); swap(tail_generations_before_batch, state.generations_before_batch);
+        swap(tail_ordinal, state.ordinal); swap(state_remap_group_size, state.remap_group_size);
+        swap(tail_write_levels, state.write_levels); swap(tail_preparing, state.preparing); swap(tail_graph_started, state.graph_started);
+        swap(tail_write_slots, state.write_slots); swap(restored_tail_payload_slots, state.restored_slots);
+        swap(state_cell_remap, state.remap); swap(sc_info, state.stream_copy); swap(tail, state.tail_state);
     };
 
     auto original = capture();
+    std::shared_ptr<logical_state> prepared;
     try {
         state_read_impl(io, seq_id, flags, sinfos_out, sinfos_in);
+        // Allocate only empty holder objects, then move the parsed maps out.
+        llama_restore_metadata_size holder; holder.add(sizeof(logical_state) + 128);
+        holder.add(v_cells.size(), sizeof(llama_kv_cells) + (LLAMA_MAX_SEQ + 1)*128);
+        io.reserve_metadata(holder.bytes);
+        prepared = std::make_shared<logical_state>();
+        prepared->cells.resize(v_cells.size());
+        install(*prepared);
     } catch (...) {
         install(*original);
         throw;
     }
-    auto prepared = capture();
     install(*original);
-    io.on_commit([this, prepared]() {
-        GGML_ASSERT(v_cells.size() == prepared->cells.size());
-        for (uint32_t stream = 0; stream < v_cells.size(); ++stream) {
-            v_cells[stream].set(0, prepared->cells[stream]);
-        }
-        v_heads = prepared->heads;
-        allocation_seq_heads = prepared->allocation_heads;
-        allocation_group_stage_slots = prepared->allocation_stage_slots;
-        seq_to_stream = prepared->seq_streams;
-        tail_generations = prepared->generations;
-        tail_generations_before_batch = prepared->generations_before_batch;
-        tail_ordinal = prepared->ordinal;
-        tail_write_slots = prepared->write_slots;
-        restored_tail_payload_slots = prepared->restored_slots;
-        state_cell_remap = prepared->remap;
-        sc_info = prepared->stream_copy;
-        if (tail) {
-            GGML_ASSERT(prepared->tail_state);
-            tail->clone_logical_state_from(*prepared->tail_state);
-        }
-    });
+    io.on_commit([install, prepared]() noexcept { install(*prepared); });
 }
 
 void llama_kv_cache::state_read_impl(
@@ -6083,7 +6192,26 @@ void llama_kv_cache::state_write_body(llama_io_write_i & io, llama_seq_id seq_id
     io.write(&n_stream, sizeof(n_stream));
 
     for (uint32_t s = 0; s < n_stream; ++s) {
+        // One stream's range vector is live at a time. Reserve its actual
+        // filtered run count, not the whole context capacity or all layers.
+        const auto & source_cells = v_cells[s];
+        // The maintained bounds cover every occupied physical cell, including
+        // other sequences and SWA-masked cells. Outside them all cells are empty.
+        const uint32_t used_begin = source_cells.used_min();
+        const uint32_t used_end = source_cells.used_max_p1();
+        GGML_ASSERT(used_begin <= used_end && used_end <= source_cells.size());
+        size_t range_count = 0; bool previous_included = false;
+        for (uint32_t i = used_begin; i < used_end; ++i) {
+            const bool selected = !source_cells.is_empty(i) && (seq_id == -1 ||
+                (source_cells.seq_has(i, seq_id) && !llama_hparams::is_masked_swa(
+                    n_swa, swa_type, source_cells.pos_get(i), source_cells.seq_pos_max(seq_id))));
+            if (selected && !previous_included) { ++range_count; }
+            previous_included = selected;
+        }
+        llama_restore_metadata_size ranges; ranges.add(range_count, sizeof(std::pair<uint32_t,uint32_t>)); ranges.add(32);
+        auto range_workspace = llama_export_workspace(ranges);
         cell_ranges_t cr { s, {} };
+        cr.data.reserve(range_count);
 
         uint32_t cell_count = 0;
 
@@ -6093,7 +6221,7 @@ void llama_kv_cache::state_write_body(llama_io_write_i & io, llama_seq_id seq_id
         // Find all the ranges of cells with this seq id (or all, when -1)
         uint32_t cell_range_begin = cells.size();
 
-        for (uint32_t i = 0; i < cells.size(); ++i) {
+        for (uint32_t i = used_begin; i < used_end; ++i) {
             bool add_cell = true;
 
             add_cell = add_cell && !cells.is_empty(i);
@@ -6120,7 +6248,7 @@ void llama_kv_cache::state_write_body(llama_io_write_i & io, llama_seq_id seq_id
         }
 
         if (cell_range_begin != cells.size()) {
-            cr.data.emplace_back(cell_range_begin, cells.size());
+            cr.data.emplace_back(cell_range_begin, used_end);
         }
 
         // DEBUG CHECK: Sum of cell counts in ranges should equal the total cell count
@@ -6150,6 +6278,13 @@ std::vector<std::vector<uint32_t>> llama_kv_cache::state_read_body(
     if (n_stream_cur != n_stream) {
         throw std::runtime_error("n_stream mismatch");
     }
+    const bool ordinary_empty_planner = seq_id >= 0 && n_stream == 1 &&
+            allocation_group_size == 1 && !tail && !tail_metadata_only &&
+            tail_plan.kind == LLAMA_KV_TAIL_STORAGE_DISABLED && debug == 0 &&
+            !other && v_cells_impl.use_count() == 1 && v_cells[0].get_used() == 0;
+    const size_t ordinary_outer_headers = ordinary_empty_planner ?
+            llama_ordinary_restore_outer_headers(sinfos_out != nullptr) : 0;
+    if (ordinary_outer_headers) { io.reserve_metadata(ordinary_outer_headers); }
     if (sinfos_out) {
         sinfos_out->assign(n_stream, slot_info{});
     }
@@ -6178,9 +6313,22 @@ std::vector<std::vector<uint32_t>> llama_kv_cache::state_read_body(
 
         slot_info sinfo;
 
+        const slot_info * mirrored = sinfos_in ? &(*sinfos_in)[s] : nullptr;
+        // Keep this gate identical to state_read_meta: only the plain empty
+        // planner has the typed bound; structured/tail/nonempty routes retain
+        // their preceding conservative reservation.
+        const bool ordinary_budget = ordinary_empty_planner &&
+                cell_count <= v_cells[strm].size() && llama_ordinary_restore_mapping(mirrored, cell_count);
+        if (ordinary_budget) {
+            const auto budget = llama_ordinary_restore_budget_query(cell_count,
+                    v_cells[strm].size(), hparams.n_pos_per_embd(), has_cell_ext(), sinfos_out != nullptr);
+            if (!budget.valid) { throw std::runtime_error("ordinary restore metadata bound overflow"); }
+            io.reserve_metadata(budget.total - ordinary_outer_headers);
+        }
+
         bool res = true;
         res = res && state_read_meta(io, strm, cell_count, sinfo, seq_id,
-                sinfos_in ? &(*sinfos_in)[s] : nullptr);
+                mirrored);
 
         try {
             res = res && state_read_data(io, strm, cell_count, sinfo);
@@ -6213,10 +6361,39 @@ std::vector<std::vector<uint32_t>> llama_kv_cache::state_read_body(
 
 void llama_kv_cache::state_write_meta(llama_io_write_i & io, const cell_ranges_t & cr, llama_seq_id seq_id) const {
     const auto & cells = v_cells[cr.strm];
+    if (seq_id >= 0 && uint32_t(seq_id) < n_seq_max) {
+        // A sequence snapshot has at most this one selected membership. Keep
+        // the existing wire while avoiding a vector and three scalar writes
+        // for every ordinary cell.
+        const bool write_ext = has_cell_ext();
+        for (const auto & range : cr.data) {
+            for (uint32_t i = range.first; i < range.second; ++i) {
+                const llama_pos pos = cells.pos_get(i);
+                const uint32_t count = cells.seq_has(i, seq_id) ? 1 : 0;
+                unsigned char record[sizeof(pos) + sizeof(count) + sizeof(seq_id)];
+                std::memcpy(record, &pos, sizeof(pos));
+                std::memcpy(record + sizeof(pos), &count, sizeof(count));
+                if (write_ext) {
+                    io.write(record, sizeof(pos) + sizeof(count));
+                    const llama_kv_cell_ext ext = cells.ext_get(i);
+                    io.write(&ext, sizeof(ext));
+                    if (count) { io.write(&seq_id, sizeof(seq_id)); }
+                } else {
+                    if (count) { std::memcpy(record + sizeof(pos) + sizeof(count), &seq_id, sizeof(seq_id)); }
+                    io.write(record, sizeof(pos) + sizeof(count) + count*sizeof(seq_id));
+                }
+            }
+        }
+        return;
+    }
+    llama_restore_metadata_size memberships; memberships.add(n_seq_max, sizeof(llama_seq_id)); memberships.add(32);
+    auto membership_workspace = llama_export_workspace(memberships);
+    std::vector<llama_seq_id> seq_ids;
+    seq_ids.reserve(n_seq_max);
 
     for (const auto & range : cr.data) {
         for (uint32_t i = range.first; i < range.second; ++i) {
-            std::vector<llama_seq_id> seq_ids;
+            seq_ids.clear();
 
             for (llama_seq_id cur = 0; cur < (int) n_seq_max; ++cur) {
                 if (cur == seq_id || seq_id == -1) {
@@ -6363,7 +6540,17 @@ std::vector<int32_t> llama_kv_cache::state_tail_cell_ordinals(
 std::vector<int32_t> llama_kv_cache::state_tail_payload_slots(llama_seq_id seq_id) const {
     GGML_ASSERT(tail);
 
+    // The returned slot vector is covered by its export caller's longer-lived
+    // reservation. These maps/snapshot/ordinal arrays expire on return.
+    const size_t count = tail->snapshot_size(seq_id);
+    if (!count) { return {}; }
+    llama_restore_metadata_size scratch; scratch.add(512);
+    scratch.add(count, sizeof(llama_kv_tail_snapshot_entry)); scratch.nodes(count);
+    scratch.add(count, 2*sizeof(void *)); scratch.nodes(n_stream);
+    for (const auto & cells : v_cells) { scratch.add(cells.size(), sizeof(int32_t)); }
+    auto payload_workspace = llama_export_workspace(scratch);
     std::vector<int32_t> result;
+    result.reserve(count);
     std::unordered_map<int32_t, uint32_t> payload_by_slot;
     std::unordered_map<uint32_t, std::vector<int32_t>> ordinals_by_stream;
     for (const auto & entry : tail->snapshot(seq_id)) {
@@ -6385,6 +6572,10 @@ std::vector<int32_t> llama_kv_cache::state_tail_payload_slots(llama_seq_id seq_i
         }
     }
     return result;
+}
+
+size_t llama_kv_cache::state_tail_snapshot_size(llama_seq_id seq_id) const {
+    return tail ? tail->snapshot_size(seq_id) : 0;
 }
 
 std::vector<std::vector<int32_t>> llama_kv_cache::take_restored_tail_payload_slots() {
@@ -6564,27 +6755,24 @@ void llama_kv_cache::clone_logical_state_from(const llama_kv_cache & source) {
     }
 }
 
-void llama_kv_cache::swap_logical_state_from(llama_kv_cache & source) {
-    if (n_seq_max != source.n_seq_max || n_stream != source.n_stream ||
-            v_cells.size() != source.v_cells.size() ||
-            tail_generations.size() != source.tail_generations.size() ||
-            bool(tail) != bool(source.tail) ||
-            allocation_group_size != source.allocation_group_size ||
-            allocation_stage_groups != source.allocation_stage_groups) {
-        throw std::runtime_error("cannot swap incompatible KV cache logical state");
-    }
-    if (tail_preparing || tail_graph_started || source.tail_preparing || source.tail_graph_started ||
-            (tail && (tail->has_batch_transaction() || tail->has_pending_seq_cp())) ||
-            (source.tail && (source.tail->has_batch_transaction() || source.tail->has_pending_seq_cp()))) {
-        throw std::runtime_error("cannot swap KV cache logical state during a transaction");
-    }
-
+bool llama_kv_cache::logical_state_swap_compatible(const llama_kv_cache & source) const noexcept {
+    if (n_seq_max != source.n_seq_max || n_stream != source.n_stream || v_cells.size() != source.v_cells.size() ||
+            tail_generations.size() != source.tail_generations.size() || bool(tail) != bool(source.tail) ||
+            allocation_group_size != source.allocation_group_size || allocation_stage_groups != source.allocation_stage_groups ||
+            tail_preparing || tail_graph_started || source.tail_preparing || source.tail_graph_started) { return false; }
     for (uint32_t stream = 0; stream < n_stream; ++stream) {
-        if (v_cells[stream].size() != source.v_cells[stream].size()) {
-            throw std::runtime_error("cannot swap KV cache with a different stream capacity");
-        }
+        if (v_cells[stream].size() != source.v_cells[stream].size()) { return false; }
     }
+    return !tail || tail->logical_state_swap_compatible(*source.tail);
+}
 
+void llama_kv_cache::swap_logical_state_from(llama_kv_cache & source) {
+    if (!logical_state_swap_compatible(source)) { throw std::runtime_error("cannot swap incompatible or active KV cache logical state"); }
+    swap_logical_state_unchecked(source);
+}
+
+void llama_kv_cache::swap_logical_state_unchecked(llama_kv_cache & source) noexcept {
+    GGML_ASSERT(logical_state_swap_compatible(source));
     using std::swap;
     for (uint32_t stream = 0; stream < n_stream; ++stream) {
         swap(v_cells[stream], source.v_cells[stream]);
@@ -6605,7 +6793,7 @@ void llama_kv_cache::swap_logical_state_from(llama_kv_cache & source) {
     swap(tail_graph_started, source.tail_graph_started);
     swap(sc_info, source.sc_info);
     if (tail) {
-        tail->swap_logical_state_from(*source.tail);
+        tail->swap_logical_state_unchecked(*source.tail);
     }
 }
 
@@ -6622,7 +6810,14 @@ void llama_kv_cache::state_write_tail(llama_io_write_i & io, llama_seq_id seq_id
         uint32_t payload;
     };
 
+    const size_t count = tail->snapshot_size(seq_id);
+    llama_restore_metadata_size exported; exported.add(1024);
+    exported.add(count, sizeof(record) + 3*sizeof(int32_t) + sizeof(llama_kv_tail_snapshot_entry));
+    exported.nodes(count); exported.add(count, 2*sizeof(void *)); exported.nodes(n_stream);
+    if (count) { for (const auto & cells : v_cells) { exported.add(cells.size(), sizeof(int32_t)); } }
+    auto export_workspace = llama_export_workspace(exported);
     std::vector<record> records;
+    records.reserve(count);
     std::vector<int32_t> payload_slots = state_tail_payload_slots(seq_id);
     std::unordered_map<int32_t, uint32_t> payload_by_slot;
     for (uint32_t payload = 0; payload < payload_slots.size(); ++payload) {
@@ -6720,6 +6915,11 @@ void llama_kv_cache::state_read_tail(
         throw std::runtime_error("invalid KV tail state dimensions");
     }
 
+    llama_restore_metadata_size legacy_tail;
+    legacy_tail.add(n_records, sizeof(record) + 8);
+    legacy_tail.add(n_payload, sizeof(std::vector<int32_t>) + 32);
+    legacy_tail.nodes(size_t(n_records)*2);
+    io.reserve_metadata(legacy_tail.bytes);
     std::vector<record> records(n_records);
     for (auto & record : records) {
         io.read(&record.seq_id, sizeof(record.seq_id));
@@ -6760,6 +6960,7 @@ void llama_kv_cache::state_read_tail(
     tail_ordinal = restored_ordinal;
 
     const bool on_device = (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) != 0;
+    size_t reserved_tail_row = 0;
     for (const auto & layer : layers) {
         uint32_t il;
         uint32_t has_k;
@@ -6776,6 +6977,11 @@ void llama_kv_cache::state_read_tail(
         if (il != uint32_t(layer.il) || has_k != uint32_t(layer.k_tail != nullptr) ||
                 has_v != uint32_t(layer.v_tail != nullptr) || k_row != expected_k_row || v_row != expected_v_row) {
             throw std::runtime_error("KV tail state layer layout mismatch");
+        }
+        const size_t needed_row = size_t(std::max(k_row, v_row));
+        if (!on_device && needed_row > reserved_tail_row) {
+            io.reserve_metadata(needed_row - reserved_tail_row + 32);
+            reserved_tail_row = needed_row;
         }
         for (uint32_t payload = 0; payload < n_payload; ++payload) {
             if (slots[payload].empty()) {
@@ -6824,8 +7030,19 @@ bool llama_kv_cache::state_read_meta(
             return false;
         }
 
+        const bool ordinary_budget = n_stream == 1 &&
+                allocation_group_size == 1 && !tail && !tail_metadata_only &&
+                tail_plan.kind == LLAMA_KV_TAIL_STORAGE_DISABLED && debug == 0 &&
+                !other && v_cells_impl.use_count() == 1 && cells.get_used() == 0 &&
+                llama_ordinary_restore_mapping(sinfo_in, cell_count);
         seq_rm(dest_seq_id, -1, -1);
 
+        if (!ordinary_budget) {
+            llama_restore_metadata_size incoming;
+            incoming.add(cell_count, 256 + size_t(hparams.n_pos_per_embd())*sizeof(llama_pos));
+            incoming.add((cells.size()+63)/64, sizeof(uint64_t));
+            io.reserve_metadata(incoming.bytes);
+        }
         llama_batch_allocr balloc(hparams.n_pos_per_embd());
 
         llama_ubatch ubatch = balloc.ubatch_reserve(cell_count, 1);
@@ -6838,19 +7055,31 @@ bool llama_kv_cache::state_read_meta(
             exts.resize(cell_count);
         }
 
+        const bool read_cell_ext = has_cell_ext();
         for (uint32_t i = 0; i < cell_count; ++i) {
             llama_pos pos;
             uint32_t n_seq_id;
 
-            io.read(&pos,      sizeof(pos));
-            io.read(&n_seq_id, sizeof(n_seq_id));
+            if (!read_cell_ext) {
+                // These fields are contiguous on the existing wire. One
+                // bounded read avoids three virtual/cache dispatches per
+                // cell without changing the format or authentication path.
+                unsigned char record[sizeof(pos) + sizeof(n_seq_id) + sizeof(llama_seq_id)];
+                io.read(record, sizeof(record));
+                std::memcpy(&pos, record, sizeof(pos));
+                std::memcpy(&n_seq_id, record + sizeof(pos), sizeof(n_seq_id));
+                // The saved sequence id is intentionally replaced below.
+            } else {
+                io.read(&pos,      sizeof(pos));
+                io.read(&n_seq_id, sizeof(n_seq_id));
+            }
 
             if (n_seq_id != 1) {
                 LLAMA_LOG_ERROR("%s: invalid seq_id-agnostic kv cell\n", __func__);
                 return false;
             }
 
-            if (has_cell_ext()) {
+            if (read_cell_ext) {
                 llama_kv_cell_ext ext;
                 io.read(&ext, sizeof(ext));
 
@@ -6866,7 +7095,7 @@ bool llama_kv_cache::state_read_meta(
             }
 
             // read the sequence id, but directly discard it - we will use dest_seq_id instead
-            {
+            if (read_cell_ext) {
                 llama_seq_id seq_id;
                 io.read(&seq_id, sizeof(seq_id));
             }
@@ -6944,6 +7173,10 @@ bool llama_kv_cache::state_read_meta(
             }
         }
 
+        llama_restore_metadata_size incoming;
+        incoming.add(cell_count, size_t(n_seq_max + 1)*64);
+        incoming.add(n_seq_max, ((size_t(cells.size()) + 63)/64)*sizeof(uint64_t) + 32);
+        io.reserve_metadata(incoming.bytes);
         for (uint32_t i = 0; i < cell_count; ++i) {
             llama_pos pos;
             uint32_t  n_seq_id;
@@ -6951,6 +7184,7 @@ bool llama_kv_cache::state_read_meta(
             io.read(&pos,      sizeof(pos));
             io.read(&n_seq_id, sizeof(n_seq_id));
 
+            if (n_seq_id > n_seq_max || n_seq_id > LLAMA_MAX_SEQ) { return false; }
             const uint32_t dst = sinfo_in ? (*sinfo_in).idxs[0][i] : i;
             cells.pos_set(dst, pos);
 

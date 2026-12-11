@@ -189,6 +189,7 @@ public:
     // state write/load
 
     bool requires_state_for_partial_restore() const override;
+    bool state_restore_can_write_empty() const override;
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) override;
     void state_read_sinfo(
@@ -295,9 +296,13 @@ public:
     void cancel_pending_tail_copy();
     std::vector<int32_t> state_tail_cell_ordinals(llama_seq_id seq_id, uint32_t stream) const;
     std::vector<int32_t> state_tail_payload_slots(llama_seq_id seq_id) const;
+    size_t state_tail_snapshot_size(llama_seq_id seq_id) const;
     std::vector<uint32_t> state_source_cells(llama_seq_id seq_id) const;
     std::vector<std::vector<int32_t>> take_restored_tail_payload_slots();
     void clone_logical_state_from(const llama_kv_cache & source);
+    size_t state_restore_metadata_bytes() const noexcept;
+    bool logical_state_swap_compatible(const llama_kv_cache & source) const noexcept;
+    void swap_logical_state_unchecked(llama_kv_cache & source) noexcept;
     void swap_logical_state_from(llama_kv_cache & source);
     void set_allocation_group_size(uint32_t group_size, uint32_t stage_groups = 1);
     bool allocation_cell_uses_stage(uint32_t cell) const;

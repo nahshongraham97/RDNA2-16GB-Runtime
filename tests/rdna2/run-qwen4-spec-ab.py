@@ -140,6 +140,26 @@ def capture_modules(child,args,target):
     if unexpected:raise RuntimeError('Unexpected non-Windows module lookup outside explicit native/runtime bins')
     return files
 
+def capture_storage_status(url,target,require_restore=False):
+    # Read the real endpoint; log strings cannot substitute for its counters.
+    deadline=time.monotonic()+5
+    while True:
+        with urllib.request.urlopen(url+'/props',timeout=10) as response:
+            raw=response.read(2*1024*1024+1)
+        if len(raw)>2*1024*1024:raise ValueError('Storage status response exceeds bound')
+        native=json.loads(raw).get('native_storage')
+        if not isinstance(native,dict):raise ValueError('Missing native storage status')
+        workspace=native.get('workspace',{})
+        if workspace.get('limit_bytes')!=IO_WORKSPACE or not 0<=workspace.get('reserved_bytes',-1)<=IO_WORKSPACE:
+            raise ValueError('Actual shared storage workspace differs from required budget')
+        transfers=native.get('recent_transfers',[])
+        wanted='restore' if require_restore else 'save'
+        observed=any(x.get('direction')==wanted and x.get('succeeded') is True for x in transfers)
+        dump(target,{'native_storage':native,'required_direction':wanted,'observed_successful_transfer':observed})
+        if observed and native.get('enabled') is True:return {'passed':True,'direction':wanted,'workspace':workspace}
+        if time.monotonic()>=deadline:raise RuntimeError('Storage endpoint did not report the completed native transfer')
+        time.sleep(.1)
+
 def execute(args,out,plan):
     if not args.server or not args.server.is_file():raise ValueError('--server must name the accepted new build executable')
     if not args.runtime_bin or not args.runtime_bin.is_dir():raise ValueError('Explicit matching --runtime-bin is required')
@@ -170,6 +190,7 @@ def execute(args,out,plan):
                 for i,case in enumerate(selected,1):
                     payload=load(out/case['file']);headers={'Content-Type':'application/json','X-Llama-Conversation-Id':run.name+'-'+mode+'-'+str(case['id']),'X-Llama-Branch-Id':'main'}
                     metrics=stream_request(url+'/v1/chat/completions',headers,payload,arm,i);record['requests'].append(metrics)
+                    if args.storage_status_check:record.setdefault('storage_status',[]).append(capture_storage_status(url,arm/f'storage-status-{i:02d}.private.json'))
                     if guard.violation:raise RuntimeError('Owned runtime memory guard stopped server')
                 record['loaded_modules_after']=capture_modules(child,args,arm/'loaded-modules-after.private.json')
                 if args.prefix_restore_check:
@@ -185,6 +206,7 @@ def execute(args,out,plan):
                         payload=load(out/selected[0]['file'])
                         headers={'Content-Type':'application/json','X-Llama-Conversation-Id':run.name+'-'+mode+'-'+str(selected[0]['id']),'X-Llama-Branch-Id':'main'}
                         metrics=stream_request(url+'/v1/chat/completions',headers,payload,restored,1)
+                        if args.storage_status_check:record['restart_storage_status']=capture_storage_status(url,restored/'storage-status.private.json',True)
                         log=(restored/'server.stderr.log').read_bytes().decode('utf8','replace')
                         proof={'scope':'One focused prefix reuse after owned process restart; no archive/compaction probe','request':metrics,'ssd_restore_log_observed':'auto_ssd restored:' in log,'cached_tokens_positive':(metrics.get('cached_prompt_tokens') or 0)>0,'server_sha256':digest(args.server),'MTP_pending_state_path_required_by_native_mode':mode=='draft-mtp'}
                         proof['passed']=proof['ssd_restore_log_observed'] and proof['cached_tokens_positive'] and not guard.violation
@@ -201,7 +223,7 @@ def execute(args,out,plan):
     return all(x['completed'] for x in results) and len(results)==len(modes)
 
 def main():
-    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--prepare-only',action='store_true');p.add_argument('--execute',action='store_true');p.add_argument('--download-data',action='store_true');p.add_argument('--output-root',type=Path,default=EVIDENCE/'qwen4-spec-qualification');p.add_argument('--canonical-request',type=Path,default=EVIDENCE/'packaged-runtime-smoke/canonical-request.private.json');p.add_argument('--preset-catalog',type=Path,default=ROOT/'packaging/windows/presets/models.json');p.add_argument('--runtime-env',type=Path,default=R2_ENV);p.add_argument('--model-root',type=Path,default=Path(r'D:\models'));p.add_argument('--server',type=Path);p.add_argument('--runtime-bin',type=Path);p.add_argument('--draft-model',type=Path,default=Path(r'D:\models\mtp-Qwen4-35B-A3B-Q8_0.gguf_file'));p.add_argument('--modes',default='off,ngram-mod,draft-mtp');p.add_argument('--port',type=int,default=11565);p.add_argument('--draft-max',type=int,default=3);p.add_argument('--ngram-max',type=int,default=64);p.add_argument('--ngram-match',type=int,default=24);p.add_argument('--ngram-min',type=int,default=48);p.add_argument('--draft-ngl',default='99');p.add_argument('--case-count',type=int,choices=[1,2,3],default=3);p.add_argument('--ready-only',action='store_true');p.add_argument('--prefix-restore-check',action='store_true');p.add_argument('--ready-timeout',type=int,default=600);args=p.parse_args()
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--prepare-only',action='store_true');p.add_argument('--execute',action='store_true');p.add_argument('--download-data',action='store_true');p.add_argument('--output-root',type=Path,default=EVIDENCE/'qwen4-spec-qualification');p.add_argument('--canonical-request',type=Path,default=EVIDENCE/'packaged-runtime-smoke/canonical-request.private.json');p.add_argument('--preset-catalog',type=Path,default=ROOT/'packaging/windows/presets/models.json');p.add_argument('--runtime-env',type=Path,default=R2_ENV);p.add_argument('--model-root',type=Path,default=Path(r'D:\models'));p.add_argument('--server',type=Path);p.add_argument('--runtime-bin',type=Path);p.add_argument('--draft-model',type=Path,default=Path(r'D:\models\mtp-Qwen4-35B-A3B-Q8_0.gguf_file'));p.add_argument('--modes',default='off,ngram-mod,draft-mtp');p.add_argument('--port',type=int,default=11565);p.add_argument('--draft-max',type=int,default=3);p.add_argument('--ngram-max',type=int,default=64);p.add_argument('--ngram-match',type=int,default=24);p.add_argument('--ngram-min',type=int,default=48);p.add_argument('--draft-ngl',default='99');p.add_argument('--case-count',type=int,choices=[1,2,3],default=3);p.add_argument('--ready-only',action='store_true');p.add_argument('--prefix-restore-check',action='store_true');p.add_argument('--ready-timeout',type=int,default=600);p.add_argument('--storage-status-check',action='store_true');args=p.parse_args()
     if args.execute and args.prepare_only:raise ValueError('Choose preparation or explicit execution')
     if not 1<=args.draft_max<=64 or not 0<=args.ngram_min<=args.ngram_max<=64 or args.ngram_match<16:raise ValueError('Invalid documented speculative parameters')
     out,plan=prepare(args)

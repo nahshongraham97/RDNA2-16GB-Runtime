@@ -757,6 +757,138 @@ std::vector<char> server_tokens::serialize() const {
     return writer.take();
 }
 
+namespace {
+size_t storage_add(size_t a,size_t b){if(b>std::numeric_limits<size_t>::max()-a)throw std::runtime_error("token storage size overflow");return a+b;}
+size_t storage_mul(size_t a,size_t b){if(b && a>std::numeric_limits<size_t>::max()/b)throw std::runtime_error("token storage size overflow");return a*b;}
+size_t storage_allocation(size_t n){return n?storage_add(n,64):0;}
+struct storage_span_reader {
+    const char * data;size_t size,pos=0;
+    template<class T>T read(){if(sizeof(T)>size-pos)throw std::runtime_error("token storage truncated");T out;std::memcpy(&out,data+pos,sizeof(T));pos+=sizeof(T);return out;}
+    const char * span(size_t n){if(n>size-pos)throw std::runtime_error("token storage span");const char * out=data+pos;pos+=n;return out;}
+};
+size_t storage_map_node_bytes(){
+    using value_type=std::map<size_t,mtmd::input_chunk_ptr>::value_type;
+#if defined(_MSVC_STL_VERSION)
+    return storage_allocation(sizeof(std::_Tree_node<value_type,void*>));
+#elif defined(__GLIBCXX__)
+    return storage_allocation(sizeof(std::_Rb_tree_node<value_type>));
+#elif defined(_LIBCPP_VERSION)
+    return storage_allocation(sizeof(std::__tree_node<value_type,void*>));
+#else
+    throw std::runtime_error("unsupported token storage map ABI");
+#endif
+}
+size_t storage_map_head_bytes(){
+#if defined(_MSVC_STL_VERSION)
+    return storage_map_node_bytes(); // MSVC allocates a sentinel of the same node type.
+#else
+    return 0; // These supported tree ABIs keep the sentinel inline.
+#endif
+}
+struct storage_hash_vector_plan {size_t final_bytes=0,peak_bytes=0;};
+storage_hash_vector_plan storage_hash_vector(size_t count){
+    size_t capacity=0;storage_hash_vector_plan plan;
+    for(size_t n=1;n<=count;++n)if(n>capacity){
+#if defined(_MSVC_STL_VERSION)
+        const size_t next=std::max(n,storage_add(capacity,capacity/2));
+#elif defined(__GLIBCXX__) || defined(_LIBCPP_VERSION)
+        const size_t next=std::max(n,storage_mul(capacity,2));
+#else
+        throw std::runtime_error("unsupported token storage vector ABI");
+#endif
+        const auto old_bytes=storage_allocation(storage_mul(capacity,sizeof(server_tokens::prefix_hash)));
+        const auto new_bytes=storage_allocation(storage_mul(next,sizeof(server_tokens::prefix_hash)));
+        plan.peak_bytes=std::max(plan.peak_bytes,storage_add(old_bytes,new_bytes));capacity=next;
+    }
+    plan.final_bytes=storage_allocation(storage_mul(capacity,sizeof(server_tokens::prefix_hash)));return plan;
+}
+struct storage_hash_string_plan {
+    size_t size=0,capacity=std::string().capacity(),inline_capacity=std::string().capacity(),peak=0;
+    size_t heap()const{return capacity>inline_capacity?storage_allocation(storage_add(capacity,1)):0;}
+    void clear(){size=0;}
+    void append(size_t n){const size_t next_size=storage_add(size,n);if(next_size>capacity){const size_t old_heap=heap();size_t next=0;
+#if defined(_MSVC_STL_VERSION)
+        next=std::max(next_size|size_t(15),storage_add(capacity,capacity/2));
+#elif defined(__GLIBCXX__)
+        next=std::max(next_size,storage_mul(capacity,2));
+#elif defined(_LIBCPP_VERSION)
+        const size_t wanted=std::max(next_size,storage_mul(capacity,2));next=(storage_add(wanted,16)&~size_t(15))-1;
+#else
+        throw std::runtime_error("unsupported token storage string ABI");
+#endif
+        capacity=next;peak=std::max(peak,storage_add(old_heap,heap()));}size=next_size;}
+    void begin_block(){clear();append(sizeof(server_tokens::prefix_hash));append(server_tokens::hash_block_size*sizeof(llama_token));}
+};
+}
+
+bool server_tokens::query_storage_accounting(storage_accounting & out,size_t limit) const noexcept {
+    out={};try{
+        limit=std::min(limit,storage_envelope_limit);server_tokens_state_u32(tokens.size());server_tokens_state_u32(map_idx_to_media.size());
+        size_t bytes=storage_add(16,storage_add(storage_mul(tokens.size(),sizeof(llama_token)),storage_mul(map_idx_to_media.size(),8)));
+        if(bytes>limit)return false;size_t largest=0;
+        for(const auto & item:map_idx_to_media){server_tokens_state_u32(item.first);size_t media=0;
+            if(mtmd_input_chunk_save_size(item.second.get(),&media)!=0 || !media || media>UINT32_MAX)return false;
+            bytes=storage_add(bytes,media);if(bytes>limit)return false;largest=std::max(largest,media);}
+        bytes=storage_add(bytes,sizeof(llama_token)-1)/sizeof(llama_token)*sizeof(llama_token);if(bytes>limit)return false;
+        out.serialized_bytes=out.packed_bytes=bytes;out.packed_allocation_bytes=storage_allocation(bytes);
+        out.serialize_peak_bytes=storage_mul(out.packed_allocation_bytes,2);out.token_count=tokens.size();out.media_count=map_idx_to_media.size();out.maximum_media_bytes=largest;return true;
+    }catch(...){out={};return false;}
+}
+std::vector<char> server_tokens::serialize_bounded(size_t limit) const {
+    static_assert(sizeof(llama_token)==sizeof(uint32_t),"unexpected token size");storage_accounting plan;
+    if(!query_storage_accounting(plan,limit))throw std::runtime_error("token storage serialization exceeds its checked envelope");
+    std::vector<char> result(plan.serialized_bytes,0);size_t position=0;
+    auto write_bytes=[&](const void * source,size_t bytes){if(bytes>result.size()-position)throw std::runtime_error("token storage serialization changed during capture");if(bytes)std::memcpy(result.data()+position,source,bytes);position+=bytes;};
+    auto write32=[&](uint32_t value){write_bytes(&value,sizeof(value));};
+    const llama_token marker=LLAMA_TOKEN_NULL;write_bytes(&marker,sizeof(marker));write32(SERVER_TOKENS_STATE_VERSION);
+    write32(server_tokens_state_u32(tokens.size()));write_bytes(tokens.data(),storage_mul(tokens.size(),sizeof(llama_token)));
+    write32(server_tokens_state_u32(map_idx_to_media.size()));for(const auto & item:map_idx_to_media)write32(server_tokens_state_u32(item.first));
+    for(const auto & item:map_idx_to_media){size_t bytes=0;if(mtmd_input_chunk_save_size(item.second.get(),&bytes)!=0 || !bytes)throw std::runtime_error("token storage media size query failed");
+        write32(server_tokens_state_u32(bytes));if(bytes>result.size()-position)throw std::runtime_error("token storage media changed during capture");size_t written=0;
+        if(mtmd_input_chunk_save_to_buffer(item.second.get(),result.data()+position,bytes,&written)!=0 || written!=bytes)throw std::runtime_error("token storage direct media serialization failed");position+=bytes;}
+    if(result.size()-position>=sizeof(llama_token))throw std::runtime_error("token storage serialization size disagreement");return result;
+}
+
+bool server_tokens::query_deserialize_accounting(const char * data,size_t bytes,bool has_mtmd,storage_accounting & out,size_t limit) noexcept {
+    out={};try{
+        limit=std::min(limit,storage_envelope_limit);if(bytes>limit || bytes%sizeof(llama_token) || (!data && bytes))return false;
+        out.serialized_bytes=out.packed_bytes=bytes;out.packed_allocation_bytes=storage_allocation(bytes);
+        const size_t head=storage_map_head_bytes();size_t count=bytes/sizeof(llama_token);bool formatted=false;
+        if(bytes>=sizeof(llama_token)){llama_token marker;std::memcpy(&marker,data,sizeof(marker));formatted=marker==LLAMA_TOKEN_NULL;}
+        storage_span_reader reader{data,bytes};const char * token_data=data,* keys=nullptr;size_t media_count=0;
+        if(formatted){reader.read<llama_token>();if(reader.read<uint32_t>()!=SERVER_TOKENS_STATE_VERSION)return false;count=reader.read<uint32_t>();token_data=reader.span(storage_mul(count,sizeof(llama_token)));media_count=reader.read<uint32_t>();keys=reader.span(storage_mul(media_count,sizeof(uint32_t)));if(media_count && !has_mtmd)return false;}
+        out.token_count=count;out.media_count=media_count;const size_t token_heap=storage_allocation(storage_mul(count,sizeof(llama_token)));
+        const size_t keys_heap=formatted?storage_allocation(storage_mul(media_count,sizeof(uint32_t))):0;
+        const size_t base=storage_add(out.packed_allocation_bytes,storage_add(head,storage_add(keys_heap,storage_mul(token_heap,formatted?2:1))));
+        const size_t blocks=count/hash_block_size;const auto hashes_plan=storage_hash_vector(blocks);
+        storage_hash_string_plan hash_buffer;if(blocks)hash_buffer.begin_block();
+        size_t peak=storage_add(base,storage_add(hashes_plan.peak_bytes,hash_buffer.peak));
+        size_t media_heap=0,node_heap=0,largest=0,previous=0,current_hash_block=0;bool have_previous=false;
+        const size_t node=media_count?storage_map_node_bytes():0;
+        for(size_t i=0;i<media_count;++i){uint32_t key;std::memcpy(&key,keys+i*sizeof(key),sizeof(key));
+            if(key>=count || (have_previous && key<=previous))return false;previous=key;have_previous=true;
+            llama_token marker;std::memcpy(&marker,token_data+size_t(key)*sizeof(marker),sizeof(marker));if(marker!=LLAMA_TOKEN_NULL)return false;
+            const size_t chunk_bytes=reader.read<uint32_t>();if(!chunk_bytes)return false;const char * chunk=reader.span(chunk_bytes);mtmd_input_chunk_memory memory{};
+            if(mtmd_input_chunk_load_accounting(chunk,chunk_bytes,&memory)!=0 || memory.chunk_type==MTMD_INPUT_CHUNK_TYPE_TEXT || memory.decoded_heap_bytes>SIZE_MAX || memory.loader_temporary_bytes>SIZE_MAX || memory.hash_id_bytes>SIZE_MAX)return false;
+            largest=std::max(largest,chunk_bytes);const size_t chunk_heap=storage_allocation(chunk_bytes);
+            const size_t after=storage_add(media_heap,size_t(memory.decoded_heap_bytes));
+            // During load: read_vector chunk + MTMD private copy + new objects;
+            // during map insertion the loader copy is gone but chunk remains.
+            const size_t live=storage_add(base,storage_add(hashes_plan.final_bytes,storage_add(node_heap,after)));
+            peak=std::max(peak,storage_add(live,storage_add(chunk_heap,size_t(memory.loader_temporary_bytes))));
+            node_heap=storage_add(node_heap,node);media_heap=after;
+            peak=std::max(peak,storage_add(base,storage_add(hashes_plan.final_bytes,storage_add(node_heap,storage_add(media_heap,chunk_heap)))));
+            if(size_t(key)/hash_block_size<blocks){const size_t block=size_t(key)/hash_block_size;if(block!=current_hash_block){hash_buffer.begin_block();current_hash_block=block;}
+                hash_buffer.append(sizeof(uint64_t)*3);hash_buffer.append(size_t(memory.hash_id_bytes));}
+        }
+        if(formatted){if(bytes-reader.pos>=sizeof(llama_token))return false;while(reader.pos<bytes)if(reader.read<uint8_t>()!=0)return false;}
+        const size_t final_objects=storage_add(node_heap,media_heap);
+        out.decoded_retained_bytes=storage_add(token_heap,storage_add(head,storage_add(hashes_plan.final_bytes,final_objects)));
+        peak=std::max(peak,storage_add(base,storage_add(hashes_plan.final_bytes,storage_add(final_objects,hash_buffer.peak))));
+        out.decode_peak_bytes=peak;out.decode_additional_peak_bytes=peak-out.packed_allocation_bytes;out.maximum_media_bytes=largest;out.hash_scratch_peak_bytes=hash_buffer.peak;return true;
+    }catch(...){out={};return false;}
+}
+
 server_tokens server_tokens::deserialize(const llama_tokens & packed, bool has_mtmd) {
     static_assert(sizeof(llama_token) == sizeof(uint32_t), "unexpected llama_token size");
 

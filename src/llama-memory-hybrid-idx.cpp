@@ -309,6 +309,11 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid_idx::memory_bre
     return mb;
 }
 
+bool llama_memory_hybrid_idx::state_restore_can_write_empty() const {
+    return llama_memory_hybrid::state_restore_can_write_empty() &&
+        (!mem_idx || mem_idx->state_restore_can_write_empty());
+}
+
 void llama_memory_hybrid_idx::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     llama_memory_hybrid::state_write(io, seq_id, flags);
 
@@ -340,7 +345,8 @@ void llama_memory_hybrid_idx::state_read(llama_io_read_i & io, llama_seq_id seq_
     get_mem_recr()->state_read(io, seq_id, flags);
     if ((flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == 0 && mem_idx) {
         mem_idx->state_read_sinfo(io, seq_id, flags, nullptr, &sinfos_attn);
-        io.on_commit([this, seq_id]() {
+        io.reserve_metadata(128);
+        io.on_commit([this, seq_id]() noexcept {
             mem_idx_stale_set(seq_id, 0);
         });
     }

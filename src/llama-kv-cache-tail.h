@@ -1,5 +1,7 @@
 #pragma once
 
+#include "llama-memory-restore.h"
+
 #include "llama.h"
 #include "llama-hparams.h"
 #include "ggml-backend.h"
@@ -472,6 +474,15 @@ public:
     bool has_batch_transaction() const { return batch_transaction.has_value(); }
     void recycle(uint32_t stream, uint32_t cell, uint64_t next_generation);
     void clear();
+    bool state_restore_can_write_empty() const {
+        if (in_batch || pending_seq_cp || batch_transaction) { return false; }
+        for (const auto & seq : sequences) { if (!seq.empty()) { return false; } }
+        for (const auto & index : entry_by_cell) { if (!index.empty()) { return false; } }
+        for (const auto & slots : slot_used) {
+            for (bool occupied : slots) { if (occupied) { return false; } }
+        }
+        return true;
+    }
     void mark_degraded(llama_seq_id seq_id, uint32_t flags);
     void invalidate_slots(const std::vector<int32_t> & slots, uint32_t flags);
     void seq_cp(llama_seq_id src, llama_seq_id dst, llama_pos p0, llama_pos p1);
@@ -513,11 +524,26 @@ public:
     uint32_t rollback_horizon() const { return rollback_tokens; }
     bool supports_suffix_rollback(llama_seq_id seq_id, uint32_t n) const;
     std::vector<llama_kv_tail_snapshot_entry> snapshot(llama_seq_id seq_id = -1) const;
+    // Allocation-free count with the same pending-copy/retention semantics as
+    // snapshot(); export callers reserve before materializing its vector.
+    size_t snapshot_size(llama_seq_id seq_id = -1) const;
     std::vector<llama_kv_tail_provenance> snapshot_provenance(llama_seq_id seq_id = -1) const;
     void restore_provenance(
             const std::vector<llama_kv_tail_provenance> & provenance,
             llama_seq_id dest_seq_id = -1);
     void clone_logical_state_from(const llama_kv_tail_store & source);
+    bool logical_state_swap_compatible(const llama_kv_tail_store & source) const noexcept;
+    void swap_logical_state_unchecked(llama_kv_tail_store & source) noexcept;
+    size_t state_restore_metadata_bytes() const noexcept {
+        if (in_batch || pending_seq_cp || batch_transaction) { return std::numeric_limits<size_t>::max(); }
+        llama_restore_metadata_size size;
+        size.add(sizeof(*this)); size.vector(sequences); size.vector(entry_by_cell); size.vector(slot_used);
+        size.vector(write_cursors); size.vector(degradation); size.vector(recovery_commits);
+        for (const auto & seq : sequences) { size.nodes(seq.size() + 1); }
+        for (const auto & index : entry_by_cell) { size.nodes(index.size()); size.add(index.bucket_count(), sizeof(void *)); }
+        for (const auto & slots : slot_used) { size.add(slots.capacity()/8 + 1); }
+        return size.bytes;
+    }
     void swap_logical_state_from(llama_kv_tail_store & source);
     std::unique_ptr<llama_kv_tail_store> clone_logical_state() const;
 

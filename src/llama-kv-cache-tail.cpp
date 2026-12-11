@@ -1233,8 +1233,21 @@ std::vector<llama_kv_tail_source_run> llama_kv_tail_store::source_runs(llama_seq
     return result;
 }
 
+size_t llama_kv_tail_store::snapshot_size(llama_seq_id seq_id) const {
+    llama_restore_metadata_size count;
+    const uint32_t retained = compact_storage ? history_limit : n_tokens;
+    for (llama_seq_id current = 0; size_t(current) < sequences.size(); ++current) {
+        if (seq_id >= 0 && current != seq_id) { continue; }
+        const size_t entries = pending_seq_cp && pending_seq_cp->dst == current ?
+            pending_seq_cp->destination.size() : sequences[size_t(current)].size();
+        count.add(std::min<size_t>(entries, retained));
+    }
+    return count.bytes;
+}
+
 std::vector<llama_kv_tail_snapshot_entry> llama_kv_tail_store::snapshot(llama_seq_id seq_id) const {
     std::vector<llama_kv_tail_snapshot_entry> result;
+    result.reserve(snapshot_size(seq_id));
     for (llama_seq_id current = 0; size_t(current) < sequences.size(); ++current) {
         if (seq_id >= 0 && current != seq_id) {
             continue;
@@ -1346,18 +1359,21 @@ void llama_kv_tail_store::clone_logical_state_from(const llama_kv_tail_store & s
     }
 }
 
-void llama_kv_tail_store::swap_logical_state_from(llama_kv_tail_store & source) {
-    if (n_tokens != source.n_tokens || rollback_tokens != source.rollback_tokens ||
-            history_limit != source.history_limit || arena_stride != source.arena_stride ||
-            n_slots != source.n_slots || compact_storage != source.compact_storage ||
-            sequences.size() != source.sequences.size()) {
-        throw std::runtime_error("cannot swap incompatible KV tail logical state");
-    }
-    if (in_batch || pending_seq_cp || batch_transaction ||
-            source.in_batch || source.pending_seq_cp || source.batch_transaction) {
-        throw std::runtime_error("cannot swap KV tail logical state during a transaction");
-    }
+bool llama_kv_tail_store::logical_state_swap_compatible(const llama_kv_tail_store & source) const noexcept {
+    return n_tokens == source.n_tokens && rollback_tokens == source.rollback_tokens &&
+        history_limit == source.history_limit && arena_stride == source.arena_stride &&
+        n_slots == source.n_slots && compact_storage == source.compact_storage &&
+        sequences.size() == source.sequences.size() &&
+        !in_batch && !pending_seq_cp && !batch_transaction && !source.in_batch && !source.pending_seq_cp && !source.batch_transaction;
+}
 
+void llama_kv_tail_store::swap_logical_state_from(llama_kv_tail_store & source) {
+    if (!logical_state_swap_compatible(source)) { throw std::runtime_error("cannot swap incompatible or active KV tail logical state"); }
+    swap_logical_state_unchecked(source);
+}
+
+void llama_kv_tail_store::swap_logical_state_unchecked(llama_kv_tail_store & source) noexcept {
+    GGML_ASSERT(logical_state_swap_compatible(source));
     using std::swap;
     swap(sequences, source.sequences);
     swap(entry_by_cell, source.entry_by_cell);

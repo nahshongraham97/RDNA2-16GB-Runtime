@@ -1,5 +1,7 @@
 #pragma once
 
+#include "llama-memory-restore.h"
+
 #include "llama.h"
 #include "llama-cparams.h"
 
@@ -76,6 +78,16 @@ struct llama_kv_rows_slice {
 class llama_kv_cells {
 public:
     using seq_set_t = std::bitset<LLAMA_MAX_SEQ>;
+
+    size_t state_restore_metadata_bytes() const noexcept {
+        llama_restore_metadata_size size;
+        size.add(sizeof(*this)); size.vector(pos); size.vector(ext); size.vector(shift); size.vector(seq);
+        size.tree_nodes(used.size() + 1);
+        for (uint32_t s = 0; s < LLAMA_MAX_SEQ; ++s) {
+            size.tree_nodes(seq_pos[s].size() + 1); size.vector(seq_bits[s]);
+        }
+        return size.bytes;
+    }
 
     void reset() {
         for (uint32_t i = 0; i < pos.size(); ++i) {
@@ -432,13 +444,13 @@ public:
     }
 
     // note: call only if the cell is not empty and the seq_id is not in the cell
-    void seq_add(uint32_t i, llama_seq_id seq_id) {
+    void seq_add(uint32_t i, llama_seq_id seq_id, bool restore_append_hint = false) {
         assert(i < pos.size());
         assert(pos[i] != -1);
         assert(!seq[i].test(seq_id));
 
         seq[i].set(seq_id);
-        seq_pos_inc(seq_id, i);
+        seq_pos_inc(seq_id, i, restore_append_hint);
     }
 
     // return the sequence id of this cell
@@ -658,14 +670,17 @@ public:
     // set the position of an empty cell
     // does not modify "has_shift"
     // note: call only if the cell is empty
-    void pos_set(uint32_t i, llama_pos p) {
+    void pos_set(uint32_t i, llama_pos p, bool restore_append_hint = false) {
         assert(i < pos.size());
         assert(pos[i] == -1);
         assert(seq[i].none());
 
         pos[i] = p;
 
-        used.insert(i);
+        // Restores commonly append ordered cells. The hint changes lookup
+        // cost only; the standard set still validates arbitrary key order.
+        if (restore_append_hint) { used.emplace_hint(used.end(), i); }
+        else { used.insert(i); }
     }
 
     void ext_set(uint32_t i, llama_kv_cell_ext p) {
@@ -776,8 +791,9 @@ private:
         seq_bits[s][i/64] &= ~(1ull << (i%64));
     }
 
-    void seq_pos_inc(llama_seq_id s, uint32_t i) {
-        seq_pos[s].insert({ pos[i], i });
+    void seq_pos_inc(llama_seq_id s, uint32_t i, bool restore_append_hint = false) {
+        if (restore_append_hint) { seq_pos[s].emplace_hint(seq_pos[s].end(), pos[i], i); }
+        else { seq_pos[s].insert({ pos[i], i }); }
 
         if (seq_bits[s].empty()) {
             seq_bits[s].assign((pos.size() + 63)/64, 0);

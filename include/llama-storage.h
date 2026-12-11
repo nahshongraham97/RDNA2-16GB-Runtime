@@ -7,7 +7,9 @@
 extern "C" {
 #endif
 
-#define LLAMA_STORAGE_PROFILE_SCHEMA 2u
+// Schema4 invalidates8MiB/single-trial selections: fresh64MiB writes, independent32MiB
+// reads and bounded three-trial median finalists now inform the profile.
+#define LLAMA_STORAGE_PROFILE_SCHEMA 4u
 
 enum llama_storage_status {
     LLAMA_STORAGE_READY = 0,

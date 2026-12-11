@@ -4135,6 +4135,43 @@ void ggml_backend_cuda_unregister_host_buffer(void * buffer) {
     }
 }
 
+#ifdef GGML_USE_HIP
+// Snapshot/archive transfer rings are a separate, explicitly bounded use of
+// host registration. This intentionally does not consult GGML_CUDA_NO_PINNED,
+// which continues to govern model/ggml host buffers and their registration.
+static constexpr size_t ggml_backend_storage_register_limit = 64ull*1024*1024;
+
+static bool ggml_backend_cuda_register_storage_buffer(void * buffer, size_t size) {
+    if (buffer == nullptr || size == 0 || size > ggml_backend_storage_register_limit) {
+        GGML_LOG_DEBUG("%s: storage host registration refused for %.2f MiB; using pageable memory\n",
+                       __func__, size / 1024.0 / 1024.0);
+        return false;
+    }
+
+    const cudaError_t err = cudaHostRegister(buffer, size, cudaHostRegisterPortable);
+    if (err != cudaSuccess) {
+        // Registration is an optimization; leave the caller's pageable path usable.
+        (void) cudaGetLastError();
+        GGML_LOG_DEBUG("%s: failed to register %.2f MiB of storage memory: %s; using pageable memory\n",
+                       __func__, size / 1024.0 / 1024.0, cudaGetErrorString(err));
+        return false;
+    }
+    return true;
+}
+
+static void ggml_backend_cuda_unregister_storage_buffer(void * buffer) {
+    if (buffer == nullptr) {
+        return;
+    }
+    const cudaError_t err = cudaHostUnregister(buffer);
+    if (err != cudaSuccess) {
+        // Match the upstream nonfatal unregister behavior: clear the backend
+        // error so a later operation does not inherit this cleanup failure.
+        (void) cudaGetLastError();
+    }
+}
+#endif // GGML_USE_HIP
+
 
 // backend device
 
@@ -5326,6 +5363,14 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_unregister_host_buffer") == 0) {
         return (void *)ggml_backend_cuda_unregister_host_buffer;
     }
+#ifdef GGML_USE_HIP
+    if (strcmp(name, "ggml_backend_register_storage_buffer") == 0) {
+        return (void *)ggml_backend_cuda_register_storage_buffer;
+    }
+    if (strcmp(name, "ggml_backend_unregister_storage_buffer") == 0) {
+        return (void *)ggml_backend_cuda_unregister_storage_buffer;
+    }
+#endif // GGML_USE_HIP
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_cuda_get_features;
     }

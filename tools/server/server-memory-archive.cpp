@@ -3,6 +3,10 @@
 #include "hash/hash.h"
 #include "miniz.h"
 #include "sqlite3.h"
+#include "llama-storage-stream.h"
+extern "C" {
+#include "hash/sha256/sha256.h"
+}
 
 #include <algorithm>
 #include <array>
@@ -10,9 +14,12 @@
 #include <cctype>
 #include <chrono>
 #include <cstdlib>
+#include <cstddef>
 #include <fstream>
 #include <functional>
 #include <limits>
+#include <new>
+#include <memory>
 #include <sstream>
 #include <stdexcept>
 #include <system_error>
@@ -191,6 +198,44 @@ struct sqlite_db {
             "CREATE TABLE IF NOT EXISTS blobs ("
             "sha256 TEXT PRIMARY KEY, relative_path TEXT NOT NULL, raw_bytes INTEGER NOT NULL, compressed_bytes INTEGER NOT NULL)"
         );
+        // Additive, lazy metadata evolution. Existing ordinary-SHA IDs and
+        // legacy deflate files are neither renamed nor rewritten.
+        bool has_storage_format = false, has_storage_metadata = false;
+        sqlite3_stmt * blob_columns = nullptr;
+        if (sqlite3_prepare_v2(handle, "PRAGMA table_info(blobs)", -1, &blob_columns, nullptr) != SQLITE_OK)
+            throw std::runtime_error("memory archive blob schema inspection failed");
+        while (sqlite3_step(blob_columns) == SQLITE_ROW) {
+            const auto * name = sqlite3_column_text(blob_columns, 1);
+            if (!name) continue;
+            const std::string column(reinterpret_cast<const char *>(name));
+            has_storage_format |= column == "storage_format";
+            has_storage_metadata |= column == "storage_metadata";
+        }
+        sqlite3_finalize(blob_columns);
+        blob_columns=nullptr;
+        if (!has_storage_format || !has_storage_metadata) {
+            // Serialize first-use upgrades, then recheck after obtaining the
+            // lock. Concurrent readers must not race duplicate ALTERs.
+            execute("BEGIN IMMEDIATE");
+            try {
+                has_storage_format=false;has_storage_metadata=false;
+                if(sqlite3_prepare_v2(handle,"PRAGMA table_info(blobs)",-1,&blob_columns,nullptr)!=SQLITE_OK)
+                    throw std::runtime_error("memory archive locked blob schema inspection failed");
+                while(sqlite3_step(blob_columns)==SQLITE_ROW) {
+                    const auto * name=sqlite3_column_text(blob_columns,1);if(!name)continue;
+                    const std::string column(reinterpret_cast<const char *>(name));
+                    has_storage_format|=column=="storage_format";has_storage_metadata|=column=="storage_metadata";
+                }
+                sqlite3_finalize(blob_columns);blob_columns=nullptr;
+                if(!has_storage_format)execute("ALTER TABLE blobs ADD COLUMN storage_format INTEGER NOT NULL DEFAULT 0");
+                if(!has_storage_metadata)execute("ALTER TABLE blobs ADD COLUMN storage_metadata TEXT NOT NULL DEFAULT ''");
+                execute("COMMIT");
+            } catch(...) {
+                if(blob_columns)sqlite3_finalize(blob_columns);
+                try{execute("ROLLBACK");}catch(...){}
+                throw;
+            }
+        }
         execute(
             "CREATE TABLE IF NOT EXISTS events ("
             "source_id TEXT PRIMARY KEY, payload_sha256 TEXT NOT NULL, blob_sha256 TEXT NOT NULL, role TEXT NOT NULL, kind TEXT NOT NULL, status TEXT NOT NULL,"
@@ -296,80 +341,265 @@ uint64_t sql_u64(sqlite_db & db, const char * sql) {
     return static_cast<uint64_t>(sqlite3_column_int64(stmt.value, 0));
 }
 
-void fsync_file(const fs::path & path) {
-#if defined(_WIN32)
-    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) throw std::runtime_error("memory archive temporary blob cannot be opened for flush");
-    const bool ok = FlushFileBuffers(file) != 0;
-    CloseHandle(file);
-    if (!ok) throw std::runtime_error("memory archive temporary blob flush failed");
-#else
-    const int file = ::open(path.c_str(), O_RDONLY);
-    if (file < 0) throw std::runtime_error("memory archive temporary blob cannot be opened for fsync");
-    const bool ok = ::fsync(file) == 0;
-    ::close(file);
-    if (!ok) throw std::runtime_error("memory archive temporary blob fsync failed");
-#endif
-}
+constexpr size_t archive_io_chunk = 64 * 1024;
 
-void write_blob_atomic(const fs::path & destination, const std::vector<unsigned char> & bytes) {
-    fs::create_directories(destination.parent_path());
-    if (fs::exists(destination)) return;
-    const auto nonce = std::chrono::steady_clock::now().time_since_epoch().count();
-    fs::path temporary = destination;
-    temporary += ".tmp-" + std::to_string(nonce) + "-" + std::to_string(std::hash<std::thread::id>{}(std::this_thread::get_id()));
-    {
-        std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
-        if (!output) throw std::runtime_error("memory archive temporary blob cannot be created");
-        output.write(reinterpret_cast<const char *>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-        output.flush();
-        if (!output) throw std::runtime_error("memory archive temporary blob write failed");
-    }
-    fsync_file(temporary);
-    std::error_code ec;
-    fs::rename(temporary, destination, ec);
-    if (ec) {
-        if (fs::exists(destination)) fs::remove(temporary, ec);
-        else {
-            fs::remove(temporary, ec);
-            throw std::runtime_error("memory archive atomic blob publication failed");
-        }
-    }
-}
-
-std::vector<unsigned char> compress_payload(const std::string & payload) {
-    if (payload.size() > max_payload_bytes || payload.size() > std::numeric_limits<mz_ulong>::max())
-        throw std::runtime_error("memory archive source exceeds the per-record size limit");
-    const auto bound = mz_compressBound(static_cast<mz_ulong>(payload.size()));
-    std::vector<unsigned char> compressed(static_cast<size_t>(bound));
-    mz_ulong length = bound;
-    const int result = mz_compress2(compressed.data(), &length,
-            reinterpret_cast<const unsigned char *>(payload.data()), static_cast<mz_ulong>(payload.size()), MZ_BEST_SPEED);
-    if (result != MZ_OK) throw std::runtime_error("memory archive compression failed");
-    compressed.resize(static_cast<size_t>(length));
-    return compressed;
-}
-
-std::string read_blob(const fs::path & path, uint64_t expected_raw, const std::string & expected_hash) {
-    if (expected_raw > max_payload_bytes) throw std::runtime_error("memory archive record exceeds the read limit");
-    const auto compressed_size = fs::file_size(path);
-    if (compressed_size == 0 || compressed_size > max_payload_bytes + 1024 * 1024)
-        throw std::runtime_error("memory archive blob size is invalid");
-    std::vector<unsigned char> compressed(static_cast<size_t>(compressed_size));
-    std::ifstream input(path, std::ios::binary);
-    if (!input) throw std::runtime_error("memory archive blob is unavailable");
-    input.read(reinterpret_cast<char *>(compressed.data()), static_cast<std::streamsize>(compressed.size()));
-    if (!input || static_cast<size_t>(input.gcount()) != compressed.size()) throw std::runtime_error("memory archive blob read was incomplete");
-    std::string result(static_cast<size_t>(expected_raw), '\0');
-    mz_ulong result_size = static_cast<mz_ulong>(result.size());
-    if (mz_uncompress(reinterpret_cast<unsigned char *>(result.data()), &result_size, compressed.data(), static_cast<mz_ulong>(compressed.size())) != MZ_OK || result_size != expected_raw)
-        throw std::runtime_error("memory archive blob decompression or size validation failed");
-    if (digest(result) != expected_hash) throw std::runtime_error("memory archive blob SHA-256 mismatch");
+std::string hex_digest(const unsigned char * bytes) {
+    static const char digits[] = "0123456789abcdef";
+    std::string result; result.reserve(64);
+    for (size_t i=0;i<32;++i) { result.push_back(digits[bytes[i]>>4]);result.push_back(digits[bytes[i]&15]); }
     return result;
 }
 
-fs::path blob_path(const fs::path & profile, const std::string & hash) {
-    return profile / "blobs" / hash.substr(0, 2) / (hash + ".deflate");
+bool hex64(const std::string & value) {
+    return value.size()==64 && value.find_first_not_of("0123456789abcdef")==std::string::npos;
+}
+int blob_storage_format(sqlite3_stmt * row, int column) {
+    if(sqlite3_column_type(row,column)!=SQLITE_INTEGER)throw std::runtime_error("memory archive blob format must be an integer");
+    const auto value=sqlite3_column_int64(row,column);
+    if(value!=0 && value!=1)throw std::runtime_error("memory archive blob format is unsupported");
+    return static_cast<int>(value);
+}
+std::string blob_text(sqlite3_stmt * row,int column,size_t limit) {
+    if(sqlite3_column_type(row,column)!=SQLITE_TEXT)throw std::runtime_error("memory archive blob text metadata is invalid");
+    const int bytes=sqlite3_column_bytes(row,column);
+    if(bytes<0 || static_cast<size_t>(bytes)>limit)throw std::runtime_error("memory archive blob text metadata exceeds its bound");
+    const auto * text=sqlite3_column_text(row,column);
+    if(!text || std::memchr(text,0,static_cast<size_t>(bytes)))throw std::runtime_error("memory archive blob text metadata contains invalid NUL");
+    return std::string(reinterpret_cast<const char *>(text),static_cast<size_t>(bytes));
+}
+
+fs::path checked_blob_path(const fs::path & profile, const fs::path & relative,
+        const std::string & raw_hash, int format) {
+    if (!hex64(raw_hash) || relative.is_absolute() || relative.has_root_name() || relative.has_root_directory())
+        throw std::runtime_error("memory archive blob identity/path is invalid");
+    const auto filename=relative.filename().u8string();
+    if (relative.parent_path()!=fs::path("blobs")/raw_hash.substr(0,2))
+        throw std::runtime_error("memory archive blob path escapes its content directory");
+    if (format==0) {
+        if (filename!=raw_hash+".deflate") throw std::runtime_error("memory archive legacy blob name is invalid");
+    } else if (format==1) {
+        const std::string prefix=raw_hash+".sdeflate-v1-";
+        if (filename.size()!=prefix.size()+24 || filename.compare(0,prefix.size(),prefix) ||
+            filename.substr(prefix.size()).find_first_not_of("0123456789abcdef")!=std::string::npos)
+            throw std::runtime_error("memory archive streamed blob name is invalid");
+    } else throw std::runtime_error("memory archive blob format is unsupported");
+    return profile/relative;
+}
+
+// Miniz state is small but dynamically allocated. Charge every state allocation
+// to the SAME process-wide storage budget before malloc, including headers.
+struct alignas(std::max_align_t) codec_allocation {
+    llama_storage::workspace_ticket ticket;
+    explicit codec_allocation(llama_storage::workspace_ticket t):ticket(std::move(t)){}
+};
+void * codec_alloc(void *, size_t items, size_t bytes) noexcept {
+    if (!items || !bytes || items>8*1024*1024/bytes) return nullptr;
+    const size_t size=items*bytes;
+    auto ticket=llama_storage::shared_workspace().try_acquire(size+sizeof(codec_allocation)+64);
+    if (!ticket) return nullptr;
+    void * memory=std::malloc(sizeof(codec_allocation)+size);
+    if (!memory) return nullptr;
+    auto * header=new(memory)codec_allocation(std::move(ticket));
+    return header+1;
+}
+void codec_free(void *, void * pointer) noexcept {
+    if (!pointer) return;
+    auto * header=static_cast<codec_allocation *>(pointer)-1;
+    // Free actual storage before the ticket can be reused by another producer.
+    auto ticket=std::move(header->ticket);header->~codec_allocation();std::free(header);
+}
+struct codec_stream {
+    mz_stream value{};
+    bool deflating=false, initialized=false;
+    explicit codec_stream(bool compress):deflating(compress) {
+        value.zalloc=codec_alloc;value.zfree=codec_free;
+        const int code=compress?mz_deflateInit(&value,MZ_BEST_SPEED):mz_inflateInit(&value);
+        if (code!=MZ_OK) throw std::runtime_error("memory archive bounded codec initialization failed");
+        initialized=true;
+    }
+    ~codec_stream(){if(initialized){if(deflating)mz_deflateEnd(&value);else mz_inflateEnd(&value);}}
+};
+
+std::string storage_metadata(const llama_storage::stream_result & r) {
+    return json({{"format",r.format_version},{"algorithm",r.integrity_algorithm},
+        {"logical_bytes",r.logical_bytes},{"physical_bytes",r.physical_bytes},
+        {"chunk_bytes",r.chunk_bytes},{"leaf_count",r.leaf_count},
+        {"alignment_bytes",r.alignment_bytes},{"root",hex_digest(r.root.data())}}).dump();
+}
+llama_storage::stream_result parse_storage_metadata(const std::string & text, uint64_t expected_raw) {
+    if (text.empty() || text.size()>4096) throw std::runtime_error("memory archive streamed descriptor is invalid");
+    const auto j=json::parse(text);
+    if (!j.is_object() || j.size()!=8) throw std::runtime_error("memory archive streamed descriptor fields are invalid");
+    for (const char * key:{"format","algorithm","logical_bytes","physical_bytes","chunk_bytes","leaf_count","alignment_bytes"})
+        if (!j.at(key).is_number_integer() || j.at(key).get<int64_t>()<0)
+            throw std::runtime_error("memory archive streamed descriptor integer is invalid");
+    if(j.at("format").get<uint64_t>()!=1 || j.at("algorithm").get<uint64_t>()!=1 ||
+        j.at("alignment_bytes").get<uint64_t>()>64*1024)
+        throw std::runtime_error("memory archive streamed descriptor version/alignment is invalid");
+    llama_storage::stream_result r;
+    r.format_version=j.at("format").get<uint32_t>();r.integrity_algorithm=j.at("algorithm").get<uint32_t>();
+    r.logical_bytes=j.at("logical_bytes").get<uint64_t>();r.physical_bytes=j.at("physical_bytes").get<uint64_t>();
+    r.chunk_bytes=j.at("chunk_bytes").get<uint64_t>();r.leaf_count=j.at("leaf_count").get<uint64_t>();
+    r.alignment_bytes=j.at("alignment_bytes").get<uint64_t>();
+    const auto root=j.at("root").get<std::string>();
+    const uint64_t bound=static_cast<uint64_t>(mz_compressBound(static_cast<mz_ulong>(expected_raw)));
+    if (r.format_version!=1 || r.integrity_algorithm!=1 || !hex64(root) || !r.logical_bytes || r.logical_bytes>bound ||
+        r.chunk_bytes<64*1024 || r.chunk_bytes>64*1024*1024 || (r.chunk_bytes&(r.chunk_bytes-1)) ||
+        r.leaf_count!=r.logical_bytes/r.chunk_bytes+(r.logical_bytes%r.chunk_bytes!=0) ||
+        r.alignment_bytes<512 || r.alignment_bytes>64*1024 || (r.alignment_bytes&(r.alignment_bytes-1)) ||
+        r.physical_bytes<r.logical_bytes || r.physical_bytes>bound+16*1024*1024)
+        throw std::runtime_error("memory archive streamed descriptor bounds are invalid");
+    auto nibble=[](char c){return c<='9'?unsigned(c-'0'):unsigned(c-'a'+10);};
+    for(size_t i=0;i<32;++i)r.root[i]=static_cast<unsigned char>((nibble(root[2*i])<<4)|nibble(root[2*i+1]));
+    return r;
+}
+
+class payload_inflater {
+    llama_storage::workspace_ticket scratch;
+    codec_stream codec;
+    std::array<unsigned char,archive_io_chunk> output{};
+    std::string result;
+    sha256_t raw_sha{};
+    uint64_t expected;
+    bool ended=false;
+public:
+    explicit payload_inflater(uint64_t raw):scratch(llama_storage::shared_workspace().try_acquire(archive_io_chunk+8192)),
+        codec(false),expected(raw) {
+        if (!scratch) throw std::runtime_error("memory archive decompression workspace admission failed");
+        // This is the existing application return value, not a serialized I/O
+        // staging copy. It is private until BOTH Merkle and ordinary raw SHA pass.
+        result.reserve(static_cast<size_t>(raw));sha256_init(&raw_sha);
+    }
+    void consume(const unsigned char * bytes, size_t size) {
+        if (ended && size) throw std::runtime_error("memory archive deflate stream has trailing bytes");
+        while(size) {
+            const auto n=static_cast<unsigned>(std::min<size_t>(size,std::numeric_limits<unsigned>::max()));
+            codec.value.next_in=bytes;codec.value.avail_in=n;
+            bool again=true;
+            while(again) {
+                codec.value.next_out=output.data();codec.value.avail_out=static_cast<unsigned>(output.size());
+                const auto before=codec.value.avail_in;
+                const int code=mz_inflate(&codec.value,MZ_NO_FLUSH);
+                const size_t produced=output.size()-codec.value.avail_out;
+                if(produced>expected-result.size())throw std::runtime_error("memory archive decompression exceeds the recorded raw length");
+                if(produced){sha256_update(&raw_sha,output.data(),produced);result.append(reinterpret_cast<const char *>(output.data()),produced);}
+                if(code==MZ_STREAM_END){ended=true;if(codec.value.avail_in || size>n)throw std::runtime_error("memory archive deflate stream has trailing bytes");break;}
+                if(code!=MZ_OK && code!=MZ_BUF_ERROR)throw std::runtime_error("memory archive blob decompression failed");
+                again=codec.value.avail_in || produced==output.size();
+                if(again && !produced && before==codec.value.avail_in)throw std::runtime_error("memory archive deflate stream made no progress");
+            }
+            bytes+=n;size-=n;
+        }
+    }
+    std::string finish(const std::string & expected_hash) {
+        if(!ended || result.size()!=expected)throw std::runtime_error("memory archive blob decompression or size validation failed");
+        unsigned char hash[32];sha256_final(&raw_sha,hash);
+        if(hex_digest(hash)!=expected_hash)throw std::runtime_error("memory archive blob SHA-256 mismatch");
+        return std::move(result);
+    }
+};
+
+std::string read_blob(const fs::path & path, uint64_t expected_raw, const std::string & expected_hash,
+        int format=0, const std::string & descriptor={}, const fs::path & cache_root={}) {
+    if(expected_raw>max_payload_bytes || !hex64(expected_hash))throw std::runtime_error("memory archive record exceeds the read limit or has invalid identity");
+    payload_inflater inflater(expected_raw);
+    try {
+        if(format==0) {
+            const auto compressed_size=fs::file_size(path);
+            if(!descriptor.empty() || !compressed_size || compressed_size>max_payload_bytes+1024*1024)
+                throw std::runtime_error("memory archive legacy blob size/descriptor is invalid");
+            auto scratch=llama_storage::shared_workspace().try_acquire(archive_io_chunk+8192);
+            if(!scratch)throw std::runtime_error("memory archive legacy read workspace admission failed");
+            std::array<unsigned char,archive_io_chunk> input{};std::ifstream stream(path,std::ios::binary);
+            if(!stream)throw std::runtime_error("memory archive blob is unavailable");
+            uint64_t remaining=compressed_size;
+            while(remaining){const size_t n=static_cast<size_t>(std::min<uint64_t>(remaining,input.size()));stream.read(reinterpret_cast<char *>(input.data()),static_cast<std::streamsize>(n));
+                if(static_cast<size_t>(stream.gcount())!=n)throw std::runtime_error("memory archive blob read was incomplete");inflater.consume(input.data(),n);remaining-=n;}
+        } else if(format==1) {
+            const auto expected=parse_storage_metadata(descriptor,expected_raw);
+            llama_storage::stream_options options;options.cache_root=cache_root.u8string();options.logical_bytes=expected.logical_bytes;
+            options.maximum_logical_bytes=expected.logical_bytes;options.integrity_chunk_bytes=expected.chunk_bytes;
+            auto reader=llama_storage::stream_reader::open(path.u8string(),expected,options);
+            reader->visit_verified(0,reader->logical_size(),[&](uint64_t,const unsigned char * bytes,size_t n){inflater.consume(bytes,n);});
+            reader->verify_all(); // Already visited leaves are not reread by the engine.
+        } else throw std::runtime_error("memory archive blob format is unsupported");
+        return inflater.finish(expected_hash);
+    } catch(const std::exception & e) {
+        throw std::runtime_error(std::string("memory archive blob integrity/decompression validation failed: ")+e.what());
+    }
+}
+
+struct stored_blob {fs::path relative;uint64_t bytes=0;int format=0;std::string metadata;};
+
+class archive_directory_pins {
+#if defined(_WIN32)
+    struct close_handle {void operator()(void * h)const noexcept{if(h)CloseHandle(h);}};
+    llama_storage::workspace_ticket metadata;
+    std::vector<std::unique_ptr<void,close_handle>> handles;
+#endif
+public:
+    explicit archive_directory_pins(const fs::path & target) {
+#if defined(_WIN32)
+        metadata=llama_storage::shared_workspace().try_acquire(512*1024);
+        if(!metadata)throw std::runtime_error("memory archive directory metadata workspace admission failed");
+        const auto absolute=fs::absolute(target).lexically_normal();
+        if(absolute.native().size()>32767)throw std::runtime_error("memory archive directory path is too long");
+        handles.reserve(128);fs::path current=absolute.root_path();
+        auto pin=[&](const fs::path & path,bool create){
+            if(handles.size()>=128)throw std::runtime_error("memory archive directory nesting limit exceeded");
+            if(create && !CreateDirectoryW(path.c_str(),nullptr) && GetLastError()!=ERROR_ALREADY_EXISTS)
+                throw std::runtime_error("memory archive blob directory cannot be created");
+            HANDLE h=CreateFileW(path.c_str(),FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
+            if(h==INVALID_HANDLE_VALUE)throw std::runtime_error("memory archive blob directory cannot be pinned");
+            std::unique_ptr<void,close_handle> owned(h);BY_HANDLE_FILE_INFORMATION info{};
+            if(!GetFileInformationByHandle(h,&info) || !(info.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY) ||
+                (info.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT))throw std::runtime_error("memory archive blob directory is unsafe/reparse");
+            handles.push_back(std::move(owned));
+        };
+        pin(current,false);
+        for(const auto & part:absolute.relative_path()){current/=part;pin(current,true);}
+#else
+        fs::create_directories(target);
+#endif
+    }
+};
+
+stored_blob write_blob_streamed(const fs::path & profile, const fs::path & cache_root,
+        const std::string & raw_hash, const std::string & payload, uint64_t admitted_bound) {
+    auto scratch=llama_storage::shared_workspace().try_acquire(archive_io_chunk+8192);
+    if(!scratch)throw std::runtime_error("memory archive compression workspace admission failed");
+    codec_stream compressor(true);std::array<unsigned char,archive_io_chunk> output{};
+    const std::string nonce=digest(anonymous_branch_nonce()).substr(0,24);
+    const auto directory=profile/"blobs"/raw_hash.substr(0,2);
+    archive_directory_pins directory_pins(directory);
+    const auto temporary=directory/(raw_hash+".tmp-"+nonce);
+    const auto final=directory/(raw_hash+".sdeflate-v1-"+nonce);
+    llama_storage::stream_options options;options.cache_root=cache_root.u8string();
+    options.maximum_logical_bytes=static_cast<uint64_t>(mz_compressBound(static_cast<mz_ulong>(payload.size())));
+    auto writer=llama_storage::stream_writer::create(temporary.u8string(),options);
+    size_t offset=0;bool finished=false;
+    while(!finished) {
+        if(!compressor.value.avail_in && offset<payload.size()) {
+            const auto n=static_cast<unsigned>(std::min<size_t>(payload.size()-offset,archive_io_chunk));
+            compressor.value.next_in=reinterpret_cast<const unsigned char *>(payload.data()+offset);compressor.value.avail_in=n;offset+=n;
+        }
+        compressor.value.next_out=output.data();compressor.value.avail_out=static_cast<unsigned>(output.size());
+        const auto before=compressor.value.avail_in;
+        const int code=mz_deflate(&compressor.value,offset==payload.size()?MZ_FINISH:MZ_NO_FLUSH);
+        const size_t produced=output.size()-compressor.value.avail_out;
+        if(produced)writer->append(output.data(),produced);
+        if(code==MZ_STREAM_END)finished=true;
+        else if(code!=MZ_OK)throw std::runtime_error("memory archive streaming compression failed");
+        else if(!produced && before==compressor.value.avail_in)throw std::runtime_error("memory archive compression made no progress");
+    }
+    const auto result=writer->finish();
+    if(result.physical_bytes>admitted_bound || !result.logical_bytes || result.logical_bytes>options.maximum_logical_bytes)
+        throw std::runtime_error("memory archive streamed generation exceeded its checked quota bound");
+    stored_blob blob;blob.format=1;blob.relative=fs::path("blobs")/raw_hash.substr(0,2)/final.filename();
+    blob.bytes=result.physical_bytes;blob.metadata=storage_metadata(result);
+    writer->publish_as(final.u8string()); // Held-handle NO-replace, before SQLite commit.
+    return blob;
 }
 
 void begin(sqlite_db & db) { db.execute("BEGIN IMMEDIATE"); }
@@ -522,7 +752,7 @@ bool assistant_echo_matches(
             !incoming_msg.at("reasoning_content").get<std::string>().empty()) {
         return false;
     }
-    statement stmt(db, "SELECT e.payload_sha256,b.relative_path,b.raw_bytes FROM events e JOIN blobs b ON b.sha256=e.blob_sha256 WHERE e.source_id=?1");
+    statement stmt(db, "SELECT e.payload_sha256,b.relative_path,b.raw_bytes,b.storage_format,b.storage_metadata FROM events e JOIN blobs b ON b.sha256=e.blob_sha256 WHERE e.source_id=?1");
     bind_text(stmt.value, 1, saved.source_id);
     if (sqlite3_step(stmt.value) != SQLITE_ROW) return false;
     const auto * hash_ptr = sqlite3_column_text(stmt.value, 0);
@@ -530,8 +760,11 @@ bool assistant_echo_matches(
     if (!hash_ptr || !path_ptr) return false;
     const auto raw_bytes = static_cast<uint64_t>(sqlite3_column_int64(stmt.value, 2));
     try {
-        const auto saved_json = json::parse(read_blob(profile / fs::u8path(reinterpret_cast<const char *>(path_ptr)),
-                raw_bytes, reinterpret_cast<const char *>(hash_ptr)));
+        const int format=blob_storage_format(stmt.value,3);
+        const std::string descriptor=blob_text(stmt.value,4,4096);
+        const std::string hash=blob_text(stmt.value,0,64);
+        const auto saved_json=json::parse(read_blob(checked_blob_path(profile,fs::u8path(blob_text(stmt.value,1,512)),hash,format),
+                raw_bytes,hash,format,descriptor,profile.parent_path()));
         return normalize_assistant_echo(saved_json).dump() == normalize_assistant_echo(incoming_msg).dump();
     } catch (...) {
         return false;
@@ -586,54 +819,54 @@ bool insert_event(
         if (sqlite3_step(exists.value) == SQLITE_ROW) return false;
     }
 
-    const auto relative = fs::path("blobs") / payload_hash.substr(0, 2) / (payload_hash + ".deflate");
-    const auto path = profile / relative;
-    uint64_t compressed_bytes = 0;
-    bool blob_known = false;
+    if(payload.size()>max_payload_bytes)throw std::runtime_error("memory archive source exceeds the per-record size limit");
+    stored_blob blob;
+    blob.relative=fs::path("blobs")/payload_hash.substr(0,2)/(payload_hash+".deflate");
+    bool blob_known=false;
     {
-        statement blob(db, "SELECT compressed_bytes FROM blobs WHERE sha256=?1");
-        bind_text(blob.value, 1, payload_hash);
-        if (sqlite3_step(blob.value) == SQLITE_ROW) {
-            compressed_bytes = static_cast<uint64_t>(sqlite3_column_int64(blob.value, 0));
-            blob_known = true;
+        statement existing(db,"SELECT relative_path,raw_bytes,compressed_bytes,storage_format,storage_metadata FROM blobs WHERE sha256=?1");
+        bind_text(existing.value,1,payload_hash);
+        if(sqlite3_step(existing.value)==SQLITE_ROW) {
+            if(sqlite3_column_int64(existing.value,1)!=static_cast<sqlite3_int64>(payload.size()) || sqlite3_column_int64(existing.value,2)<=0)
+                throw std::runtime_error("memory archive existing blob metadata is invalid");
+            blob.relative=fs::u8path(blob_text(existing.value,0,512));blob.bytes=static_cast<uint64_t>(sqlite3_column_int64(existing.value,2));
+            blob.format=blob_storage_format(existing.value,3);blob.metadata=blob_text(existing.value,4,4096);
+            const auto path=checked_blob_path(profile,blob.relative,payload_hash,blob.format);
+            if(!fs::is_regular_file(path) || fs::file_size(path)!=blob.bytes)throw std::runtime_error("memory archive index refers to a missing or resized content blob");
+            if(blob.format==1 && parse_storage_metadata(blob.metadata,payload.size()).physical_bytes!=blob.bytes)
+                throw std::runtime_error("memory archive indexed descriptor size is inconsistent");
+            if(blob.format==0 && !blob.metadata.empty())throw std::runtime_error("memory archive legacy descriptor must be empty");
+            blob_known=true;
         }
     }
-
-    std::vector<unsigned char> compressed;
-    if (!blob_known) {
-        compressed = compress_payload(payload);
-        compressed_bytes = compressed.size();
-        if (fs::exists(path)) {
-            // A previous crash can leave an unindexed content-addressed blob.
-            // Reuse it only after validating its raw hash and length.
-            const auto existing = read_blob(path, payload.size(), payload_hash);
-            (void) existing;
-            compressed_bytes = fs::file_size(path);
-        }
-    } else if (!fs::is_regular_file(path)) {
-        throw std::runtime_error("memory archive index refers to a missing content blob");
+    const auto legacy_path=checked_blob_path(profile,fs::path("blobs")/payload_hash.substr(0,2)/(payload_hash+".deflate"),payload_hash,0);
+    const bool legacy_orphan=!blob_known && fs::exists(legacy_path);
+    if(legacy_orphan) {
+        read_blob(legacy_path,payload.size(),payload_hash);blob.bytes=fs::file_size(legacy_path);
     }
-
-    // Every new journal row grows SQLite and the FTS index, even when its
-    // payload blob is deduplicated. Reserve those bytes on every event.
-    const uint64_t index_estimate = static_cast<uint64_t>(text.size()) * 3 + 64 * 1024;
-    const uint64_t blob_estimate = blob_known || fs::exists(path) ? 0 : compressed_bytes;
-    const uint64_t used = archive_used_bytes(db, profile);
-    if (used > quota_bytes || index_estimate > quota_bytes - used || blob_estimate > quota_bytes - used - index_estimate)
+    uint64_t blob_estimate=0;
+    if(!blob_known && !legacy_orphan) {
+        llama_storage::stream_options options;options.cache_root=profile_root.u8string();
+        options.maximum_logical_bytes=static_cast<uint64_t>(mz_compressBound(static_cast<mz_ulong>(payload.size())));
+        blob_estimate=llama_storage::stream_physical_size_bound(options.maximum_logical_bytes,options);
+    }
+    // Charge physical frames, including table/footer/padding; orphan files are
+    // already included in archive_used_bytes. Never silently raise the quota.
+    const uint64_t index_estimate=static_cast<uint64_t>(text.size())*3+64*1024;
+    const uint64_t used=archive_used_bytes(db,profile);
+    if(used>quota_bytes || index_estimate>quota_bytes-used || blob_estimate>quota_bytes-used-index_estimate)
         throw std::runtime_error("memory archive profile quota reached; existing archive and prompt projection were preserved");
-    std::error_code ec;
-    const auto free = fs::space(profile_root, ec).available;
-    if (ec || free < reserve_bytes || index_estimate > free - reserve_bytes || blob_estimate > free - reserve_bytes - index_estimate)
+    std::error_code ec;const auto free=fs::space(profile_root,ec).available;
+    if(ec || free<reserve_bytes || index_estimate>free-reserve_bytes || blob_estimate>free-reserve_bytes-index_estimate)
         throw std::runtime_error("memory archive free-space reserve would be crossed; existing archive and prompt projection were preserved");
-
-    if (!blob_known) {
-        if (!fs::exists(path)) write_blob_atomic(path, compressed);
-        statement insert_blob(db, "INSERT OR IGNORE INTO blobs(sha256,relative_path,raw_bytes,compressed_bytes) VALUES(?1,?2,?3,?4)");
-        bind_text(insert_blob.value, 1, payload_hash);
-        bind_text(insert_blob.value, 2, relative.generic_u8string());
-        sqlite3_bind_int64(insert_blob.value, 3, static_cast<sqlite3_int64>(payload.size()));
-        sqlite3_bind_int64(insert_blob.value, 4, static_cast<sqlite3_int64>(compressed_bytes));
-        if (sqlite3_step(insert_blob.value) != SQLITE_DONE) throw std::runtime_error("memory archive blob index failed");
+    if(!blob_known) {
+        if(!legacy_orphan)blob=write_blob_streamed(profile,profile_root,payload_hash,payload,blob_estimate);
+        statement insert_blob(db,"INSERT INTO blobs(sha256,relative_path,raw_bytes,compressed_bytes,storage_format,storage_metadata) VALUES(?1,?2,?3,?4,?5,?6)");
+        bind_text(insert_blob.value,1,payload_hash);bind_text(insert_blob.value,2,blob.relative.generic_u8string());
+        sqlite3_bind_int64(insert_blob.value,3,static_cast<sqlite3_int64>(payload.size()));
+        sqlite3_bind_int64(insert_blob.value,4,static_cast<sqlite3_int64>(blob.bytes));sqlite3_bind_int(insert_blob.value,5,blob.format);
+        bind_text(insert_blob.value,6,blob.metadata);
+        if(sqlite3_step(insert_blob.value)!=SQLITE_DONE)throw std::runtime_error("memory archive blob index failed");
     }
 
     {
@@ -1342,7 +1575,7 @@ bool archive::get_json(const identity & id, const std::string & branch_id, const
         if (!fs::is_regular_file(profile / "archive.sqlite")) { error = "source record was not found"; return false; }
         sqlite_db db(profile / "archive.sqlite");
         statement stmt(db,
-            "SELECT e.payload_sha256,b.relative_path,b.raw_bytes FROM events e JOIN blobs b ON b.sha256=e.blob_sha256 "
+            "SELECT e.payload_sha256,b.relative_path,b.raw_bytes,b.storage_format,b.storage_metadata FROM events e JOIN blobs b ON b.sha256=e.blob_sha256 "
             "JOIN branch_archive_events m ON m.source_id=e.source_id WHERE e.source_id=?1 AND m.conversation_id=?2 AND m.branch_id=?3");
         bind_text(stmt.value, 1, source_id);
         bind_text(stmt.value, 2, id.conversation_id);
@@ -1351,10 +1584,12 @@ bool archive::get_json(const identity & id, const std::string & branch_id, const
         const auto * hash_ptr = sqlite3_column_text(stmt.value, 0);
         const auto * path_ptr = sqlite3_column_text(stmt.value, 1);
         if (!hash_ptr || !path_ptr) throw std::runtime_error("memory archive source metadata is incomplete");
-        const std::string hash(reinterpret_cast<const char *>(hash_ptr));
-        const auto relative = fs::u8path(reinterpret_cast<const char *>(path_ptr));
+        const std::string hash=blob_text(stmt.value,0,64);
+        const auto relative=fs::u8path(blob_text(stmt.value,1,512));
         const auto raw_bytes = static_cast<uint64_t>(sqlite3_column_int64(stmt.value, 2));
-        const auto raw = read_blob(profile / relative, raw_bytes, hash);
+        const int format=blob_storage_format(stmt.value,3);
+        const std::string descriptor=blob_text(stmt.value,4,4096);
+        const auto raw=read_blob(checked_blob_path(profile,relative,hash,format),raw_bytes,hash,format,descriptor,root_);
         payload = json::parse(raw);
         return true;
     } catch (const std::exception & e) { error = e.what(); return false; }

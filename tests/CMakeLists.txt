@@ -1,8 +1,45 @@
 find_package(Threads REQUIRED)
 
 if (WIN32)
+    add_library(llama-storage-test-core STATIC
+        ${PROJECT_SOURCE_DIR}/src/llama-storage-integrity.cpp ${PROJECT_SOURCE_DIR}/src/llama-storage-stream.cpp ${PROJECT_SOURCE_DIR}/src/llama-storage-status.cpp ${PROJECT_SOURCE_DIR}/src/llama-storage.cpp
+        ${PROJECT_SOURCE_DIR}/src/llama-storage-standalone.cpp ${PROJECT_SOURCE_DIR}/src/llama-storage-file.cpp)
+    target_include_directories(llama-storage-test-core PUBLIC ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/ggml/include)
+    target_compile_features(llama-storage-test-core PUBLIC cxx_std_17)
+    target_compile_definitions(llama-storage-test-core PRIVATE LLAMA_STORAGE_TESTING)
+    target_link_libraries(llama-storage-test-core PUBLIC bcrypt psapi Threads::Threads)
+    add_executable(test-storage-stream rdna2/test-storage-stream.cpp)
+    target_compile_definitions(test-storage-stream PRIVATE LLAMA_STORAGE_TESTING)
+    add_executable(storage-throughput rdna2/storage-throughput.cpp)
+    add_executable(bench-storage-first-touch rdna2/bench-storage-first-touch.cpp)
+    target_include_directories(bench-storage-first-touch PRIVATE ${PROJECT_SOURCE_DIR}/vendor)
+    target_compile_features(bench-storage-first-touch PRIVATE cxx_std_17)
+    target_link_libraries(bench-storage-first-touch PRIVATE llama-storage-test-core)
+    add_executable(bench-storage-integrity rdna2/bench-storage-integrity.cpp)
+    target_compile_features(bench-storage-integrity PRIVATE cxx_std_17)
+    target_link_libraries(bench-storage-integrity PRIVATE llama-storage-test-core)
+    target_include_directories(storage-throughput PRIVATE ${PROJECT_SOURCE_DIR}/vendor)
+    target_compile_features(storage-throughput PRIVATE cxx_std_17)
+    target_link_libraries(storage-throughput PRIVATE llama-storage-test-core)
+    target_include_directories(test-storage-stream PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/ggml/include)
+    target_compile_features(test-storage-stream PRIVATE cxx_std_17)
+    target_link_libraries(test-storage-stream PRIVATE llama-storage-test-core)
+    add_executable(test-storage-integrity rdna2/test-storage-integrity.cpp)
+    target_include_directories(test-storage-integrity PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/ggml/include)
+    target_compile_features(test-storage-integrity PRIVATE cxx_std_17)
+    target_link_libraries(test-storage-integrity PRIVATE llama-storage-test-core)
+    add_test(NAME test-storage-integrity COMMAND test-storage-integrity)
+    set_tests_properties(test-storage-integrity PROPERTIES LABELS "main cpu storage" TIMEOUT 120)
+    add_executable(test-storage-standalone rdna2/test-storage-standalone.cpp)
+    target_compile_features(test-storage-standalone PRIVATE cxx_std_17)
+    target_link_libraries(test-storage-standalone PRIVATE llama-storage-test-core)
+    add_test(NAME test-storage-standalone COMMAND test-storage-standalone)
+    set_tests_properties(test-storage-standalone PROPERTIES LABELS "main cpu storage" TIMEOUT 120)
+    add_executable(test-storage-file rdna2/test-storage-file.cpp)
+    target_compile_features(test-storage-file PRIVATE cxx_std_17)
+    target_link_libraries(test-storage-file PRIVATE llama-storage-test-core)
     add_executable(test-storage-profile rdna2/test-storage-profile.cpp)
-    target_link_libraries(test-storage-profile PRIVATE llama bcrypt)
+    target_link_libraries(test-storage-profile PRIVATE llama-storage-test-core)
     target_compile_features(test-storage-profile PRIVATE cxx_std_17)
     add_executable(test-auto-ssd-auxiliary rdna2/test-auto-ssd-auxiliary.cpp)
     target_include_directories(test-auto-ssd-auxiliary PRIVATE
@@ -12,6 +49,16 @@ if (WIN32)
     # The focused Windows acceptance fixture is explicitly D:-owned on this
     # host. Other checkouts can still build the test and supply their own path.
     if (CMAKE_CURRENT_BINARY_DIR MATCHES "^[dD]:[/\\\\]")
+        add_test(NAME test-storage-file COMMAND ${CMAKE_COMMAND}
+            "-DTEST_BINARY=$<TARGET_FILE:test-storage-file>"
+            "-DFIXTURE_PARENT=${CMAKE_CURRENT_BINARY_DIR}/storage-file-fixtures"
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/rdna2/run-storage-stream.cmake)
+        set_tests_properties(test-storage-file PROPERTIES LABELS "main cpu storage" TIMEOUT 120)
+        add_test(NAME test-storage-stream COMMAND ${CMAKE_COMMAND}
+            "-DTEST_BINARY=$<TARGET_FILE:test-storage-stream>"
+            "-DFIXTURE_PARENT=${CMAKE_CURRENT_BINARY_DIR}/storage-stream-fixtures"
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/rdna2/run-storage-stream.cmake)
+        set_tests_properties(test-storage-stream PROPERTIES LABELS "main cpu storage" TIMEOUT 120)
         add_test(NAME test-storage-profile COMMAND ${CMAKE_COMMAND}
             "-DTEST_BINARY=$<TARGET_FILE:test-storage-profile>"
             "-DFIXTURE_PARENT=${CMAKE_CURRENT_BINARY_DIR}/storage-profile-fixtures"
@@ -26,6 +73,7 @@ if (WIN32)
 endif()
 
 llama_add_compile_flags()
+
 
 find_package(Python3 COMPONENTS Interpreter QUIET)
 
@@ -430,6 +478,48 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-batch-alloc.cpp  LABEL behavior  LINK llama)
     llama_build_and_test(test-kv-cache.cpp LABEL behavior)
     target_include_directories(test-kv-cache PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+        # Internal model/cache constructors are intentionally not exported by
+        # the Windows DLL. Exercise them in the reusable CPU-static test tree.
+        llama_build_and_test(rdna2/test-memory-restore-capability.cpp LABEL "main cpu storage" LINK llama-common ggml-cpu vendor::hash)
+        target_include_directories(test-memory-restore-capability PRIVATE ${PROJECT_SOURCE_DIR}/src)
+        llama_build_and_test(rdna2/test-speculative-storage-workspace.cpp LABEL "main cpu storage" LINK llama-common llama)
+        target_include_directories(test-speculative-storage-workspace PRIVATE ${PROJECT_SOURCE_DIR}/src)
+        if (WIN32)
+        llama_build_and_test(rdna2/test-checkpoint-storage-resident.cpp LABEL "main cpu storage" LINK llama-common llama psapi)
+        target_include_directories(test-checkpoint-storage-resident PRIVATE ${PROJECT_SOURCE_DIR}/tools/server ${PROJECT_SOURCE_DIR}/tools/mtmd ${PROJECT_SOURCE_DIR}/common ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/vendor)
+        if (WIN32 AND NOT BUILD_SHARED_LIBS AND NOT LLAMA_BUILD_SERVER AND NOT LLAMA_BUILD_TOOLS)
+            # The dedicated CPU component tree still needs the real token/media
+            # implementations for checkpoint-planner parity, without a server.
+            add_subdirectory(${PROJECT_SOURCE_DIR}/tools/mtmd ${CMAKE_CURRENT_BINARY_DIR}/checkpoint-mtmd)
+        endif()
+        target_sources(test-checkpoint-storage-resident PRIVATE ${PROJECT_SOURCE_DIR}/tools/server/server-common.cpp)
+        target_link_libraries(test-checkpoint-storage-resident PRIVATE mtmd vendor::hash)
+        add_executable(test-storage-io-adapters rdna2/test-storage-io-adapters.cpp)
+        target_include_directories(test-storage-io-adapters PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/vendor)
+        target_compile_features(test-storage-io-adapters PRIVATE cxx_std_17)
+        target_link_libraries(test-storage-io-adapters PRIVATE llama ggml-cpu bcrypt psapi)
+        add_executable(bench-storage-raw-matched rdna2/bench-storage-raw-matched.cpp)
+        target_include_directories(bench-storage-raw-matched PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/vendor)
+        target_compile_features(bench-storage-raw-matched PRIVATE cxx_std_17)
+        target_link_libraries(bench-storage-raw-matched PRIVATE llama bcrypt psapi)
+        add_executable(storage-native-state-throughput rdna2/storage-native-state-throughput.cpp)
+        target_include_directories(storage-native-state-throughput PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/common ${PROJECT_SOURCE_DIR}/vendor)
+        target_compile_features(storage-native-state-throughput PRIVATE cxx_std_17)
+        target_link_libraries(storage-native-state-throughput PRIVATE llama ggml-cpu bcrypt psapi)
+        if (CMAKE_CURRENT_BINARY_DIR MATCHES "^[dD]:[/\\\\]")
+            add_test(NAME test-storage-io-adapters COMMAND ${CMAKE_COMMAND}
+                "-DTEST_BINARY=$<TARGET_FILE:test-storage-io-adapters>"
+                "-DFIXTURE_PARENT=${CMAKE_CURRENT_BINARY_DIR}/storage-io-adapter-fixtures"
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/rdna2/run-storage-stream.cmake)
+            set_tests_properties(test-storage-io-adapters PROPERTIES LABELS "main cpu storage" TIMEOUT 120)
+        endif()
+        endif()
+    endif()
+    if (WIN32)
+        llama_build_and_test(rdna2/test-auto-ssd-stream.cpp LABEL "main cpu storage" WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR} LINK llama-common vendor::hash bcrypt psapi)
+        target_include_directories(test-auto-ssd-stream PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/tools/server ${PROJECT_SOURCE_DIR}/common ${PROJECT_SOURCE_DIR}/vendor)
+    endif()
     llama_build_and_test(test-chat.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
     target_include_directories(test-chat PRIVATE ${PROJECT_SOURCE_DIR}/tools/server ${PROJECT_SOURCE_DIR}/tools/mtmd)
     target_link_libraries(test-chat PRIVATE server-context)
@@ -743,6 +833,14 @@ llama_build_and_test(test-cpu-fattn-support.cpp)
 # is not a CMake target yet at this point.  Match test-chat above and gate on
 # the build option instead; the target is resolved when the full project is
 # generated.
+if (WIN32 AND BUILD_SHARED_LIBS AND LLAMA_BUILD_SERVER)
+    # Public llama ABI + static common/server code; no internal model/cache
+    # constructors. Gate on the option because tools is configured after tests.
+    llama_build_and_test(test-server-component.cpp LABEL "main cpu storage" LINK server-context)
+    target_include_directories(test-server-component PRIVATE ${PROJECT_SOURCE_DIR}/tools/server ${PROJECT_SOURCE_DIR}/tools/mtmd)
+    llama_build_and_test(rdna2/test-auto-ssd-stream.cpp LABEL "main cpu storage" WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR} LINK llama-common vendor::hash bcrypt psapi)
+    target_include_directories(test-auto-ssd-stream PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/tools/server ${PROJECT_SOURCE_DIR}/common ${PROJECT_SOURCE_DIR}/vendor)
+endif()
 if (LLAMA_BUILD_SERVER)
     llama_build_and_test(test-server-loop-guard.cpp)
     target_include_directories(test-server-loop-guard PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
@@ -1115,6 +1213,8 @@ if (LLAMA_BUILD_SERVER AND TARGET llama-memory-sqlite AND TARGET llama-memory-mi
         ../common/json.cpp
         ../tools/server/server-memory-archive.cpp)
     target_include_directories(test-memory-archive PRIVATE
+        ../src
+        ../include
         ../common
         ../tools/server
         ../ggml/include
@@ -1122,9 +1222,20 @@ if (LLAMA_BUILD_SERVER AND TARGET llama-memory-sqlite AND TARGET llama-memory-mi
     target_compile_features(test-memory-archive PRIVATE cxx_std_17)
     target_link_libraries(test-memory-archive PRIVATE
         vendor::hash
-        ggml
+        ggml-base
+        $<$<BOOL:${WIN32}>:llama-storage-test-core>
+        $<$<NOT:$<BOOL:${WIN32}>>:llama>
         llama-memory-sqlite
         llama-memory-miniz)
+    if (WIN32)
+        add_executable(test-memory-archive-storage rdna2/test-memory-archive-storage.cpp
+            ../common/json.cpp ../tools/server/server-memory-archive.cpp)
+        target_include_directories(test-memory-archive-storage PRIVATE ../common ../src ../include ../tools/server ../ggml/include ../vendor)
+        target_compile_features(test-memory-archive-storage PRIVATE cxx_std_17)
+        target_link_libraries(test-memory-archive-storage PRIVATE vendor::hash ggml-base llama-storage-test-core llama-memory-sqlite llama-memory-miniz)
+        add_test(NAME test-memory-archive-storage COMMAND test-memory-archive-storage)
+        set_tests_properties(test-memory-archive-storage PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR} LABELS "main cpu storage" TIMEOUT 120)
+    endif()
     add_test(NAME test-memory-archive COMMAND test-memory-archive)
     set_tests_properties(test-memory-archive PROPERTIES
         WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})

@@ -625,6 +625,11 @@ bool llama_kv_cache_iswa::state_seq_can_restore(
            kv_swa->state_seq_can_restore(seq_id, flags);
 }
 
+bool llama_kv_cache_iswa::state_restore_can_write_empty() const {
+    return !swa_growth_pending && (!kv_base || kv_base->state_restore_can_write_empty()) &&
+        kv_swa && kv_swa->state_restore_can_write_empty();
+}
+
 void llama_kv_cache_iswa::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     const bool include_base = (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == 0 ||
                               kv_base->requires_state_for_partial_restore();

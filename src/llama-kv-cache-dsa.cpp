@@ -224,6 +224,11 @@ llama_memory_i::seq_rm_capability llama_kv_cache_dsa::get_seq_rm_capability() co
     return llama_memory_seq_rm_capability_all({ kv_mla.get(), kv_lid.get() });
 }
 
+bool llama_kv_cache_dsa::state_restore_can_write_empty() const {
+    return kv_mla && kv_lid && kv_mla->state_restore_can_write_empty() &&
+        kv_lid->state_restore_can_write_empty();
+}
+
 void llama_kv_cache_dsa::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     kv_mla->state_write(io, seq_id, flags);
     kv_lid->state_write(io, seq_id, flags);

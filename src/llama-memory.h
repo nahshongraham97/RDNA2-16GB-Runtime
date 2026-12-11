@@ -252,6 +252,13 @@ struct llama_memory_i {
     virtual uint32_t get_kv_n_stream() const { return 0; }
     virtual uint32_t get_kv_size() const { return 0; }
     virtual llama_memory_context_ptr init_kv_batch(const std::vector<llama_ubatch> & /* ubatches */) { return nullptr; }
+
+    // Read-only eligibility for writing verified restore chunks before logical publication.
+    // This certifies the entire physical memory instance, never just one sequence.
+    // Caller MUST keep every target/draft owner quiesced and exclusively locked
+    // from this check through device/IO drain and atomic publication or cleanup.
+    // This is not a reservation for nonempty state. Unknown/shared layouts deny it.
+    virtual bool state_restore_can_write_empty() const { return false; }
 };
 
 inline llama_memory_i::seq_rm_capability llama_memory_suffix_rollback_capability(

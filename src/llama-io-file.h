@@ -113,6 +113,13 @@ public:
         if (source_pin != INVALID_HANDLE_VALUE) { CloseHandle(source_pin); }
 #endif
     }
+    // Storage callers first reserve their fixed shared-workspace allowance.
+    // Preallocation avoids old+new descriptor arrays overlapping during growth
+    // beyond that allowance. Ordinary slot readers keep their existing policy.
+    void reserve_bounded_metadata() {
+        rinfos.reserve(llama_file_stream::descriptor_bytes / sizeof(read_info));
+        callbacks.reserve(4096);
+    }
     void read(void * dst, size_t size) override {
         checked_source_range(file->tell(), size);
         file->read_raw(dst, size);
