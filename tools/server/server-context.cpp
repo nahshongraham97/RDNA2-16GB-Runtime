@@ -144,7 +144,8 @@ private:
 #endif
         std::filesystem::create_directories(directory_);
         if(!std::filesystem::is_directory(directory_))throw std::runtime_error("restore trace directory is unavailable");
-        reservation_=llama_storage::shared_workspace().try_acquire(restore_trace_event_limit*sizeof(restore_trace_event)+32768);
+        // Charge transient JSON/status copies as well as the fixed event arena.
+        reservation_=llama_storage::shared_workspace().try_acquire(restore_trace_event_limit*sizeof(restore_trace_event)+512*1024);
         if(!reservation_)throw std::runtime_error("restore trace event workspace is unavailable");
         events_.reset(new(std::nothrow) restore_trace_event[restore_trace_event_limit]);
         if(!events_)throw std::runtime_error("restore trace event array allocation failed");
