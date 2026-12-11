@@ -797,12 +797,26 @@ struct stream_reader::impl {
         s.busy=true;s.io_done=s.hashing=s.ready=false;s.users=0;
         s.job.data=pool->data+size_t(&s-slots.data())*stride;s.job.offset=index*expected.chunk_bytes;s.job.bytes=size_t(rounded(s.logical,expected.alignment_bytes));s.job.available=steady::now();io->submit(s.job);
     }
+    // Caller holds mutex. Prefer unused capacity before evicting verified
+    // bytes, then old logical data before any still-useful future leaf.
+    slot* available_slot(uint64_t index,const slot*exclude=nullptr,bool include_current=true,bool allow_future=true){
+        slot *old=nullptr,*future=nullptr;
+        for(auto &s:slots){
+            if(&s==exclude)continue;
+            if(!s.busy && !s.users)return &s;
+            if(!s.ready || !s.io_done || s.hashing || s.users)continue;
+            if(s.index<index || (include_current && s.index==index)){
+                if(!old || s.index<old->index)old=&s;
+            }else if(allow_future && (!future || s.index>future->index))future=&s;
+        }
+        return old?old:future;
+    }
     slot&get(uint64_t index,uint64_t last_prefetch_leaf,bool skip_verified_prefetch=false){
         std::unique_lock<std::mutex>lock(mutex);check();require(index<expected.leaf_count,"storage leaf request outside payload");
         slot*target=nullptr;
         for(auto&s:slots)if(s.busy && s.index==index){target=&s;break;}
         if(!target){
-            auto available=[&]()->slot*{for(auto&s:slots)if(!s.busy || (s.ready && !s.users))return &s;return nullptr;};
+            auto available=[&]()->slot*{return available_slot(index);};
             while(!(target=available())){check();const auto wait_start=steady::now();changed.wait_for(lock,std::chrono::milliseconds(10));measured.slot_wait_ms+=std::chrono::duration<double,std::milli>(steady::now()-wait_start).count();++measured.slot_wait_events;}
             schedule(*target,index);
         }
@@ -812,8 +826,8 @@ struct stream_reader::impl {
         for(uint64_t future=index+1;future<expected.leaf_count && future<=last_prefetch_leaf && future<index+count;++future){
             if(skip_verified_prefetch && verified[size_t(future)])continue;
             if(std::any_of(slots.begin(),slots.end(),[&](const slot&s){return s.busy && s.index==future;}))continue;
-            auto available=std::find_if(slots.begin(),slots.end(),[&](const slot&s){return &s!=target && (!s.busy || (s.ready && !s.users && s.index<index));});
-            if(available==slots.end()){
+            auto *available=available_slot(index,target,false,false);
+            if(!available){
                 ++measured.prefetch_no_slot_events;
                 measured.prefetch_busy_at_refusal_max=std::max<uint64_t>(measured.prefetch_busy_at_refusal_max,
                     std::count_if(slots.begin(),slots.end(),[](const slot&s){return s.busy;}));
@@ -833,9 +847,8 @@ struct stream_reader::impl {
                 const uint64_t consumed=s.index;
                 for(uint64_t future=consumed+1;future<expected.leaf_count && future<=last_prefetch_leaf && future<=consumed+count;++future){
                     if(std::any_of(slots.begin(),slots.end(),[&](const slot&v){return v.busy && v.index==future;}))continue;
-                    auto available=std::find_if(slots.begin(),slots.end(),[&](const slot&v){return (!v.busy && !v.users) ||
-                        (v.ready && v.io_done && !v.hashing && !v.users && v.index<=consumed);});
-                    if(available!=slots.end()){
+                    auto *available=available_slot(consumed,nullptr,true,false);
+                    if(available){
                         try{schedule(*available,future);++measured.prefetch_scheduled_leaves;}
                         catch(...){failed=true;}
                     }
@@ -847,27 +860,31 @@ struct stream_reader::impl {
     void prime(uint64_t view_begin,uint64_t view_end){
         require(view_begin<=view_end && view_end<=expected.logical_bytes,"storage initial hint exceeds its logical view");
         std::lock_guard<std::mutex>lock(mutex);check();
-        // A new bounded component view must not be starved by ready chunks
-        // retained from a later/earlier component. Keep the DATA pin and leaf
-        // authentication map, but release only quiescent, unborrowed slots
-        // completely outside this nonempty view. Overlapping/in-flight slots
-        // remain untouched; every later reread still authenticates its bytes.
-        if(view_begin<view_end)for(auto &s:slots){
-            const uint64_t begin=s.index*expected.chunk_bytes;
-            if(s.busy && s.ready && s.io_done && !s.hashing && !s.users &&
-                    (begin>=view_end || (begin<=view_begin && s.logical<=view_begin-begin))){
-                s.busy=false;s.ready=false;++measured.prefetch_view_reclaimed_slots;
-            }
-        }
         const uint64_t first=view_begin/expected.chunk_bytes+(view_begin%expected.chunk_bytes!=0);
-        // The final physical leaf may be padded, but its entire logical
-        // payload lies inside a view ending at trusted global EOF. Other
-        // partial subview leaves remain demand-only.
+        // Only complete trusted-view leaves are speculative; global EOF also
+        // admits its final padded physical leaf, as before.
         const uint64_t end=view_end/expected.chunk_bytes+
             (view_end==expected.logical_bytes && view_end%expected.chunk_bytes!=0);
+        const uint64_t view_leaves=(end>first?end-first:0)+(view_begin%expected.chunk_bytes!=0);
+        const uint64_t io_bytes=uint64_t(measured.io_block_bytes)*measured.io_queue_depth;
+        const uint64_t io_leaves=io_bytes/expected.chunk_bytes+(io_bytes%expected.chunk_bytes!=0);
+        const size_t initial_window=size_t(std::min<uint64_t>(count,
+            std::min<uint64_t>(view_leaves,io_leaves+workers.size()+1)));
+        size_t idle=size_t(std::count_if(slots.begin(),slots.end(),[](const slot&s){return !s.busy && !s.users;}));
+        // Reclaim only enough disjoint, completed slots to start the calibrated
+        // I/O/hash window. Spare capacity may retain authenticated metadata for
+        // a later component rather than forcing it to be read and hashed twice.
+        // This is a pre-prime window, not reserved idle space after scheduling.
+        if(view_begin<view_end)for(auto &s:slots){
+            if(idle>=initial_window)break;
+            const uint64_t at=s.index*expected.chunk_bytes;
+            if(s.busy && s.ready && s.io_done && !s.hashing && !s.users &&
+                    (at>=view_end || (at<=view_begin && s.logical<=view_begin-at))){
+                s.busy=false;s.ready=false;++idle;++measured.prefetch_view_reclaimed_slots;
+            }
+        }
         // A partial-origin header still needs its demanded boundary leaf.
         // Keep one idle slot for it instead of filling the entire ring ahead.
-        size_t idle=size_t(std::count_if(slots.begin(),slots.end(),[](const slot&s){return !s.busy;}));
         if(view_begin%expected.chunk_bytes && idle)--idle;
         if(first<end && !idle)++measured.prime_no_slot_events;
         for(uint64_t index=first;index<end && idle;++index){

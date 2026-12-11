@@ -623,3 +623,10 @@ Independent same-size/same-volume/1 MiB-QD8 raw N=5 measured 3,199.72 MB/s media
 The N=1 diagnostic records 3,564 events with no drops: candidate scan 18.331 ms; raw-only phase 282.093 ms; read+hash phase 260.759 ms; full restore phase 278.760 ms; cleanup 2.516 ms. Full restore read/hash/copy interval unions are 264.143/259.121/101.671 ms and overlap. Its operation status excludes the preceding control intervals; controls can prime input. It does not substitute for the uninstrumented production N=5 result.
 
 The focused publisher transaction test passed after the 2 MiB change; the four stream/integrity/restore-capability/checkpoint regressions passed for the preceding refill/metadata change. Build hashes, raw XML, requests, resource logs and archive evidence are preserved. Strict all-size throughput and the small-file overhead criterion remain open in Part 2. No waiver, hardware-ceiling claim, release, Phase 3 transition, launcher/preset/app-cache edit or OS security change.
+
+
+### Part 2 — spare-capacity metadata retention candidate (2026-12-11)
+
+The previous goal turn made verified progress (source changes, native N=5 evidence and updated PNG/SVG reports). The master instruction file is unchanged (SHA-256 ce2fc5ef750b9bff7221fb2103b45e823d15cb54f79d4f8c7bc6f79dcbabad96). The 95% target for the latest 769,056,768-byte restore is 253.001 ms; measured production median is 266.393 ms, leaving 13.392 ms. Reread bytes alone imply only 3.740 ms at matched raw rate, so they cannot be asserted to explain the whole gap.
+
+The next bounded reader candidate prefers unused slots before evicting authenticated data, then old logical leaves before future leaves. At a component transition it reclaims only enough quiescent outside-view slots to begin the calibrated I/O/hash window, retaining sparse metadata when spare capacity permits. It does not increase the 48 MiB ring or change any model/preset/launcher setting. Four focused CPU regressions pass, including an 80 MiB fixture demonstrating zero rereads of cached sparse headers across the preceding component. Native timing remains pending; no release or Phase 3 transition.

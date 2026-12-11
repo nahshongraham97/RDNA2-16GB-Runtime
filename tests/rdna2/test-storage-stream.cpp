@@ -23,8 +23,8 @@ static unsigned checks=0;
 template<class F>static void rejects(F f){bool failed=false;try{f();}catch(const std::exception&){failed=true;}CHECK(failed);}
 static unsigned char pattern(uint64_t offset){return (unsigned char)((offset*0x9e3779b97f4a7c15ull)>>(offset%31));}
 static void setup_metrics(const stream_metrics&m){double sum=0;for(double value:{m.setup_path_pin_ms,m.setup_profile_lookup_ms,m.setup_pool_metadata_ms,m.setup_open_validate_ms,m.setup_queue_create_ms,m.setup_frame_io_ms,m.setup_table_verify_ms,m.setup_worker_start_ms}){CHECK(std::isfinite(value) && value>=0);sum+=value;}CHECK(sum<=m.setup_ms+0.01);}
-static stream_result save(const fs::path&root,const fs::path&target,uint64_t bytes,bool unknown,bool reserve=false,bool presize=false,bool sparse=false){
-    stream_options o;o.cache_root=root.u8string();o.logical_bytes=unknown?unknown_logical_bytes:bytes;o.maximum_logical_bytes=bytes;o.reserve_extents=reserve;o.presize_file=presize;o.sparse_presize=sparse;
+static stream_result save(const fs::path&root,const fs::path&target,uint64_t bytes,bool unknown,bool reserve=false,bool presize=false,bool sparse=false,uint64_t chunk_bytes=0){
+    stream_options o;o.cache_root=root.u8string();o.logical_bytes=unknown?unknown_logical_bytes:bytes;o.maximum_logical_bytes=bytes;o.reserve_extents=reserve;o.presize_file=presize;o.sparse_presize=sparse;if(chunk_bytes)o.integrity_chunk_bytes=chunk_bytes;
     auto w=stream_writer::create((target.u8string()+".new"),o);uint64_t done=0;
     if(bytes){auto empty=w->acquire_buffer();CHECK(empty.capacity>0);w->commit_buffer(0);}
     // Exercise tiny metadata appends followed by direct producer filling and
@@ -296,6 +296,31 @@ int main(int argc,char**argv){try{
         writer->cancel_and_drain();writer.reset();CHECK(!fs::exists(temporary) && !fs::exists(destination));
     }
 #endif
+    {
+        const uint64_t chunk=2ull*1024*1024,logical=40*chunk+97;
+        const auto file=root/"sparse-header-retention.bin";
+        const auto saved=save(root,file,logical,false,false,false,false,chunk);
+        stream_options options;options.cache_root=root.u8string();options.maximum_logical_bytes=logical;
+        auto reader=stream_reader::open(file.u8string(),saved,options);unsigned char header[13];
+        for(uint64_t leaf:{0ull,25ull,30ull,35ull,40ull}){
+            reader->read_at(leaf*chunk,header,sizeof(header));
+            for(size_t i=0;i<sizeof(header);++i)CHECK(header[i]==pattern(leaf*chunk+i));
+        }
+        CHECK(reader->metrics().read_reread_bytes==0);
+        reader->prefetch_view_begin(0,24*chunk);
+        uint64_t delivered=0;
+        reader->visit_verified_sequential(0,24*chunk,0,24*chunk,[&](uint64_t at,const unsigned char *data,size_t n){
+            CHECK(at==delivered && data[0]==pattern(at) && data[n-1]==pattern(at+n-1));delivered+=n;
+        });
+        for(uint64_t leaf:{25ull,30ull,35ull,40ull}){
+            reader->read_at(leaf*chunk,header,sizeof(header));
+            for(size_t i=0;i<sizeof(header);++i)CHECK(header[i]==pattern(leaf*chunk+i));
+        }
+        reader->cancel_and_drain();const auto m=reader->metrics();
+        CHECK(delivered==24*chunk && m.read_reread_bytes==0);
+        CHECK(m.prefetch_view_reclaimed_slots==0 && m.io_job_callbacks==28);
+        CHECK(!m.io_pending_requests && !m.io_submitting_requests);
+    }
     const uint64_t bytes=64ull*1024*1024+97;const auto path=root/"ring.bin";const auto result=save(root,path,bytes,false);
     {
         stream_options probe;probe.cache_root=root.u8string();probe.maximum_logical_bytes=bytes;
