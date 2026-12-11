@@ -2905,7 +2905,7 @@ private:
             metrics["deserialize_definition"]="metadata/parser wall interval excluding source/tensor API calls; not CPU cycles";
             metrics["tensor_copy_ms"]=target.tensor_copy_ms+draft.tensor_copy_ms;
             metrics["tensor_copy_bytes"]=target.tensor_copy_bytes+draft.tensor_copy_bytes;
-            if(!diagnostics.empty())metrics["restore_diagnostics"]=diagnostics;
+            if(!diagnostics.empty())metrics["restore_diagnostics"]=json::parse(diagnostics.dump());
             record_storage_transfer(cache,"restore",true,reason,elapsed_ms,metrics);
         } catch (...) { /* Telemetry cannot roll back a successful paired commit. */ }
     }
