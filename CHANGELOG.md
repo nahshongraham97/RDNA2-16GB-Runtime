@@ -4,13 +4,14 @@
 
 - Added per-volume SSD calibration, bounded IOCP streaming, parallel CNG chunk
   integrity, transactional restoration, and bounded HIP staging registration.
-  Current production restore: five successful 769 MB restarts, 2.887 GB/s
-  median (90.2% of matched raw), 32,044 SSD-cached tokens each. Retained
-  authenticated checkpoint metadata, consumed-leaf read-ahead and 2 MiB
-  automatic-snapshot leaves reduce duplicate reads with a 48 MiB ring.
-  The 95% target remains unmet in Phase 2; release is on hold.
-  The unreleased native candidate is clean source 473a869e6, build 14420; installed apps,
-  launchers, presets and caches are unchanged.
+  The prior calibrated N=5 cohort measured 2.879 GB/s against 3.185 GB/s raw
+  (90.403%). The owner authorized release at approximately 90% based on that
+  cohort. Final clean native source e616aae316cea8143792d0d2f131776cfea2697c,
+  llama.cpp 1.1.1/build 14426, completed N=5 at 2.860 GB/s against its own
+  3.200 GB/s raw median (89.379%). All five restores returned READY from SSD
+  with 32,044 cached tokens. This exact result is below the technical 90% and
+  original all-size 95% thresholds; neither is recorded as a pass. Installed
+  apps, launchers, presets and caches are unchanged.
 
 - Updated the llama.cpp upstream pin to `d521ac526c4ab4e6669b1ef66a8903282e026e21`
   and rebuilt with the TheRock ROCm 10.2.0 toolchain and Clang 24 for gfx1030.

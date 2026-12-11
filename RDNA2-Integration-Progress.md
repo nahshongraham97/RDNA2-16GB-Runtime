@@ -614,7 +614,7 @@ The completed single stage trace has 9,479 events and no drops. Its initial harn
 A subsequent bounded candidate uses 2 MiB authentication leaves only for newly written automatic SSD snapshots. Sparse checkpoint discovery then reads/authenticates smaller leaves. Existing per-file geometry keeps older 8 MiB snapshots readable; the root binds each geometry. The ring stays 48 MiB, now 24 slots within the existing 64-job limit and 192 MiB shared budget. This is supported by the prior 2 MiB CPU pipeline measurements but still requires live qualification. No model/preset, app, launcher, OS security or durability setting changes.
 
 
-### Part 2 — current measured result, gate remains open (2026-12-11)
+### Part 2 — prior verified 90.224% cohort (2026-12-11)
 
 Clean build b14420 / source `473a869e6fe81c10b3bef4bb198fb5d0fc3c69b8`, server SHA-256 `6279b58b9090bb76db56ad21b577e33a02935e24f4f92d2c448355233952a0dd`, passed five production SSD restart restores and one complete separated-stage diagnostic. Production median 2,886.93 MB/s (minimum 2,818.91; maximum 2,892.76), median 266.393 ms for 769,056,768 bytes, 1 MiB/QD8. All five returned READY with 32,044 SSD tokens and four reprocessed tokens. Extra reads are 11,968,512 bytes; I/O-empty intervals 13.1–14.0 ms; no slot waits, prefetch refusals or pinning fallbacks.
 
@@ -622,7 +622,7 @@ Independent same-size/same-volume/1 MiB-QD8 raw N=5 measured 3,199.72 MB/s media
 
 The N=1 diagnostic records 3,564 events with no drops: candidate scan 18.331 ms; raw-only phase 282.093 ms; read+hash phase 260.759 ms; full restore phase 278.760 ms; cleanup 2.516 ms. Full restore read/hash/copy interval unions are 264.143/259.121/101.671 ms and overlap. Its operation status excludes the preceding control intervals; controls can prime input. It does not substitute for the uninstrumented production N=5 result.
 
-The focused publisher transaction test passed after the 2 MiB change; the four stream/integrity/restore-capability/checkpoint regressions passed for the preceding refill/metadata change. Build hashes, raw XML, requests, resource logs and archive evidence are preserved. Strict all-size throughput and the small-file overhead criterion remain open in Part 2. No waiver, hardware-ceiling claim, release, Phase 3 transition, launcher/preset/app-cache edit or OS security change.
+At this checkpoint, strict all-size throughput and the small-file overhead criterion remained open, before the owner acceptance recorded below. The focused publisher transaction test passed after the 2 MiB change; the four stream/integrity/restore-capability/checkpoint regressions passed for the preceding refill/metadata change. Build hashes, raw XML, requests, resource logs and archive evidence are preserved. No hardware-ceiling claim, Phase 3 transition, launcher/preset/app-cache edit or OS security change.
 
 
 ### Part 2 — spare-capacity metadata retention candidate (2026-12-11)
@@ -640,4 +640,13 @@ A read-only review found an inherited waiter race: a ready slot could be recycle
 
 The read-calibration finalist set now includes the best and largest valid depth/block endpoint per mode, rather than relying only on three noisy initial samples. Complete three-trial medians still decide within the same 8 s, 32 MiB and disk-admission limits. Within a 3% tie, unbuffered reads are preferred to avoid equivalent-rate page-cache pressure; buffered mode still wins a measured larger advantage. Profile schema 5 invalidates older selection policy without changing struct layout or snapshot format. The original 64-candidate validation bound remains (maximum successful combinations is 58).
 
-Restore W now includes selected-reader destruction, HIP unregister and ring release; diagnostic W includes the selected-reader open and excludes only its own raw/hash control intervals. Previously published W ended before production teardown, so older observations retain that narrower boundary. Read-only controls now use the actual buffered/unbuffered mode. Six focused checks passed, including profile-corruption/upgrade and policy-selection tests. Native rebuild and exact-build measurements remain required.
+Restore W now includes selected-reader destruction, HIP unregister and ring release; diagnostic W includes the selected-reader open and excludes only its own raw/hash control intervals. Previously published W ended before production teardown, so older observations retain that narrower boundary. Read-only controls now use the actual buffered/unbuffered mode. Six focused checks passed, including profile-corruption/upgrade and policy-selection tests. This point-in-time entry preceded the final build and N=5 run recorded below.
+
+
+### v0.2.3 owner acceptance and final release-build result (2026-12-11)
+
+The owner authorized the v0.2.3 release at approximately **90%** based on the prior verified calibrated cohort: median restore **2,879.22 MB/s** against a reconstructed matched-geometry raw median of **3,184.87 MB/s** (**90.403%**), for five READY restores of 769,056,768 physical bytes. The final clean build 14426 N=5 measured **2,860.500 MB/s** median (**2,778.254 minimum; 2,866.716 maximum**) against its own raw median of **3,200.421 MB/s**, or **89.37885%**. All five final restores returned READY from SSD with 32,044 cached tokens. The exact final result is below the technical 90% and original all-size **95%** thresholds; neither is recorded as passed. This is owner-authorized release acceptance; the small-file overhead criterion remains unqualified.
+
+The final clean native source is `e616aae316cea8143792d0d2f131776cfea2697c`, llama.cpp 1.1.1/build 14426. Its completed N=5 restore cohort and separate N=1 diagnostic control are recorded in `qwen4-release-90pct-20261211T093000Z`; the diagnostic control is controls-primed and does not qualify throughput. The rejected `a769` read-ahead candidate was reverted and is excluded from source and qualification claims.
+
+The final raw N=5 is matched for 1 MiB/QD8 mode, size and content; raw OS-cache state is uncontrolled, so this is not a disk-cold claim. The earlier 90.403% raw summary was reconstructed from saved XML and lacks pre-run file identity and proof that the file stayed unchanged during the benchmark. Neither cohort establishes a hardware or PCIe ceiling. Part 2 remains open for strict all-size qualification; installed app, launchers, presets and app cache were not changed.

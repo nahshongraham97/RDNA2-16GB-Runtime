@@ -51,8 +51,8 @@ the package manifest, and emits an external SHA-256 file.
 
 The fork's versioned Windows HIP bundle is published by
 `.github/workflows/portable-windows-release.yml`. That manual workflow validates the staged
-v0.2.3 archive, exact source commit, every manifest hash and the passed owner
-qualification gate before publishing the curated ZIP and SHA-256. It never
+v0.2.3 archive, exact source commit, every manifest hash and a measured-pass or
+documented owner-accepted qualification receipt before publishing the curated ZIP and SHA-256. The final build measured 89.379% of matched raw; the owner-accepted receipt keeps `strict_storage_gate_passed=false`. It never
 reuses the old v0.2.1 binaries or rebuilds a different native runtime. `release-dispatch.yml` excludes `*-HIP-Runtime` tags so these
 fork packages do not enter the upstream multi-platform llama.cpp build matrix.
 

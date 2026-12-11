@@ -1,51 +1,52 @@
-# Phase 2 SSD throughput measurements
+# Phase 2 SSD throughput: owner-authorized release result
 
-**Phase 2 OPEN. Release held. No waiver; the strict 95% gate is not passed.**
+The owner authorized release at approximately 90% based on the prior 90.403% cohort. Final source `e616aae31` / build 14426 produced an N=5 restore median of **2.860 GB/s** (**89.37885%** of its own matched raw median). The exact final result is below the technical 90% and original all-size 95% thresholds; neither is recorded as passed. All five restores returned READY from SSD with 32,044 cached tokens. The small-file overhead criterion remains unqualified.
 
-## Current clean candidate
+| Final run | Full operation (ms) | Restore (MB/s) |
+| --- | ---: | ---: |
+| 1 | 276.813 | 2778.254 |
+| 2 | 268.271 | 2866.716 |
+| 3 | 268.854 | 2860.500 |
+| 4 | 275.667 | 2789.804 |
+| 5 | 268.295 | 2866.460 |
+| Median | 268.854 | 2860.500 |
 
-Model: Qwen4-35B-A3B-10GB-REAP25-UD-Q4_K_XL.gguf with Qwen4-35B-A3B-ngram-table-IQ4_NL.gguf_file; existing-weight exception, Q8 K/V, DIO and lazy PLE. Device ROCm0 is the RX 6800 XT (HIP_VISIBLE_DEVICES=0). This is a READY restore component, not another complex-agent test.
+Minimum restore: 2778.254 MB/s. Physical size `S` = 769,056,768 B; read block = 1,048,576 B, QD = 8, mode = 1. Matched raw N=5 median = 3200.421 MB/s, minimum = 3168.720 MB/s. Raw measurements are steady 3-second reads on a later same-content generation; OS cache state is uncontrolled, so this is not a disk-cold claim.
 
-Source 473a869e6fe81c10b3bef4bb198fb5d0fc3c69b8, native build b14420, server SHA-256 6279b58b9090bb76db56ad21b577e33a02935e24f4f92d2c448355233952a0dd. Qwen4 uses its saved 500K context, Q8 K/V, batch 512, micro-batch 64, eight threads, temperature 0.4 and 32,768 maximum output. The READY request includes the full 134-tool/persona/skills setup. Installed apps, launchers, presets and app cache are unchanged.
+## Scope and integrity
 
-Five production restart restores all returned READY with 32,044 SSD-cached tokens and four reprocessed tokens. Median **2.887 GB/s**, minimum **2.819**, maximum **2.893**; median **266.393 ms** for **769,056,768 bytes**. Independent raw N=5 at the same size, volume and 1 MiB/QD8 measured **3.200 GB/s median**. Restore reaches **90.224%**; the 95% target is **3.040 GB/s**.
+The operation timer includes candidate discovery, selected-reader open, token/checkpoint parsing, prepare, copy, commit, reader destruction, HIP unregister and ring release. It excludes status/log serialization and diagnostic-only controls. Older cohorts omitted teardown; do not interpret cross-build bars as controlled per-patch speedups. All requests retain the full persona/skills/134-tool payload and saved 500K Qwen4 target settings, Q8 K/V, ub64, b512, 8 threads, temperature 0.4 and 32768 output allowance. These are READY storage components, separate from the preserved 38-model workload sweep.
 
-![Measured storage throughput](phase2-storage-throughput-summary-2026-12-11.png)
-
-[SVG](phase2-storage-throughput-summary-2026-12-11.svg) | [Full data, hashes and prior cohorts](phase2-storage-throughput-summary-2026-12-11.json)
+Each final restore registered 48 MiB of storage staging; shared 192 MiB accounting, authenticated chunks, exact generation pinning, final flush and transactional publication remain enabled. Reader reservations prevent reuse while a waiting/active consumer owns a leaf. New automatic snapshots use 2 MiB integrity leaves; old formats retain checked readers. No installed launcher, preset or app cache was changed.
 
 ## Production cohorts
 
-| Source | Read block / QD | Snapshot bytes | N | Restore median / min / max MB/s | Own raw median MB/s | Restore / raw |
-| --- | --- | ---: | ---: | --- | ---: | ---: |
-| 2d469b505 | 256 KiB / 8 | 769048576 | 5 | 2085.91 / 1983.22 / 2213.26 | 2718.35 | 76.73% |
-| 2a13bb73c | 256 KiB / 8 | 769048576 | 5 | 2410.63 / 2395.51 / 2414.06 | 3207.86 | 75.15% |
-| 473a869e6 | 1024 KiB / 8 | 769056768 | 5 | 2886.93 / 2818.91 / 2892.76 | 3199.72 | 90.22% |
+| Source | N | Median (MB/s) | Minimum (MB/s) | Own raw median (MB/s) | Ratio |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 2d469b505 | 5 | 2085.912 | 1983.224 | 2718.346 | 76.73% |
+| 2a13bb73c | 5 | 2410.629 | 2395.506 | 3207.856 | 75.15% |
+| 473a869e6 | 5 | 2886.926 | 2818.906 | 3199.724 | 90.22% |
+| 8a7112b16 | 5 | 2879.219 | 2749.302 | 3184.875 | 90.40% |
+| e616aae31 | 5 | 2860.500 | 2778.254 | 3200.421 | 89.38% |
 
-Each raw run uses the same logical content/root but a later physical generation after normal rolling replacement. File identities and before/after checks are in JSON. Do not exchange denominators between cohorts or infer a causal per-patch gain. Raw tests are steady three-second unbuffered reads, not a finite single-pass or proven disk-cold restore.
+The 8a7112 cohort raw report was recovered from saved XML after a report-writing error; pre-run file identity and exit-code fields are unavailable. Raw denominators remain tied to their own size/mode/geometry. The owner-authorized release status does not turn either the technical 90% result or the original 95% target into a measured pass.
 
-## Changes and measured queue behavior
+## Separate read/hash/copy control
 
-- Retain already authenticated checkpoint descriptors with the selected pinned source generation, avoiding a second sparse scan. Payload materialization and final verification stay enabled.
-- Refill one sequential tail leaf immediately after its complete consumer returns. Partial leaves, scalar metadata, failed and aborted consumers do not advance read-ahead.
-- Newly written automatic snapshots use 2 MiB authenticated leaves with the existing 48 MiB ring (24 slots), reducing sparse metadata amplification. The format still supports 8 MiB snapshots, subject to runtime/model identity validation.
-- Across current N=5, extra reads are 11,968,512 bytes; queue-empty intervals are 13.1–14.0 ms. Slot waits and prefetch refusals are zero. All five registered 48 MiB of HIP staging without fallback.
-- The 192 MiB shared workspace, authentication, transactional publication and final durability flush remain enabled. No OS security or filesystem protections were disabled.
+Same-build N=1: 3549 trace events, 0 drops; W = 280.868 ms. This is one controls-primed diagnostic; it does not replace production N=5. Stage intervals overlap and must not be summed as a critical path.
 
-Four focused stream/integrity/restore-capability/checkpoint tests passed for the refill/descriptor change; the automatic publisher transaction test passed after the 2 MiB change. These are separate from the earlier completed model workload sweep.
+- candidate scan: 19.532 ms.
+- diagnostic reader open: 2.206 ms.
+- raw read control: 283.417 ms.
+- hash-only control: 240.410 ms.
+- chosen reader open: 2.279 ms.
+- native prepare: 160.444 ms.
+- native commit: 2.434 ms.
+- full restore: 258.709 ms.
+- reader cleanup, unregister and free: 2.087 ms.
 
-## Separated stage control (same build, N=1)
+## Remaining limitations
 
-The trace has 3,564 events and zero drops. Raw-only phase: 282.093 ms; read+hash phase: 260.759 ms; full restore phase: 278.760 ms; candidate discovery: 18.331 ms; cleanup: 2.516 ms. Diagnostic operation time was 298.253 ms excluding its preceding controls. The inclusive log time also contains controls and is not comparable to production wall time.
+The CPU 3.2 GB component previously measured 2.765 GB/s save / 3.053 GB/s restore. Smaller CPU rows and the original 95% matrix remain below target; they are not relabeled as passes. Another drive type is unavailable. No hardware/PCIe cause is proven. The owner authorized release at approximately 90% based on the 90.40% prior cohort, while the final measured cohort was 89.38% and below the technical 90% threshold.
 
-Full restore interval unions: read **264.143 ms**, hash **259.121 ms**, consumer copy **101.671 ms**. These overlap and must not be added. Copy includes CPU checkpoint copies and synchronous tensor-set callbacks; it is not isolated PCIe DMA time. The diagnostic reopens/primes input and does not substitute for production N=5 or establish a hardware ceiling.
-
-## Earlier component evidence and exclusions
-
-The CPU-only 3.2 GB fixture used 2 MiB leaves and three-run medians: save 2,765.10 MB/s (97.09% of its matched raw maximum), restore 3,053.32 MB/s (95.55%). This one large component row does not qualify the full all-size integrated runtime.
-
-Earlier integrated observations remain in the full JSON: historical N=1 restore 1,410.86 MB/s; ad602 diagnostic N=5 median 2,137.62; 2a74 debug N=5 2,219.90; 2a74 production N=5 1,943.99. Diagnostic controls reopen/prime input, so their bars are separate from production. The exploratory 1.83 GB/s N=1 is excluded from all N=5 statistics. The rejected 78e294 runtime attempt is preserved as an unqualified failure, not a model failure or throughput bar.
-
-## Remaining Part 2 criteria
-
-Current restore is below 95%, the all-size save/restore matrix remains unpassed, and the small-file <=2 ms overhead criterion is not established. Another drive type is unavailable. There is no owner waiver, no Phase 5 deferral, no hardware-ceiling claim, and no Phase 3 or release transition. Raw XML, per-run requests, stage events, resource logs, archive evidence and all build hashes remain preserved locally; public JSON contains only summarized measurements and provenance.
+A bounded metadata read-ahead experiment (`a7694f908`) completed four restores but failed on the fifth native storage read. It was reverted; its results are excluded from accepted throughput. The release includes the prior verified behavior. Exact failed traces, metrics, logs, archive evidence and module hashes are preserved locally.

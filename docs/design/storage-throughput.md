@@ -1,6 +1,6 @@
 # Phase 2 storage pipeline: implementation and acceptance
 
-Status: the owner accepted 90% throughput on 2026-12-11 and authorized publication after an error-free build. This changes the integrated-restore median acceptance target; it does not establish a strict 95% all-size pass or a hardware ceiling. Final release-binary qualification remains required.
+Status: the owner accepted roughly 90% throughput on 2026-12-11 and authorized publication after an error-free build. The final build completed all five restart restores and the separated-stage control without native errors. Its exact median is 2,860.50 MB/s against 3,200.42 MB/s raw (89.379%); the prior same-runtime-code cohort reached 90.403%. Neither the strict 90% numeric target nor the original 95% all-size gate is relabeled as passed. This is an owner-authorized release, with exact results and limitations retained.
 
 ## Phase 2 measurements
 
@@ -18,7 +18,7 @@ A 2 ms small-file fixed-overhead allowance remains illustrative and unverified; 
 2. Integrate adaptive overlapped I/O with one process-wide workspace account. Compare buffered and unbuffered transfers; use measured settings, handle aligned tails, and preserve normal I/O priority.
 3. Pipeline export, parallel chunk integrity, writes and verification. Durably flush before atomic publication. Integrate reads, integrity checks and device copies without publishing incomplete restored state.
 4. Measure the same volume independently, with matching file sizes and access settings. Report raw and end-to-end runtime rates at approximately 0.1, 1 and 3 GB, stage timings, sustained behavior, memory bounds and integrity results. Each save and restore must reach 95% of its matched raw ceiling. Device-copy limits are reported separately.
-5. Expose selected settings, volume profile, recent transfers and limiting stages on status; publish the measured table and PNG/SVG charts. Publication remains blocked by the Phase 2 evidence requirements; the strict all-size, all-sample 95% gate is unpassed. The isolated host-registration capability probe passed; one integrated restore registered the 48 MiB ring successfully. Repeated throughput and attribution work remains in Phase 2.
+5. Expose selected settings, volume profile, recent transfers and limiting stages on status; publish the measured table and PNG/SVG charts. The owner authorizes this release at roughly 90%; the strict all-size, all-sample 95% gate is unpassed. All five final restores registered the 48 MiB ring successfully. Remaining throughput work stays tracked in Phase 2.
 
 ## Invariants
 
