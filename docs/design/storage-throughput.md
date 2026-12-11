@@ -1,16 +1,16 @@
 # Phase 2 storage pipeline: implementation and acceptance
 
-Status: Phase 2 owner-accepted for closure with a small-payload percentage waiver. The strict 95% all-size, all-sample technical gate remains unpassed; no all-18 pass is claimed. This administrative acceptance does not establish a measured fixed-overhead allowance.
+Status: the owner accepted 90% throughput on 2026-12-11 and authorized publication after an error-free build. This changes the integrated-restore median acceptance target; it does not establish a strict 95% all-size pass or a hardware ceiling. Final release-binary qualification remains required.
 
-## Phase 2 measured closure record
+## Phase 2 measurements
 
 The CPU native 3.2 GB state-I/O diagnostic measured a 2,765.10 MB/s save median and 3,053.32 MB/s restore median across three runs. Compared with the matched raw maxima (2,848.00 MB/s save; 3,195.58 MB/s restore), those medians are 97.1% and 95.5%. Raw maxima are used here as the conservative denominator; the complete matched raw sample set remains in the evidence source.
 
 A historical integrated GPU rolling-state pair measured 2,599.06 MB/s save and 1,410.86 MB/s restore for a 769 MB state. It is one integrated-runtime pair without a matched raw matrix. It does not establish a PCIe ceiling or attribute a bottleneck to PCIe.
 
-The isolated 8 MiB `hipHostRegisterPortable` capability probe passed initialization, registration, synchronization, unregistration and buffer release. The 48 MiB runtime pinned path remains in integration and has no speed qualification yet.
+The isolated 8 MiB `hipHostRegisterPortable` capability probe passed. Repeated integrated restores now register the full 48 MiB staging ring successfully. The `8a7112b16` production cohort completed five SSD restores with zero repeated payload bytes: median 2,879.22 MB/s, minimum 2,749.30 MB/s, with the operation timer including reader destruction, HIP unregistration and ring release. Its matched-size raw median was 3,184.87 MB/s: 90.4%, below the 95% target. The raw XML report was recovered after a report-writing error; its unrecorded pre-run file identity and exit-code fields remain unavailable. This is not a hardware-ceiling claim.
 
-The owner accepted a small-payload percentage waiver to close Phase 2. A 2 ms fixed-overhead allowance is illustrative and unverified; no receipt proves a fixed 2 ms overhead. This waiver does not turn the strict all-size, all-sample 95% gate into a measured pass. The CPU storage diagnostic is not loaded-model inference. See the [Phase 2 throughput summary](../../benchmarks/rx6800xt/phase2-storage-throughput-summary-2026-12-11.md), [data and provenance](../../benchmarks/rx6800xt/phase2-storage-throughput-summary-2026-12-11.json), [PNG](../../benchmarks/rx6800xt/phase2-storage-throughput-summary-2026-12-11.png), and [SVG](../../benchmarks/rx6800xt/phase2-storage-throughput-summary-2026-12-11.svg).
+A 2 ms small-file fixed-overhead allowance remains illustrative and unverified; it has not replaced the current gate. The CPU storage diagnostic is not loaded-model inference. See the [Phase 2 throughput summary](../../benchmarks/rx6800xt/phase2-storage-throughput-summary-2026-12-11.md), [data and provenance](../../benchmarks/rx6800xt/phase2-storage-throughput-summary-2026-12-11.json), [PNG](../../benchmarks/rx6800xt/phase2-storage-throughput-summary-2026-12-11.png), and [SVG](../../benchmarks/rx6800xt/phase2-storage-throughput-summary-2026-12-11.svg).
 
 ## Ordered gates
 
@@ -43,4 +43,4 @@ Independent measurements use the pinned, Microsoft-signed DiskSpd executable aga
 
 Available inventory identifies D: as an NVMe SSD. No second SSD interface type is currently available on the authorized test volume; that conditional coverage remains explicitly unavailable. Short trials cannot establish that an SSD never exhausts its write cache or thermally throttles. Report actual burst/sustained intervals and unavailable temperature data.
 
-The earlier 38-model/447-request baseline and ROCm 7.x comparisons remain unchanged. Phase 2 evidence identifies its own source, binaries and configuration. The owner requires Phase 2 evidence before publication; the original all-size 95% gate remains open. The new single-observation restore completed in 419.8 ms (1.83 GB/s); raw/hash controls ran first. See the [measured report](../../benchmarks/rx6800xt/phase2-storage-throughput-summary-2026-12-11.md).
+The earlier 38-model/447-request baseline and ROCm 7.x comparisons remain unchanged. Phase 2 evidence identifies its own source, binaries and configuration. The earlier 419.8 ms (1.83 GB/s) observation had raw/hash controls before it and is retained as historical evidence, not the current production rate. The owner requires the complete Phase 2 evidence before publication; the all-size 95% gate remains open. See the [measured report](../../benchmarks/rx6800xt/phase2-storage-throughput-summary-2026-12-11.md).
