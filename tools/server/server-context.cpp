@@ -65,7 +65,7 @@ extern "C" {
 constexpr int HTTP_POLLING_SECONDS = 1;
 
 namespace {
-constexpr size_t restore_trace_event_limit=8192;
+constexpr size_t restore_trace_event_limit=16384;
 struct restore_trace_event {uint32_t mode=0,stage=0;uint64_t index=0,offset=0,bytes=0,start_ns=0,end_ns=0;};
 static uint64_t restore_trace_now_ns() noexcept {
     return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -5133,11 +5133,17 @@ private:
 
     size_t load_slot_checkpoints_stream(const std::shared_ptr<llama_storage::stream_reader> & source,
             size_t offset, size_t bytes, server_prompt & prompt,
-            std::vector<llama_storage::workspace_ticket> & reservations) const {
+            std::vector<llama_storage::workspace_ticket> & reservations,
+            server_checkpoint_storage::manifest * authenticated_metadata=nullptr) const {
         if (!bytes) return 0;
         try {
             if(!source)throw std::runtime_error("authenticated checkpoint source unavailable");
-            auto state=server_checkpoint_storage::scan(*source,offset,bytes,size_t(prompt.n_tokens()),prompt.tokens.pos_next());
+            // A retained candidate still owns the exact deny-write/delete DATA
+            // handle used to authenticate these descriptors. Reuse its bounded
+            // metadata instead of performing a second sparse payload scan.
+            auto state=authenticated_metadata?std::move(*authenticated_metadata):
+                server_checkpoint_storage::scan(*source,offset,bytes,size_t(prompt.n_tokens()),prompt.tokens.pos_next());
+            if(state.frame_offset!=offset || state.frame_bytes!=bytes)throw std::runtime_error("authenticated checkpoint metadata extent changed");
             auto prepared=server_checkpoint_storage::materialize(*source,state,size_t(std::max(0,params_base.n_ctx_checkpoints)),
                 server_checkpoint_storage::resident_admit);
             reservations.push_back(std::move(state.workspace));
@@ -5539,7 +5545,7 @@ private:
             struct token_workspace { llama_storage::workspace_ticket packed,decoded; };
             struct retained_candidate {
                 bool valid=false;size_t keep=0;std::string kind;llama_storage::workspace_ticket metadata_workspace;
-                auto_ssd_restore_layout layout;
+                auto_ssd_restore_layout layout;server_checkpoint_storage::manifest checkpoints;
                 token_workspace workspace;server_tokens decoded;llama_tokens packed;
             } retained;
             auto discard_retained=[&](){if(retained.valid){auto &old=auto_ssd_caches.at(retained.kind);old.storage_reader.reset();old.legacy_reader_pin.reset();retained=retained_candidate{};}};
@@ -5597,6 +5603,7 @@ private:
                 candidate c;c.kind=kind;c.tokens=count;c.hash=m.at("prefix_sha256").get<std::string>();token_workspace token_reservation;server_tokens decoded;llama_tokens packed;
                 if(!read_tokens(cache,packed,decoded,token_reservation) || decoded.size()!=count)continue;
                 const size_t lcp=std::min(decoded.get_common_prefix(task.tokens),task.tokens.size()-1);
+                server_checkpoint_storage::manifest checkpoint_metadata;
                 if(!dense){
                     size_t state_bytes=0,npacked=0;
                     using restore_ptr=std::unique_ptr<llama_state_seq_restore_plan,decltype(&llama_state_seq_restore_plan_free)>;
@@ -5612,7 +5619,6 @@ private:
                         if(!state_plan){miss_reason="native recurrent snapshot validation failed";continue;}
                     }
                     if(npacked!=packed.size() || !decoded.validate(ctx_tgt)){miss_reason="native recurrent snapshot validation failed";continue;}
-                    server_checkpoint_storage::manifest checkpoint_metadata;
                     if(cache.framed_state){
                         checkpoint_metadata=server_checkpoint_storage::scan(*cache.storage_reader,state_bytes,layout.checkpoints,
                             decoded.size(),decoded.pos_next());
@@ -5647,7 +5653,7 @@ private:
                     if(metadata_workspace){
                     discard_retained();retained.valid=true;retained.keep=c.keep;retained.kind=kind;
                     retained.layout=auto_ssd_read_layout(cache,verified);retained.metadata_workspace=std::move(metadata_workspace);
-                    retained.workspace=std::move(token_reservation);
+                    retained.workspace=std::move(token_reservation);retained.checkpoints=std::move(checkpoint_metadata);
                     retained.decoded=std::move(decoded);retained.packed=std::move(packed);release.preserve=true;
                     }
                 }
@@ -5672,10 +5678,12 @@ private:
                 if(!reuse_retained && (!candidate.checked || cache.framed_state) && !cache.cached_metadata(metadata,reason,"",!private_epoch,
                         restore_diagnostics?&diagnostic_trace_options:nullptr)){miss_reason=reason;continue;}
                 token_workspace token_reservation;server_tokens restored;llama_tokens packed;
+                server_checkpoint_storage::manifest selected_checkpoint_metadata;
                 if(reuse_retained){const auto &l=retained.layout;selected_metadata_workspace=std::move(retained.metadata_workspace);
                     metadata={{"frames",{{"target_bytes",l.target},{"checkpoint_bytes",l.checkpoints},{"draft_bytes",l.draft},
                         {"spec_bytes",l.spec},{"has_spec",l.has_spec}}}};token_reservation=std::move(retained.workspace);
-                    restored=std::move(retained.decoded);packed=std::move(retained.packed);retained.valid=false;}
+                    restored=std::move(retained.decoded);packed=std::move(retained.packed);
+                    selected_checkpoint_metadata=std::move(retained.checkpoints);retained.valid=false;}
                 else if(!read_tokens(cache,packed,restored,token_reservation))continue;
                 if(restored.size()!=candidate.tokens || restored.get_common_prefix(task.tokens)<candidate.keep || candidate.keep>=task.tokens.size())continue;
                 const bool exact_recurrent_prefix=!dense && server_auto_ssd::exact_prefix(task.tokens.size(),restored.size(),restored.get_common_prefix(task.tokens));
@@ -5721,7 +5729,8 @@ private:
                 std::vector<llama_storage::workspace_ticket> checkpoint_workspace;
                 server_prompt restored_prompt;restored_prompt.tokens=std::move(restored);
                 const size_t restored_checkpoint_bytes=cache.framed_state?
-                    load_slot_checkpoints_stream(cache.storage_reader,nread,size_t(layout.checkpoints),restored_prompt,checkpoint_workspace):
+                    load_slot_checkpoints_stream(cache.storage_reader,nread,size_t(layout.checkpoints),restored_prompt,checkpoint_workspace,
+                        reuse_retained && !restore_diagnostics?&selected_checkpoint_metadata:nullptr):
                     load_slot_checkpoints_storage_legacy(cache.state.u8string(),nread,restored_prompt,checkpoint_workspace);
                 if(cache.framed_state && restored_checkpoint_bytes!=layout.checkpoints)throw std::runtime_error("authenticated checkpoint component failed validation");
                 if(candidate.recurrent_checkpoint){

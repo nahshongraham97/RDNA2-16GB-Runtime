@@ -11,7 +11,7 @@ static unsigned checks=0;
 #define CHECK(x) do {++checks;if(!(x)){std::fprintf(stderr,"line %d: %s\n",__LINE__,#x);throw std::runtime_error("checkpoint resident test failed");}} while(0)
 struct generated_reader {
     struct piece {uint64_t offset,bytes;std::vector<uint8_t> metadata;uint8_t fill;void *first_destination=nullptr;};
-    std::vector<piece> pieces;uint64_t length=0,payload_read=0;
+    std::vector<piece> pieces;uint64_t length=0,payload_read=0,metadata_read=0;
     template<class T> void word(T value){piece p{length,sizeof(T),std::vector<uint8_t>(sizeof(T)),0};std::memcpy(p.metadata.data(),&value,sizeof(T));pieces.push_back(std::move(p));length+=sizeof(T);}
     void payload(uint64_t bytes,uint8_t value){pieces.push_back({length,bytes,{},value});length+=bytes;}
     uint64_t logical_size() const{return length;}
@@ -20,13 +20,13 @@ struct generated_reader {
         while(bytes){const auto it=std::find_if(pieces.begin(),pieces.end(),[&](const piece&p){return at>=p.offset && at-p.offset<p.bytes;});
             CHECK(it!=pieces.end());const size_t count=size_t(std::min<uint64_t>(bytes,it->bytes-(at-it->offset)));
             if(it->metadata.empty()){if(at==it->offset && !it->first_destination)it->first_destination=dst;std::memset(dst,it->fill,count);payload_read+=count;}
-            else std::memcpy(dst,it->metadata.data()+size_t(at-it->offset),count);
+            else {std::memcpy(dst,it->metadata.data()+size_t(at-it->offset),count);metadata_read+=count;}
             at+=count;dst+=count;bytes-=count;
         }
     }
 };
-static generated_reader fixture(uint64_t payload_bytes=104ull*1024*1024){
-    generated_reader r;r.word(ck::magic);r.word(ck::version);r.word(uint32_t(2));
+static generated_reader fixture(uint64_t payload_bytes=104ull*1024*1024,uint64_t prefix_bytes=0){
+    generated_reader r;if(prefix_bytes)r.payload(prefix_bytes,0xee);r.word(ck::magic);r.word(ck::version);r.word(uint32_t(2));
     for(int i=0;i<2;++i){r.word(int64_t(64*(i+1)));r.word(llama_pos(0));r.word(llama_pos(64*(i+1)-1));
         r.word(payload_bytes);r.payload(payload_bytes,i?0xa5:0x3c);r.word(uint64_t(0));r.word(uint64_t(0));}
     return r;
@@ -53,6 +53,28 @@ struct generated_visitor_reader : generated_reader {
 int main(){
     try{
         auto &pool=llama_storage::shared_workspace();const auto baseline=pool.snapshot().reserved_bytes;
+        {
+            // A ranked descriptor manifest can move to the winner and then
+            // materialize without rescanning its nonzero-offset envelope.
+            auto reader=fixture(4096,37);const uint64_t offset=37,bytes=reader.logical_size()-offset;
+            auto scanned=ck::scan(reader,offset,bytes,512,512);
+            const uint64_t metadata_read=reader.metadata_read,checkpoint_workspace=scanned.workspace.bytes();
+            const uint64_t reserved=pool.snapshot().reserved_bytes;
+            CHECK(metadata_read>0 && checkpoint_workspace>0 && reader.payload_read==0);
+            auto selected=std::move(scanned);
+            CHECK(selected.frame_offset==offset && selected.frame_bytes==bytes);
+            CHECK(!scanned.workspace && selected.workspace.bytes()==checkpoint_workspace);
+            auto prepared=ck::materialize(reader,selected,32,ck::resident_admit);
+            CHECK(reader.metadata_read==metadata_read); // no second descriptor scan
+            CHECK(reader.payload_read==selected.payload_bytes && prepared.size()==selected.entries.size());
+            CHECK(pool.snapshot().reserved_bytes==reserved);
+            std::vector<llama_storage::workspace_ticket> retained;
+            retained.push_back(std::move(selected.workspace));
+            CHECK(!selected.workspace && retained.front().bytes()==checkpoint_workspace);
+            CHECK(pool.snapshot().reserved_bytes==reserved);
+            retained.clear();
+        }
+        CHECK(pool.snapshot().reserved_bytes==baseline);
         {
             // Exhaust nearly the entire transfer budget WITHOUT allocating it.
             // Descriptor scratch fits; >192MiB final checkpoint state must still

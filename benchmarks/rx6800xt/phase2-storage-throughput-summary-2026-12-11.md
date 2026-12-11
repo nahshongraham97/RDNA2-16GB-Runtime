@@ -41,6 +41,10 @@ All cohorts restored 769,048,576 physical bytes with successful 48 MiB staging p
 
 Production reported 155 prefetch-no-slot events and zero demanded slot-wait events per restore, with 72,785,920 reread bytes per restore. These counters describe different conditions; they do not prove ring starvation. Instrumented traces ran raw-read and hash-only controls before restore and may have primed data. OS cache was uncontrolled. No disk-cold, PCIe ceiling, bottleneck, or pinning-causality claim is made.
 
+## Rejected 78e294 runtime candidate
+
+The candidate is rejected as a runtime regression, not a model failure. Preferred rolling KV preparation failed, setup restored 32,037 tokens, and a second rolling restore reached 32,044; the request then produced no SSE delta for about 180 seconds. The incomplete HTTP 200 request was stopped by root-owned PID 8800. CPU unit checks passed 3/3. This run has no throughput result and is excluded from the chart and qualification data; investigation of the small view-reclaim source change continues.
+
 ## Phase 2 status
 
 Phase 2 remains open and release is on hold until the required throughput gate is resolved. An earlier small-payload waiver decision has been superseded. No sustained SLC/thermal result or loaded-model inference rate is claimed.

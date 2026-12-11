@@ -27,7 +27,7 @@ struct manifest {
     // logical publication to cover final list/shared-object metadata too.
     llama_storage::workspace_ticket workspace;
     std::vector<descriptor> entries;
-    uint64_t frame_bytes=0,payload_bytes=0;
+    uint64_t frame_offset=0,frame_bytes=0,payload_bytes=0;
 };
 inline void require(bool ok,const char *message){if(!ok)throw std::runtime_error(message);}
 inline bool resident_admit(uint64_t incoming) noexcept {
@@ -56,7 +56,7 @@ template<class Reader>
 manifest scan(Reader &reader,uint64_t offset,uint64_t bytes,size_t prompt_tokens,llama_pos prompt_end,
         llama_storage_abort_callback abort=nullptr,void *abort_data=nullptr,bool exact_extent=true) {
     require(offset<=reader.logical_size() && bytes<=reader.logical_size()-offset,"checkpoint range exceeds authenticated generation");
-    manifest result;result.frame_bytes=bytes;if(!bytes)return result;
+    manifest result;result.frame_offset=offset;result.frame_bytes=bytes;if(!bytes)return result;
     const uint64_t end=offset+bytes;uint64_t cursor=offset;
     auto read=[&](auto &value){check_abort(abort,abort_data);require(sizeof(value)<=end-cursor,"truncated checkpoint descriptor");reader.read_at(cursor,&value,sizeof(value));cursor+=sizeof(value);};
     uint32_t found_magic=0,found_version=0,count=0;read(found_magic);read(found_version);read(count);

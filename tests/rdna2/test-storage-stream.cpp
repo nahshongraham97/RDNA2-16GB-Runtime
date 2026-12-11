@@ -326,6 +326,25 @@ int main(int argc,char**argv){try{
         CHECK(m.prefetch_view_reclaimed_slots==3 && m.io_job_callbacks==9);
         CHECK(!m.io_pending_requests && !m.io_submitting_requests);
     }
+    {
+        stream_options probe;probe.cache_root=root.u8string();probe.maximum_logical_bytes=bytes;
+        auto reader=stream_reader::open(path.u8string(),result,probe);
+        // Finishing a sequential leaf refills the vacated slot without another
+        // caller visit, but a partial leaf must remain resident for continuation.
+        uint64_t delivered=0;
+        reader->visit_verified_sequential(0,result.chunk_bytes/2,0,bytes,[&](uint64_t at,const unsigned char *data,size_t n){
+            CHECK(at==delivered && data[0]==pattern(at) && data[n-1]==pattern(at+n-1));delivered+=n;});
+        reader->visit_verified_sequential(delivered,result.chunk_bytes/2,0,bytes,[&](uint64_t at,const unsigned char *data,size_t n){
+            CHECK(at==delivered && data[0]==pattern(at) && data[n-1]==pattern(at+n-1));delivered+=n;});
+        // The seventh leaf is queued before any demand for it, rather than by
+        // the read_at below; partial continuation did not reread leaf zero.
+        CHECK(reader->metrics().prefetch_scheduled_leaves==6);
+        unsigned char header[13];reader->read_at(6*result.chunk_bytes,header,sizeof(header));
+        for(size_t i=0;i<sizeof(header);++i)CHECK(header[i]==pattern(6*result.chunk_bytes+i));
+        reader->cancel_and_drain();const auto m=reader->metrics();
+        CHECK(delivered==result.chunk_bytes && m.io_job_callbacks==7 && m.read_reread_bytes==0);
+        CHECK(!m.io_pending_requests && !m.io_submitting_requests);
+    }
     stream_options o;o.cache_root=root.u8string();o.maximum_logical_bytes=bytes;
 #ifdef _WIN32
     // Two opens of the same immutable generation must report actual buffered

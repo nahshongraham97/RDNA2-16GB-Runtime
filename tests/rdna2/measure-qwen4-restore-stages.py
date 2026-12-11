@@ -12,6 +12,7 @@ import socket
 import stat
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -174,6 +175,75 @@ def request_ready(url, headers, payload, out, ordinal, timeout):
     if caught is not None:
         result['error_type'] = type(caught).__name__
     return result
+
+
+class NativeRestoreFailureWatch:
+    markers = (b'E state_seq_prepare_stream', b'state payload read failed:')
+
+    def __init__(self, session):
+        self.session = session
+        self.path = session['process_dir'] / 'server.stderr.log'
+        self.start_offset = self.path.stat().st_size
+        self.stop_event = threading.Event()
+        self.failure = None
+        self.thread = threading.Thread(target=self._watch, daemon=True)
+
+    def start(self):
+        self.thread.start()
+
+    def _watch(self):
+        cursor = self.start_offset
+        overlap = b''
+        while not self.stop_event.wait(0.1):
+            try:
+                with self.path.open('rb') as stream:
+                    stream.seek(cursor)
+                    data = stream.read(8192)
+            except OSError:
+                continue
+            if not data:
+                continue
+            combined = overlap + data
+            base_offset = cursor - len(overlap)
+            cursor += len(data)
+            for marker in self.markers:
+                at = combined.find(marker)
+                if at < 0:
+                    continue
+                lo = max(0, at - 512)
+                hi = min(len(combined), at + len(marker) + 1536)
+                failure = {
+                    'match': marker.decode('ascii'),
+                    'stderr_path': str(self.path),
+                    'match_offset': base_offset + at,
+                    'context_bytes': min(2048, hi - lo),
+                    'context': combined[lo:hi][:2048].decode('utf-8', 'replace'),
+                    'child_pid': self.session['child'].pid,
+                    'child_create_time': self.session['created'],
+                    'child_executable': self.session['server_path'],
+                    'termination_requested': False,
+                    'ownership_verified': False,
+                }
+                try:
+                    import psutil
+                    process = psutil.Process(self.session['child'].pid)
+                    owned = (abs(process.create_time() - self.session['created']) < 0.01 and
+                             str(Path(process.exe()).resolve()).lower() == self.session['server_path'].lower())
+                    failure['ownership_verified'] = owned
+                    if owned and self.session['child'].poll() is None:
+                        self.session['child'].terminate()
+                        failure['termination_requested'] = True
+                except Exception as exc:
+                    failure['ownership_check_error'] = type(exc).__name__
+                self.failure = failure
+                dump(self.session['process_dir'] / 'native-restore-failure.private.json', failure)
+                return
+            overlap = combined[-128:]
+
+    def close(self):
+        self.stop_event.set()
+        self.thread.join(timeout=2)
+        return self.failure
 
 
 def archive_blobs(archive):
@@ -462,7 +532,8 @@ def launch(args, argv, base_env, ordinal):
         if guard.violation:
             raise RuntimeError('Memory guard stopped Qwen4 during load')
     return {'child': child, 'guard': guard, 'created': created, 'process_dir': process_dir,
-            'trace_dir': trace_dir, 'url': url, 'modules': modules}
+            'trace_dir': trace_dir, 'url': url, 'modules': modules,
+            'server_path': str(args.server.resolve()).lower()}
 
 
 def latest_restore(status):
@@ -513,9 +584,14 @@ def do_request(args, session, payload, ordinal, cid, phase, erase=True):
     old_trace_names = ({p.name for p in session['trace_dir'].glob('restore-diagnostics-*.json')}
                        if session['trace_dir'] is not None else set())
     request_start_ns = time.perf_counter_ns()
-    stats = request_ready(url, {'Content-Type': 'application/json',
-                                'X-Llama-Conversation-Id': cid, 'X-Llama-Branch-Id': 'main'},
-                          payload, session['process_dir'], ordinal, args.request_timeout)
+    failure_watch = NativeRestoreFailureWatch(session)
+    failure_watch.start()
+    try:
+        stats = request_ready(url, {'Content-Type': 'application/json',
+                                    'X-Llama-Conversation-Id': cid, 'X-Llama-Branch-Id': 'main'},
+                              payload, session['process_dir'], ordinal, args.request_timeout)
+    finally:
+        native_restore_failure = failure_watch.close()
     props_status, props = get_json(url + '/props')
     dump(session['process_dir'] / f'storage-status-{ordinal:02d}.private.json', props)
     _, after_slots = get_json(url + '/slots')
@@ -538,6 +614,7 @@ def do_request(args, session, payload, ordinal, cid, phase, erase=True):
         'client_wall_seconds': stats['wall_seconds'], 'request_sha256': stats['request_sha256'],
         'http_status': stats['http_status'], 'done': stats['done'], 'ready_text_verified': stats['ready_text_verified'],
         'tool_delta_count': stats['tool_delta_count'], 'server_timings': timing,
+        'native_restore_failure': native_restore_failure,
         'cache_source': cache_source, 'cache_n': cache_n,
         'restore_confirmed_by_ssd_status': restored,
         'restore_path': restore.get('metrics', {}).get('restore_path') if restore else None,
@@ -586,9 +663,9 @@ def main():
                         help='Disable stage instrumentation to measure the production retained-reader path')
     parser.add_argument('--execute', action='store_true')
     args = parser.parse_args()
-    control_probe = args.control_probe and args.repeats == 1 and args.resume_seed and not args.diagnostics_off
+    control_probe = args.control_probe and args.repeats == 1 and (args.resume_seed or args.restart_only)
     if args.control_probe and not control_probe:
-        raise ValueError('A control probe requires --resume-seed --repeats 1 with diagnostics enabled')
+        raise ValueError('--control-probe requires --repeats 1 and either --resume-seed or --restart-only')
     if not control_probe and (args.repeats < 5 or args.repeats > 10):
         raise ValueError('Use five to ten bounded restore repeats')
     if not 1 <= args.ready_timeout <= 300 or not 60 <= args.request_timeout <= 1200:
@@ -633,7 +710,9 @@ def main():
         archive_seed_tree = archive_blobs(output / 'archive')
         record['archive_before_seed'] = archive_seed_tree
     if control_probe:
-        record['scope'] = 'One instrumented separated-stage probe of a validated seed; not an N>=5 throughput qualification.'
+        record['scope'] = ('One bounded separated-stage control probe; not an N>=5 throughput qualification.'
+                           if not args.diagnostics_off else
+                           'One bounded production-no-diagnostics control probe; not an N>=5 throughput qualification.')
         record['not_N5_qualification'] = True
     try:
         trace_snapshot_identity = None

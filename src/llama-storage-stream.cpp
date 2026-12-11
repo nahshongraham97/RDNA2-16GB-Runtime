@@ -824,7 +824,26 @@ struct stream_reader::impl {
         while(!target->ready){check();const auto wait_start=steady::now();changed.wait_for(lock,std::chrono::milliseconds(10));measured.verified_leaf_wait_ms+=std::chrono::duration<double,std::milli>(steady::now()-wait_start).count();++measured.verified_leaf_wait_events;}
         ++target->users;return *target;
     }
-    void release(slot&s)noexcept{{std::lock_guard<std::mutex>lock(mutex);if(s.users)--s.users;}changed.notify_all();}
+    void release(slot&s,uint64_t last_prefetch_leaf=0,bool consumed_end=false)noexcept{
+        {std::lock_guard<std::mutex>lock(mutex);if(s.users)--s.users;
+            // Refill after a complete sequential leaf is consumed, before the
+            // caller parses/allocates its next payload. Partial-leaf/scalar
+            // consumers must retain their current leaf and remain demand-only.
+            if(consumed_end && !closing && !failed){
+                const uint64_t consumed=s.index;
+                for(uint64_t future=consumed+1;future<expected.leaf_count && future<=last_prefetch_leaf && future<=consumed+count;++future){
+                    if(std::any_of(slots.begin(),slots.end(),[&](const slot&v){return v.busy && v.index==future;}))continue;
+                    auto available=std::find_if(slots.begin(),slots.end(),[&](const slot&v){return (!v.busy && !v.users) ||
+                        (v.ready && v.io_done && !v.hashing && !v.users && v.index<=consumed);});
+                    if(available!=slots.end()){
+                        try{schedule(*available,future);++measured.prefetch_scheduled_leaves;}
+                        catch(...){failed=true;}
+                    }
+                    break; // At most one bounded tail refill per completed leaf.
+                }
+            }
+        }changed.notify_all();
+    }
     void prime(uint64_t view_begin,uint64_t view_end){
         require(view_begin<=view_end && view_end<=expected.logical_bytes,"storage initial hint exceeds its logical view");
         std::lock_guard<std::mutex>lock(mutex);check();
@@ -868,7 +887,7 @@ struct stream_reader::impl {
             (sequential_view_end==expected.logical_bytes && sequential_view_end%expected.chunk_bytes!=0);
         const uint64_t last_prefetch_leaf=eligible_view_leaves?std::max(last_requested_leaf,eligible_view_leaves-1):last_requested_leaf;
         while(bytes){const auto index=offset/expected.chunk_bytes;auto&s=get(index,bulk_lookahead?last_prefetch_leaf:index);const size_t within=size_t(offset-index*expected.chunk_bytes),n=size_t(std::min<uint64_t>(bytes,s.logical-within));
-            try{const auto start=steady::now();consumer(offset,s.job.data+within,n);const auto end=steady::now();consumer_ms+=std::chrono::duration<double,std::milli>(end-start).count();if(options.trace_sink)options.trace_sink(options.trace_data,storage_trace_copy,s.index,offset,n,monotonic_ns(start),monotonic_ns(end));}catch(...){release(s);throw;}release(s);offset+=n;bytes-=n;}check();
+            try{const auto start=steady::now();consumer(offset,s.job.data+within,n);const auto end=steady::now();consumer_ms+=std::chrono::duration<double,std::milli>(end-start).count();if(options.trace_sink)options.trace_sink(options.trace_data,storage_trace_copy,s.index,offset,n,monotonic_ns(start),monotonic_ns(end));}catch(...){release(s);throw;}release(s,last_prefetch_leaf,bulk_lookahead && within+n==s.logical);offset+=n;bytes-=n;}check();
     }
     stream_metrics metrics(){stream_metrics result;{std::lock_guard<std::mutex>lock(mutex);result=measured;}result.logical_bytes=expected.logical_bytes;result.physical_bytes=expected.physical_bytes;
         result.read_bytes+=io->bytes();result.read_io_ms=io->duration_ms();result.total_ms=ms(begin);result.copy_ms=consumer_ms;
