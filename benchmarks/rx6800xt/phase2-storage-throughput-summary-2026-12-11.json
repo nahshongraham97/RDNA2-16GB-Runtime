@@ -1,8 +1,8 @@
 {
   "schema": 1,
   "title": "Phase 2 SSD throughput summary",
-  "captured_utc": "2026-12-11",
-  "scope": "Measured CPU native 3.2 GB state I/O against independent matched raw finite-transfer samples; separate historical integrated GPU pair and five pinned GPU restores with a current same-content-root raw baseline.",
+  "captured_utc": "2026-12-11T08:11:36.538488+00:00",
+  "scope": "CPU component plus separately identified integrated GPU restore cohorts; each recent production cohort uses only its own same-size/profile/volume raw denominator.",
   "phase2_administrative_status": "OPEN: the strict 95% throughput gate remains unresolved; release is on hold.",
   "strict_95_percent_matrix_status": "NOT PASSED: the full all-size, all-sample 95% gate is not established; no all-18 pass is claimed. Phase 2 remains open and release is on hold.",
   "cpu_native_large_state": {
@@ -196,62 +196,116 @@
       "role": "rejected_78e294_candidate_incomplete_run_record",
       "path": "qwen4-view-reclaim-20261211T015358/restore-stage-result.private.json",
       "sha256": "0b58ca5bee7dd275218523206fbff1ecaa917a810646bf9261c4b16ce9b39eb9"
+    },
+    {
+      "role": "production_n5_2d469b505",
+      "path": "qwen4-restore-error-probe-20261211T020820/restore-stage-resume-20261211T072718Z-15492.private.json",
+      "sha256": "54cc98977a92150226254f68b47fb08f401abd409206ec13e48c3d77b77dcd8d"
+    },
+    {
+      "role": "matched_raw_n5_2d469b505",
+      "path": "exact-2d-profile2-diskspd-20261211T073627Z/results.json",
+      "sha256": "94437d96a8489b38fc518be0bbc8828c749affd6480bd97fb92e005390ea8203"
+    },
+    {
+      "role": "production_n5_2a13bb73c",
+      "path": "qwen4-restore-refill-20261211T074100/restore-stage-result.private.json",
+      "sha256": "4c21c3b89f4725b0ca332e6ca2a288dc33a9562d5e20c0100aac44b1aa90428b"
+    },
+    {
+      "role": "matched_raw_n5_2a13bb73c",
+      "path": "exact-refill-profile2-diskspd-20261211T074902Z/results.json",
+      "sha256": "48100853e063920eb53b6ac0db9ed490e58132e3208315d7814c37f480a83344"
+    },
+    {
+      "role": "production_n5_473a869e6",
+      "path": "qwen4-restore-sparse-leaf-20261211T074900/restore-stage-result.private.json",
+      "sha256": "74182f18dd1088854d89a6ac4dffef2747e28c3a0a1696c60c675f5c32e8c43f"
+    },
+    {
+      "role": "matched_raw_n5_473a869e6",
+      "path": "exact-sparse-leaf-profile2-diskspd-20261211T075603Z/results.json",
+      "sha256": "3a1ceff82250856ea78212a0f7843436fd923e130bcb410e112e4e992bcb915b"
     }
   ],
   "limitations": [
-    "The CPU diagnostic is not model inference or a loaded-model throughput claim.",
-    "Only the 3.2 GB CPU native median is summarized here; a full 18-row 95% acceptance pass is not claimed.",
-    "No measured result establishes PCIe as the cause or ceiling.",
-    "No sustained thermal or SSD write-cache exhaustion qualification is made.",
-    "The reported CPU 3.2 GB run used diagnostic 2 MiB integrity chunks; it does not measure the production 8 MiB default.",
-    "The exact-size DiskSpd baseline is read-only and finite-duration; it is not a write/save comparator and does not qualify disk-cold performance.",
-    "The 769 MB DiskSpd and integrated GPU observations share file size and snapshot, but differ in workload; no single-pass restore ratio is claimed.",
-    "The 48 MiB pinned runtime path has one verified integrated-GPU restore observation; no repeated median or controlled A/B causal qualification is claimed.",
-    "The restore trace ran raw-read and hash-only controls before the full restore; those controls may prime file data or metadata.",
-    "The historical integrated GPU save/restore result is one pair; the separate pinned restore campaign has five repeats. Neither proves a PCIe link ceiling or bottleneck.",
-    "Five pinned restores used the same snapshot Merkle root but different file paths; OS disk cache was uncontrolled and the pre-restore read/hash controls may warm data or metadata.",
-    "All five restores reported zero demanded slot-wait events; this alone does not prove ring starvation or identify the source of remaining delay.",
-    "The retained production diagnostics-off N5 cohort reported 155 prefetch-no-slot events and zero demanded slot waits per restore, with 72,785,920 reread bytes. These counters do not prove ring starvation or a causal performance mechanism."
+    "All-size/all-sample 95% save/restore matrix has NOT passed.",
+    "Current GPU restore median is 90.224% of matched raw; Part 2 remains open and no waiver is authorized.",
+    "Small-file <=2 ms overhead is unestablished.",
+    "Only available Gen3 NVMe volumes tested; another drive type is unavailable.",
+    "Raw measurements use later same-content file generations after rolling replacement; allocations and uncontrolled conditions differ.",
+    "N=1 stage controls precede the diagnostic restore and may prime input; no disk-cold claim.",
+    "Changed files/profiles/binaries prevent assigning all absolute-rate differences to one change.",
+    "No PCIe or physical hardware ceiling is established."
   ],
   "evidence_root": "D:\\Codex\\work\\RDNA2-16GB-Runtime\\evidence\\phase1-20261210\\phase2-verification",
   "binary_and_source_pins": {
-    "native_cpu_binary_sha256": "cce7023d64b2a6e65897e9556f5f1d7be714cb3ac3a3cb0420466a6cd68f72a7",
-    "native_launch_source_head": "34bdeb59290068f062639eb2a0ef8ccaa72d633c",
-    "native_launch_source_sha256": {
-      "tests/rdna2/storage-native-state-throughput.cpp": "e243ab337140403a7e6cf01b6405d0340af9925a1b9a62700eda659ae92fd788",
-      "src/llama-io-storage.h": "6e26c6bcca748d97618873f80415fc6da6c9a314fee44d006790a16cde2df317",
-      "src/llama-storage-stream.cpp": "eb32f274631c1e1205f37427f0a22160cfdf8abb74acf3a0714d990b3acf24c6",
-      "src/llama-storage-stream.h": "9d2cdd793516f62e978ab8450206d428d7a502c40172a42ed4b58a04f8aa6ead",
-      "src/llama-storage-integrity.cpp": "b1d069e6943e1b237bfdb8e5783c3f228d285da1f0bd4e444aff73f1fda119bb",
-      "src/llama-storage.cpp": "d9eb304cffd564a73d56a394465dee3ae925ea12ab6ed4a30767bce3bd537877",
-      "src/llama-kv-cache.cpp": "7db75dcce923ed37cf330fc4e053a25eba9963dc69b26f5a77f02e6bb66cee0e",
-      "src/llama-kv-cells.h": "a420b493529cb41905ec5bf7be5ce4f809a2dabace618da55113aa27ad472791",
-      "src/llama-memory-restore.h": "436e621d320b0e3b9654a12480ac57b086fc1f0abbe4a3cac2c48bb20414dbfc",
-      "src/llama-memory-export.h": "3dc8d4c5a6b0cec7ebc789c0d3a4117b523408f6d2642b9a01a8605f67cf1718"
-    },
-    "native_source_provenance_note": "Launch-time source only; a separately pinned compile receipt is required to bind source to this executable.",
-    "raw_measurement_binary_sha256": "b46e832de7b8c9fd22f64da428049504194d6eb853ab927c2965369e7cbe627f",
-    "raw_measurement_source_sha256": "b3ecf94fe74774b4deab0413036e4d676dfe5997204f31270d93c1b5fcfa5dc4"
+    "compiled_source_commit": "473a869e6fe81c10b3bef4bb198fb5d0fc3c69b8",
+    "embedded_build_number": 14420,
+    "native_artifacts": [
+      {
+        "name": "llama-server.exe",
+        "bytes": 9728,
+        "sha256": "6279b58b9090bb76db56ad21b577e33a02935e24f4f92d2c448355233952a0dd"
+      },
+      {
+        "name": "llama-server-impl.dll",
+        "bytes": 11166208,
+        "sha256": "f0e0fb78eb3ab654ac1c6a085bf9b0107d079e4b1fbdcc584f112c407385793a"
+      },
+      {
+        "name": "llama-cli.exe",
+        "bytes": 9728,
+        "sha256": "3b7f4daa6cbf2d0e82b3ea58bcd0c19ab6fd930e8d2c3b6f480e90ecce68ddca"
+      },
+      {
+        "name": "llama-cli-impl.dll",
+        "bytes": 1316864,
+        "sha256": "18f5e98f9697735725abeb4d2cc4f9b8ef8cbbb25e0c8a426d19533d0a27295e"
+      },
+      {
+        "name": "llama-common.dll",
+        "bytes": 6754304,
+        "sha256": "4cfe5da6dbea383c947dd7515aea604df28dfdca3101b776b719fb62285f1b45"
+      },
+      {
+        "name": "llama.dll",
+        "bytes": 6113280,
+        "sha256": "576a426a73f6411a71224cfd61d470117008635ba6101ae980617eb7dff1ee2e"
+      },
+      {
+        "name": "mtmd.dll",
+        "bytes": 3129344,
+        "sha256": "d35c0afeca8e2666e2066674d2f67c565520c28aa67a2653622bfe9ea1b00435"
+      },
+      {
+        "name": "ggml.dll",
+        "bytes": 79872,
+        "sha256": "8e536e587646067e16f3191ed1846d4694f0ecf319deb9ba362fc08581f7a72e"
+      },
+      {
+        "name": "ggml-base.dll",
+        "bytes": 924160,
+        "sha256": "8341c6d92b5b4e3c70d23d2191ac9e18d2232c4a38f8befc25686340c82ec50d"
+      },
+      {
+        "name": "ggml-cpu.dll",
+        "bytes": 2008576,
+        "sha256": "d97147ce4ecd627d68e669fd5a6f4040ecc33d8124983ec89e392f0ce6efc507"
+      },
+      {
+        "name": "ggml-hip.dll",
+        "bytes": 105215488,
+        "sha256": "9ad95fc85d7c6796fedec11eb7e689c1fe35494cab09b9aa797603259de130d0"
+      }
+    ],
+    "scope": "Current production source473a; earlier cohort pins retained separately."
   },
   "repository_snapshot_at_summary": {
-    "branch": "release/qwen4-rdna2-v0.2.3",
-    "head": "34bdeb59290068f062639eb2a0ef8ccaa72d633c",
-    "describe": "b13133-1277-g34bdeb592-dirty",
-    "working_tree_dirty": true,
-    "note": "Local repository state only; no remote release was published or claimed."
+    "compiled_source_commit": "473a869e6fe81c10b3bef4bb198fb5d0fc3c69b8",
+    "note": "Documentation commit follows native compilation; current source is its ancestor."
   },
-  "pinned_memory_status": {
-    "capability_probe": "passed",
-    "probe_bytes": 8388608,
-    "flags": "hipHostRegisterPortable",
-    "init_code": 0,
-    "register_code": 0,
-    "synchronize_code": 0,
-    "unregister_code": 0,
-    "virtual_free_succeeded": true,
-    "runtime_48MiB_integration": "Five successful 48 MiB pinned restore samples; no pin-off matched control or causal pinning-speedup claim.",
-    "probe_scope": "isolated bounded direct HIP API capability probe; no model, preset, launcher or environment policy change"
-  },
+  "pinned_memory_status": "48 MiB storage registration succeeded on all recent production restores; 192 MiB shared transfer/parser workspace remains enforced.",
   "exploratory_single_pinned_restore_excluded_from_n5": {
     "physical_bytes": 769048576,
     "sample_count": 1,
@@ -492,5 +546,1113 @@
     "throughput_sample_recorded": false,
     "included_in_throughput_chart": false,
     "handling": "Excluded from all throughput cohorts and bars; retain as a runtime progress/failure finding only."
+  },
+  "recent_production_cohorts": [
+    {
+      "source_commit_prefix": "2d469b505",
+      "diagnostics_enabled": false,
+      "n": 5,
+      "all_ready_and_ssd": true,
+      "cached_tokens_each": [
+        32044,
+        32044,
+        32044,
+        32044,
+        32044
+      ],
+      "physical_bytes": 769048576,
+      "read_block_bytes": 262144,
+      "read_queue_depth": 8,
+      "restore_MBps": [
+        1983.223801308484,
+        2085.9118330724978,
+        2213.2613929715403,
+        2016.927948554539,
+        2104.232485217948
+      ],
+      "restore_median_MBps": 2085.9118330724978,
+      "restore_min_MBps": 1983.223801308484,
+      "restore_max_MBps": 2213.2613929715403,
+      "operation_ms": [
+        387.777,
+        368.687,
+        347.473,
+        381.297,
+        365.477
+      ],
+      "operation_median_ms": 368.687,
+      "matched_raw_MBps": [
+        2707.92139269103,
+        2718.5206613333335,
+        2718.8701866666665,
+        2715.6370773333333,
+        2718.3458986666665
+      ],
+      "matched_raw_median_MBps": 2718.3458986666665,
+      "median_vs_own_raw_ratio": 0.7673459930524757,
+      "strict_95_passed": false,
+      "extra_read_bytes_each": [
+        86851584,
+        86851584,
+        86851584,
+        86851584,
+        86851584
+      ],
+      "io_empty_ms_each": [
+        63.619100000000024,
+        62.80990000000003,
+        64.64630000000004,
+        62.54540000000002,
+        63.701500000000046
+      ],
+      "slot_wait_events_each": [
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "prefetch_refusals_each": [
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "staging_pinned_bytes_each": [
+        50331648,
+        50331648,
+        50331648,
+        50331648,
+        50331648
+      ],
+      "source_receipt": "qwen4-restore-error-probe-20261211T020820/restore-stage-resume-20261211T072718Z-15492.private.json",
+      "source_receipt_sha256": "54cc98977a92150226254f68b47fb08f401abd409206ec13e48c3d77b77dcd8d",
+      "raw_receipt": "exact-2d-profile2-diskspd-20261211T073627Z/results.json",
+      "raw_receipt_sha256": "94437d96a8489b38fc518be0bbc8828c749affd6480bd97fb92e005390ea8203",
+      "raw_scope": "Five 3-second steady unbuffered DiskSpd reads on the exact-size current-generation file; raw denominator only, not restore timing or disk-cold.",
+      "raw_file_identity": {
+        "process106_trace_path": "d:\\codex\\work\\rdna2-16gb-runtime\\evidence\\phase1-20261210\\phase2-verification\\qwen4-restore-error-probe-20261211t020820\\localappdata\\llama.cpp\\auto-ssd-cache\\data\\models\\f40b34255df8c5dea234cfaf610cae17e74c7c65a37ff8173d6e5175bdb7d957\\auto-v4-3e4393055fa1ea8954ff909ae0411ca7b5a530ab2a217ea91f85acc8fba24537-594cc9aa7cfac4eae13ef6e8504656ac8d40ddea9c125c71dc8fb5e967992f15-d4c2719608d6ae7f.bin",
+        "process106_trace_path_exists_at_run": false,
+        "raw_target_path": "D:\\Codex\\work\\RDNA2-16GB-Runtime\\evidence\\phase1-20261210\\phase2-verification\\qwen4-restore-error-probe-20261211T020820\\LocalAppData\\llama.cpp\\auto-ssd-cache\\data\\models\\f40b34255df8c5dea234cfaf610cae17e74c7c65a37ff8173d6e5175bdb7d957\\auto-v4-3e4393055fa1ea8954ff909ae0411ca7b5a530ab2a217ea91f85acc8fba24537-594cc9aa7cfac4eae13ef6e8504656ac8d40ddea9c125c71dc8fb5e967992f15-e5208775e8357484.bin",
+        "raw_target_is_different_physical_generation": true,
+        "merkle_root": "594cc9aa7cfac4eae13ef6e8504656ac8d40ddea9c125c71dc8fb5e967992f15",
+        "logical_bytes": 769040192,
+        "physical_bytes": 769048576,
+        "file_identity_before": {
+          "device": 14603700867321592585,
+          "file_id": 1407374883909755,
+          "bytes": 769048576,
+          "mtime_ns": 1796974194038600400
+        },
+        "file_identity_after": {
+          "device": 14603700867321592585,
+          "file_id": 1407374883909755,
+          "bytes": 769048576,
+          "mtime_ns": 1796974194038600400
+        },
+        "unchanged_during_test": true,
+        "content_sha256_not_read": true
+      },
+      "compiled_source_commit": "2d469b505bacc3238b029083ca8a57a262a31085",
+      "server_sha256": "23b2cee2bf4360d5c80c464207b552e70945a894df87ce15b8a3904e13233b28",
+      "request_sha256": "392544b504823f70c780e1d038a5b520737e09774a388e1b23df7ac697e121ef"
+    },
+    {
+      "source_commit_prefix": "2a13bb73c",
+      "diagnostics_enabled": false,
+      "n": 5,
+      "all_ready_and_ssd": true,
+      "cached_tokens_each": [
+        32044,
+        32044,
+        32044,
+        32044,
+        32044
+      ],
+      "physical_bytes": 769048576,
+      "read_block_bytes": 262144,
+      "read_queue_depth": 8,
+      "restore_MBps": [
+        2410.6292191183106,
+        2414.0570736193818,
+        2395.5063761922265,
+        2410.803025695844,
+        2400.830953466156
+      ],
+      "restore_median_MBps": 2410.6292191183106,
+      "restore_min_MBps": 2395.5063761922265,
+      "restore_max_MBps": 2414.0570736193818,
+      "operation_ms": [
+        319.024,
+        318.571,
+        321.038,
+        319.001,
+        320.326
+      ],
+      "operation_median_ms": 319.024,
+      "matched_raw_MBps": [
+        3172.377855149502,
+        3202.511351495017,
+        3207.856128,
+        3208.904704,
+        3226.8178773333334
+      ],
+      "matched_raw_median_MBps": 3207.856128,
+      "median_vs_own_raw_ratio": 0.7514767255541676,
+      "strict_95_passed": false,
+      "extra_read_bytes_each": [
+        47620096,
+        47620096,
+        47620096,
+        47620096,
+        47620096
+      ],
+      "io_empty_ms_each": [
+        49.96850000000003,
+        50.54220000000002,
+        51.245000000000026,
+        50.53010000000002,
+        51.849600000000024
+      ],
+      "slot_wait_events_each": [
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "prefetch_refusals_each": [
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "staging_pinned_bytes_each": [
+        50331648,
+        50331648,
+        50331648,
+        50331648,
+        50331648
+      ],
+      "source_receipt": "qwen4-restore-refill-20261211T074100/restore-stage-result.private.json",
+      "source_receipt_sha256": "4c21c3b89f4725b0ca332e6ca2a288dc33a9562d5e20c0100aac44b1aa90428b",
+      "raw_receipt": "exact-refill-profile2-diskspd-20261211T074902Z/results.json",
+      "raw_receipt_sha256": "48100853e063920eb53b6ac0db9ed490e58132e3208315d7814c37f480a83344",
+      "raw_scope": "Five 3-second steady unbuffered DiskSpd reads on the exact-size current-generation file; raw denominator only, not restore timing or disk-cold.",
+      "raw_file_identity": {
+        "process106_trace_path": "d:\\codex\\work\\rdna2-16gb-runtime\\evidence\\phase1-20261210\\phase2-verification\\qwen4-restore-refill-20261211t074100\\localappdata\\llama.cpp\\auto-ssd-cache\\data\\models\\f40b34255df8c5dea234cfaf610cae17e74c7c65a37ff8173d6e5175bdb7d957\\auto-v4-3b90e84bf80309f5d320d80b66818889739d26837a4161577bbfd2124485183a-594cc9aa7cfac4eae13ef6e8504656ac8d40ddea9c125c71dc8fb5e967992f15-e95c9f4421150d75.bin",
+        "process106_trace_path_exists_at_run": false,
+        "raw_target_path": "D:\\Codex\\work\\RDNA2-16GB-Runtime\\evidence\\phase1-20261210\\phase2-verification\\qwen4-restore-refill-20261211T074100\\LocalAppData\\llama.cpp\\auto-ssd-cache\\data\\models\\f40b34255df8c5dea234cfaf610cae17e74c7c65a37ff8173d6e5175bdb7d957\\auto-v4-3b90e84bf80309f5d320d80b66818889739d26837a4161577bbfd2124485183a-594cc9aa7cfac4eae13ef6e8504656ac8d40ddea9c125c71dc8fb5e967992f15-11b3f97891b25671.bin",
+        "raw_target_is_different_physical_generation": true,
+        "merkle_root": "594cc9aa7cfac4eae13ef6e8504656ac8d40ddea9c125c71dc8fb5e967992f15",
+        "logical_bytes": 769040192,
+        "physical_bytes": 769048576,
+        "file_identity_before": {
+          "device": 14603700867321592585,
+          "file_id": 1125899907200133,
+          "bytes": 769048576,
+          "mtime_ns": 1796975057969728700
+        },
+        "file_identity_after": {
+          "device": 14603700867321592585,
+          "file_id": 1125899907200133,
+          "bytes": 769048576,
+          "mtime_ns": 1796975057969728700
+        },
+        "unchanged_during_test": true,
+        "content_sha256_not_read": true
+      },
+      "compiled_source_commit": "2a13bb73cca8742ee9ac78186247fa004a7cad1c",
+      "server_sha256": "4df3bc42cfe39fb2666046932c106c046e76b47293730e3dcf113e4c6337b405",
+      "request_sha256": "392544b504823f70c780e1d038a5b520737e09774a388e1b23df7ac697e121ef"
+    },
+    {
+      "source_commit_prefix": "473a869e6",
+      "diagnostics_enabled": false,
+      "n": 5,
+      "all_ready_and_ssd": true,
+      "cached_tokens_each": [
+        32044,
+        32044,
+        32044,
+        32044,
+        32044
+      ],
+      "physical_bytes": 769056768,
+      "read_block_bytes": 1048576,
+      "read_queue_depth": 8,
+      "restore_MBps": [
+        2889.007809888017,
+        2886.925587384053,
+        2877.624911133229,
+        2818.9060519534787,
+        2892.7568608570054
+      ],
+      "restore_median_MBps": 2886.925587384053,
+      "restore_min_MBps": 2818.9060519534787,
+      "restore_max_MBps": 2892.7568608570054,
+      "operation_ms": [
+        266.201,
+        266.393,
+        267.254,
+        272.821,
+        265.856
+      ],
+      "operation_median_ms": 266.393,
+      "matched_raw_MBps": [
+        3176.035678405316,
+        3199.724438538206,
+        3190.1177173333335,
+        3208.781905647841,
+        3205.496832
+      ],
+      "matched_raw_median_MBps": 3199.724438538206,
+      "median_vs_own_raw_ratio": 0.9022419407787956,
+      "strict_95_passed": false,
+      "extra_read_bytes_each": [
+        11968512,
+        11968512,
+        11968512,
+        11968512,
+        11968512
+      ],
+      "io_empty_ms_each": [
+        13.34929999999997,
+        13.532499999999969,
+        13.586699999999967,
+        14.019299999999966,
+        13.11129999999997
+      ],
+      "slot_wait_events_each": [
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "prefetch_refusals_each": [
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "staging_pinned_bytes_each": [
+        50331648,
+        50331648,
+        50331648,
+        50331648,
+        50331648
+      ],
+      "source_receipt": "qwen4-restore-sparse-leaf-20261211T074900/restore-stage-result.private.json",
+      "source_receipt_sha256": "74182f18dd1088854d89a6ac4dffef2747e28c3a0a1696c60c675f5c32e8c43f",
+      "raw_receipt": "exact-sparse-leaf-profile2-diskspd-20261211T075603Z/results.json",
+      "raw_receipt_sha256": "3a1ceff82250856ea78212a0f7843436fd923e130bcb410e112e4e992bcb915b",
+      "raw_scope": "Five 3-second steady unbuffered DiskSpd reads on the exact-size current-generation file; raw denominator only, not restore timing or disk-cold.",
+      "raw_file_identity": {
+        "process106_trace_path": "d:\\codex\\work\\rdna2-16gb-runtime\\evidence\\phase1-20261210\\phase2-verification\\qwen4-restore-sparse-leaf-20261211t074900\\localappdata\\llama.cpp\\auto-ssd-cache\\data\\models\\f40b34255df8c5dea234cfaf610cae17e74c7c65a37ff8173d6e5175bdb7d957\\auto-v4-51be31c1c5f53a19fb4c4ba09dc368640846bd249022692d967e0db7e6823dd0-9d58c8aa9154c03142c0a7b7df3ad8525d28bc68ec00aaf2ae836f0c230551db-b21d3e764353400e.bin",
+        "process106_trace_path_exists_at_run": false,
+        "raw_target_path": "D:\\Codex\\work\\RDNA2-16GB-Runtime\\evidence\\phase1-20261210\\phase2-verification\\qwen4-restore-sparse-leaf-20261211T074900\\LocalAppData\\llama.cpp\\auto-ssd-cache\\data\\models\\f40b34255df8c5dea234cfaf610cae17e74c7c65a37ff8173d6e5175bdb7d957\\auto-v4-51be31c1c5f53a19fb4c4ba09dc368640846bd249022692d967e0db7e6823dd0-9d58c8aa9154c03142c0a7b7df3ad8525d28bc68ec00aaf2ae836f0c230551db-574531f178fa281c.bin",
+        "raw_target_is_different_physical_generation": true,
+        "merkle_root": "9d58c8aa9154c03142c0a7b7df3ad8525d28bc68ec00aaf2ae836f0c230551db",
+        "logical_bytes": 769040192,
+        "physical_bytes": 769056768,
+        "file_identity_before": {
+          "device": 14603700867321592585,
+          "file_id": 1125899907200587,
+          "bytes": 769056768,
+          "mtime_ns": 1796975730690837200
+        },
+        "file_identity_after": {
+          "device": 14603700867321592585,
+          "file_id": 1125899907200587,
+          "bytes": 769056768,
+          "mtime_ns": 1796975730690837200
+        },
+        "unchanged_during_test": true,
+        "content_sha256_not_read": true
+      },
+      "compiled_source_commit": "473a869e6fe81c10b3bef4bb198fb5d0fc3c69b8",
+      "server_sha256": "6279b58b9090bb76db56ad21b577e33a02935e24f4f92d2c448355233952a0dd",
+      "request_sha256": "392544b504823f70c780e1d038a5b520737e09774a388e1b23df7ac697e121ef"
+    }
+  ],
+  "current_native_build": {
+    "schema": 1,
+    "source_commit": "473a869e6fe81c10b3bef4bb198fb5d0fc3c69b8",
+    "source_worktree_dirty": false,
+    "embedded_build_number": 14420,
+    "embedded_build_identifier": "473a869e6",
+    "embedded_build_dirty": false,
+    "automatic_snapshot_integrity_chunk_bytes": 2097152,
+    "qualification": "five production SSD restores and one separated-stage control passed; 95% throughput gate NOT passed",
+    "captured_utc": "2026-12-11T07:50:10.338829+00:00",
+    "artifacts": [
+      {
+        "name": "llama-server.exe",
+        "bytes": 9728,
+        "sha256": "6279b58b9090bb76db56ad21b577e33a02935e24f4f92d2c448355233952a0dd"
+      },
+      {
+        "name": "llama-server-impl.dll",
+        "bytes": 11166208,
+        "sha256": "f0e0fb78eb3ab654ac1c6a085bf9b0107d079e4b1fbdcc584f112c407385793a"
+      },
+      {
+        "name": "llama-cli.exe",
+        "bytes": 9728,
+        "sha256": "3b7f4daa6cbf2d0e82b3ea58bcd0c19ab6fd930e8d2c3b6f480e90ecce68ddca"
+      },
+      {
+        "name": "llama-cli-impl.dll",
+        "bytes": 1316864,
+        "sha256": "18f5e98f9697735725abeb4d2cc4f9b8ef8cbbb25e0c8a426d19533d0a27295e"
+      },
+      {
+        "name": "llama-common.dll",
+        "bytes": 6754304,
+        "sha256": "4cfe5da6dbea383c947dd7515aea604df28dfdca3101b776b719fb62285f1b45"
+      },
+      {
+        "name": "llama.dll",
+        "bytes": 6113280,
+        "sha256": "576a426a73f6411a71224cfd61d470117008635ba6101ae980617eb7dff1ee2e"
+      },
+      {
+        "name": "mtmd.dll",
+        "bytes": 3129344,
+        "sha256": "d35c0afeca8e2666e2066674d2f67c565520c28aa67a2653622bfe9ea1b00435"
+      },
+      {
+        "name": "ggml.dll",
+        "bytes": 79872,
+        "sha256": "8e536e587646067e16f3191ed1846d4694f0ecf319deb9ba362fc08581f7a72e"
+      },
+      {
+        "name": "ggml-base.dll",
+        "bytes": 924160,
+        "sha256": "8341c6d92b5b4e3c70d23d2191ac9e18d2232c4a38f8befc25686340c82ec50d"
+      },
+      {
+        "name": "ggml-cpu.dll",
+        "bytes": 2008576,
+        "sha256": "d97147ce4ecd627d68e669fd5a6f4040ecc33d8124983ec89e392f0ce6efc507"
+      },
+      {
+        "name": "ggml-hip.dll",
+        "bytes": 105215488,
+        "sha256": "9ad95fc85d7c6796fedec11eb7e689c1fe35494cab09b9aa797603259de130d0"
+      }
+    ],
+    "native_version": "1.1.1",
+    "production_restore": {
+      "repeats": 5,
+      "passed": 5,
+      "median_MB_per_second": 2886.925587384053,
+      "minimum_MB_per_second": 2818.9060519534787,
+      "median_ms": 266.393,
+      "snapshot_physical_bytes": 769056768,
+      "matched_raw_median_MB_per_second": 3199.724438538206,
+      "matched_raw_fraction": 0.9022419407787956,
+      "strict_storage_gate_passed": false
+    },
+    "focused_tests": {
+      "refill_metadata_passed": 4,
+      "auto_ssd_publisher_passed": 1
+    },
+    "embedded_build_commit": "473a869e6fe81c10b3bef4bb198fb5d0fc3c69b8"
+  },
+  "current_gpu_production": {
+    "source_commit_prefix": "473a869e6",
+    "diagnostics_enabled": false,
+    "n": 5,
+    "all_ready_and_ssd": true,
+    "cached_tokens_each": [
+      32044,
+      32044,
+      32044,
+      32044,
+      32044
+    ],
+    "physical_bytes": 769056768,
+    "read_block_bytes": 1048576,
+    "read_queue_depth": 8,
+    "restore_MBps": [
+      2889.007809888017,
+      2886.925587384053,
+      2877.624911133229,
+      2818.9060519534787,
+      2892.7568608570054
+    ],
+    "restore_median_MBps": 2886.925587384053,
+    "restore_min_MBps": 2818.9060519534787,
+    "restore_max_MBps": 2892.7568608570054,
+    "operation_ms": [
+      266.201,
+      266.393,
+      267.254,
+      272.821,
+      265.856
+    ],
+    "operation_median_ms": 266.393,
+    "matched_raw_MBps": [
+      3176.035678405316,
+      3199.724438538206,
+      3190.1177173333335,
+      3208.781905647841,
+      3205.496832
+    ],
+    "matched_raw_median_MBps": 3199.724438538206,
+    "median_vs_own_raw_ratio": 0.9022419407787956,
+    "strict_95_passed": false,
+    "extra_read_bytes_each": [
+      11968512,
+      11968512,
+      11968512,
+      11968512,
+      11968512
+    ],
+    "io_empty_ms_each": [
+      13.34929999999997,
+      13.532499999999969,
+      13.586699999999967,
+      14.019299999999966,
+      13.11129999999997
+    ],
+    "slot_wait_events_each": [
+      0,
+      0,
+      0,
+      0,
+      0
+    ],
+    "prefetch_refusals_each": [
+      0,
+      0,
+      0,
+      0,
+      0
+    ],
+    "staging_pinned_bytes_each": [
+      50331648,
+      50331648,
+      50331648,
+      50331648,
+      50331648
+    ],
+    "source_receipt": "qwen4-restore-sparse-leaf-20261211T074900/restore-stage-result.private.json",
+    "source_receipt_sha256": "74182f18dd1088854d89a6ac4dffef2747e28c3a0a1696c60c675f5c32e8c43f",
+    "raw_receipt": "exact-sparse-leaf-profile2-diskspd-20261211T075603Z/results.json",
+    "raw_receipt_sha256": "3a1ceff82250856ea78212a0f7843436fd923e130bcb410e112e4e992bcb915b",
+    "raw_scope": "Five 3-second steady unbuffered DiskSpd reads on the exact-size current-generation file; raw denominator only, not restore timing or disk-cold.",
+    "raw_file_identity": {
+      "process106_trace_path": "d:\\codex\\work\\rdna2-16gb-runtime\\evidence\\phase1-20261210\\phase2-verification\\qwen4-restore-sparse-leaf-20261211t074900\\localappdata\\llama.cpp\\auto-ssd-cache\\data\\models\\f40b34255df8c5dea234cfaf610cae17e74c7c65a37ff8173d6e5175bdb7d957\\auto-v4-51be31c1c5f53a19fb4c4ba09dc368640846bd249022692d967e0db7e6823dd0-9d58c8aa9154c03142c0a7b7df3ad8525d28bc68ec00aaf2ae836f0c230551db-b21d3e764353400e.bin",
+      "process106_trace_path_exists_at_run": false,
+      "raw_target_path": "D:\\Codex\\work\\RDNA2-16GB-Runtime\\evidence\\phase1-20261210\\phase2-verification\\qwen4-restore-sparse-leaf-20261211T074900\\LocalAppData\\llama.cpp\\auto-ssd-cache\\data\\models\\f40b34255df8c5dea234cfaf610cae17e74c7c65a37ff8173d6e5175bdb7d957\\auto-v4-51be31c1c5f53a19fb4c4ba09dc368640846bd249022692d967e0db7e6823dd0-9d58c8aa9154c03142c0a7b7df3ad8525d28bc68ec00aaf2ae836f0c230551db-574531f178fa281c.bin",
+      "raw_target_is_different_physical_generation": true,
+      "merkle_root": "9d58c8aa9154c03142c0a7b7df3ad8525d28bc68ec00aaf2ae836f0c230551db",
+      "logical_bytes": 769040192,
+      "physical_bytes": 769056768,
+      "file_identity_before": {
+        "device": 14603700867321592585,
+        "file_id": 1125899907200587,
+        "bytes": 769056768,
+        "mtime_ns": 1796975730690837200
+      },
+      "file_identity_after": {
+        "device": 14603700867321592585,
+        "file_id": 1125899907200587,
+        "bytes": 769056768,
+        "mtime_ns": 1796975730690837200
+      },
+      "unchanged_during_test": true,
+      "content_sha256_not_read": true
+    },
+    "compiled_source_commit": "473a869e6fe81c10b3bef4bb198fb5d0fc3c69b8",
+    "server_sha256": "6279b58b9090bb76db56ad21b577e33a02935e24f4f92d2c448355233952a0dd",
+    "request_sha256": "392544b504823f70c780e1d038a5b520737e09774a388e1b23df7ac697e121ef"
+  },
+  "current_single_stage_control": {
+    "n": 1,
+    "source_commit": "473a869e6fe81c10b3bef4bb198fb5d0fc3c69b8",
+    "server_sha256": "6279b58b9090bb76db56ad21b577e33a02935e24f4f92d2c448355233952a0dd",
+    "operation_ms": 298.25300000000004,
+    "phases": [
+      {
+        "elapsed_ms": 18.331,
+        "end_ns": 58182946441700,
+        "name": "candidate_scan",
+        "start_ns": 58182928110700
+      },
+      {
+        "elapsed_ms": 2.0671,
+        "end_ns": 58182949118100,
+        "name": "diagnostic_reader_open",
+        "start_ns": 58182947051000
+      },
+      {
+        "elapsed_ms": 282.0926,
+        "end_ns": 58183231213300,
+        "name": "raw_read_control",
+        "start_ns": 58182949120700
+      },
+      {
+        "elapsed_ms": 260.7586,
+        "end_ns": 58183491973500,
+        "name": "hash_only_control",
+        "start_ns": 58183231214900
+      },
+      {
+        "elapsed_ms": 1.954,
+        "end_ns": 58183495617500,
+        "name": "chosen_reader_open",
+        "start_ns": 58183493663500
+      },
+      {
+        "elapsed_ms": 171.6958,
+        "end_ns": 58183667317200,
+        "name": "native_prepare",
+        "start_ns": 58183495621400
+      },
+      {
+        "elapsed_ms": 2.321,
+        "end_ns": 58183772401800,
+        "name": "native_commit",
+        "start_ns": 58183770080800
+      },
+      {
+        "elapsed_ms": 278.7599,
+        "end_ns": 58183772423400,
+        "name": "full_restore",
+        "start_ns": 58183493663500
+      },
+      {
+        "elapsed_ms": 2.5157,
+        "end_ns": 58183774941600,
+        "name": "reader_cleanup_unregister_and_free",
+        "start_ns": 58183772425900
+      }
+    ],
+    "modes": {
+      "raw_read": {
+        "ran": true,
+        "metrics": {
+          "authentication_tail_definition": "reader wall gap from final payload completion-packet processing to final leaf authentication; null while unavailable, not CPU or a worker sum",
+          "authentication_tail_ms": null,
+          "copy_ms": 0.0,
+          "flush_ms": 0.0,
+          "hash_cpu_ms": null,
+          "hash_leaf_work_definition": "sum of active leaf-hashing wall intervals across overlapping workers; not CPU or critical-path time",
+          "hash_leaf_work_wall_sum_ms": 0.0,
+          "hash_wait_ms": 0.0,
+          "io_block_bytes": 1048576,
+          "io_mode": 1,
+          "io_queue_depth": 8,
+          "largest_observed_stage": "read_io",
+          "logical_MB_per_second": 2734.9505280774765,
+          "logical_bytes": 769040192,
+          "metadata_buffered_attempted": false,
+          "metadata_buffered_read_bytes": 0,
+          "metadata_buffered_reopen_error": 0,
+          "metadata_buffered_succeeded": false,
+          "metadata_io_mode": 0,
+          "normal_io_priority_error": 0,
+          "normal_io_priority_scope": "per-file SET result; underlying driver honor is not independently proven",
+          "normal_io_priority_set_succeeded": true,
+          "physical_MB_per_second": 2735.00947758418,
+          "physical_bytes": 769056768,
+          "profile": {
+            "alignment_bytes": 4096,
+            "filesystem": "NTFS",
+            "logical_sector_bytes": 512,
+            "physical_sector_bytes": 4096,
+            "read": {
+              "block_bytes": 1048576,
+              "calibration_bytes_per_second": 3096227069.7228065,
+              "mode": 1,
+              "queue_depth": 8
+            },
+            "revision": 2,
+            "status": 1,
+            "volume_id": "\\\\?\\Volume{8f8b378f-e7f7-42c4-9394-7696b77fd2ef}\\:2865003273",
+            "write": {
+              "block_bytes": 4194304,
+              "calibration_bytes_per_second": 2854408819.8514714,
+              "mode": 1,
+              "queue_depth": 4
+            }
+          },
+          "read_at_calls": 0,
+          "read_bytes": 769056768,
+          "read_io_ms": 280.8864,
+          "read_reread_bytes": 0,
+          "read_unique_bytes": 0,
+          "setup_frame_io_ms": 0.0,
+          "setup_ms": 0.0,
+          "setup_open_validate_ms": 0.0,
+          "setup_path_pin_ms": 0.0,
+          "setup_phase_definition": "coarse disjoint constructor wall intervals; minor geometry/bookkeeping is outside these subintervals",
+          "setup_pool_metadata_ms": 0.0,
+          "setup_profile_lookup_ms": 0.0,
+          "setup_queue_create_ms": 0.0,
+          "setup_table_verify_ms": 0.0,
+          "setup_worker_start_ms": 0.0,
+          "stage_intervals_overlap": true,
+          "staging_pin_attempted": false,
+          "staging_pin_fallback": false,
+          "staging_pin_ms": 0.0,
+          "staging_pin_succeeded": false,
+          "staging_pinned_bytes": 0,
+          "total_ms": 281.1898,
+          "trace": {
+            "async_accepted_requests": 734,
+            "cancel_during_submit": 0,
+            "chunk_to_submit_max_ms": 1.1455,
+            "chunk_to_submit_mean_ms": 0.38150217983651197,
+            "completion_packets": 734,
+            "error_mutex_acquisitions": 0,
+            "error_mutex_wait_max_ms": 0.0,
+            "error_mutex_wait_ms": 0.0,
+            "guard_checks": 14,
+            "guard_query_ms": 0.42569999999999997,
+            "hash_backpressure_events": 0,
+            "hash_backpressure_wait_ms": 0.0,
+            "hash_completion_max_ms": 0.0,
+            "hash_completion_mean_ms": 0.0,
+            "io_completion_wait_ms": 265.0573000000004,
+            "io_empty_ms": 0.0,
+            "io_queue_holes_ms": 280.8849999999995,
+            "io_ready_holes_ms": 275.2422,
+            "io_relock_wait_ms": 0.019399999999999938,
+            "io_requests": 734,
+            "io_submit_api_ms": 13.67099999999999,
+            "job_callbacks": 734,
+            "mean_outstanding": 6.919616613691483,
+            "mean_outstanding_scope": "software requests in flight; not physical device queue depth",
+            "metadata_footer_write_bytes": 0,
+            "metadata_table_write_bytes": 0,
+            "metadata_write_count": 0,
+            "peak_outstanding": 8,
+            "peak_submitting": 1,
+            "pending_requests": 0,
+            "post_accept_cancelled": 0,
+            "prefetch_busy_at_refusal_max": 0,
+            "prefetch_no_slot_events": 0,
+            "prefetch_scheduled_leaves": 0,
+            "prefetch_view_reclaimed_slots": 0,
+            "prime_no_slot_events": 0,
+            "producer_wait_hash_ms": 0.0,
+            "producer_wait_io_ms": 0.0,
+            "producer_wait_ms": 0.0,
+            "slot_wait_events": 0,
+            "slot_wait_ms": 0.0,
+            "submission_start_span_ms": 281.0301,
+            "submit_mutex_acquisitions": 734,
+            "submit_mutex_wait_max_ms": 0.0002,
+            "submit_mutex_wait_ms": 0.02219999999999992,
+            "submitting_requests": 0,
+            "sync_accepted_requests": 0,
+            "sync_failed_requests": 0,
+            "verified_leaf_wait_events": 0,
+            "verified_leaf_wait_ms": 0.0
+          },
+          "verify_ms": 0.0,
+          "visit_verified_calls": 0,
+          "workspace_peak_bytes": 67280995,
+          "write_io_ms": 0.0,
+          "written_bytes": 0
+        },
+        "event_count": 734,
+        "stages": {
+          "raw_read": {
+            "event_count": 734,
+            "bytes": 769056768,
+            "interval_union_ms": 281.0301,
+            "interval_work_ms": 1957.4046,
+            "span_ms": 281.0301,
+            "gap_count": 0,
+            "gap_total_ms": 0.0,
+            "gap_max_ms": 0.0,
+            "average_inflight": 6.965106584668333
+          }
+        }
+      },
+      "hash_only": {
+        "ran": true,
+        "metrics": {
+          "authentication_tail_definition": "reader wall gap from final payload completion-packet processing to final leaf authentication; null while unavailable, not CPU or a worker sum",
+          "authentication_tail_ms": 0.6265,
+          "copy_ms": 0.0,
+          "flush_ms": 0.0,
+          "hash_cpu_ms": null,
+          "hash_leaf_work_definition": "sum of active leaf-hashing wall intervals across overlapping workers; not CPU or critical-path time",
+          "hash_leaf_work_wall_sum_ms": 336.9203999999999,
+          "hash_wait_ms": 0.0,
+          "io_block_bytes": 1048576,
+          "io_mode": 1,
+          "io_queue_depth": 8,
+          "largest_observed_stage": "read_io",
+          "logical_MB_per_second": 1411.9007873000928,
+          "logical_bytes": 769040192,
+          "metadata_buffered_attempted": false,
+          "metadata_buffered_read_bytes": 0,
+          "metadata_buffered_reopen_error": 0,
+          "metadata_buffered_succeeded": false,
+          "metadata_io_mode": 1,
+          "normal_io_priority_error": 0,
+          "normal_io_priority_scope": "per-file SET result; underlying driver honor is not independently proven",
+          "normal_io_priority_set_succeeded": true,
+          "physical_MB_per_second": 1411.9312196073945,
+          "physical_bytes": 769056768,
+          "profile": {
+            "alignment_bytes": 4096,
+            "filesystem": "NTFS",
+            "logical_sector_bytes": 512,
+            "physical_sector_bytes": 4096,
+            "read": {
+              "block_bytes": 1048576,
+              "calibration_bytes_per_second": 3096227069.7228065,
+              "mode": 1,
+              "queue_depth": 8
+            },
+            "revision": 2,
+            "status": 1,
+            "volume_id": "\\\\?\\Volume{8f8b378f-e7f7-42c4-9394-7696b77fd2ef}\\:2865003273",
+            "write": {
+              "block_bytes": 4194304,
+              "calibration_bytes_per_second": 2854408819.8514714,
+              "mode": 1,
+              "queue_depth": 4
+            }
+          },
+          "read_at_calls": 0,
+          "read_bytes": 769056768,
+          "read_io_ms": 259.8668,
+          "read_reread_bytes": 0,
+          "read_unique_bytes": 769040384,
+          "setup_frame_io_ms": 0.116,
+          "setup_ms": 1.9218,
+          "setup_open_validate_ms": 0.0851,
+          "setup_path_pin_ms": 0.3445,
+          "setup_phase_definition": "coarse disjoint constructor wall intervals; minor geometry/bookkeeping is outside these subintervals",
+          "setup_pool_metadata_ms": 0.0479,
+          "setup_profile_lookup_ms": 0.8462,
+          "setup_queue_create_ms": 0.0195,
+          "setup_table_verify_ms": 0.1359,
+          "setup_worker_start_ms": 0.3261,
+          "stage_intervals_overlap": true,
+          "staging_pin_attempted": false,
+          "staging_pin_fallback": false,
+          "staging_pin_ms": 0.0,
+          "staging_pin_succeeded": false,
+          "staging_pinned_bytes": 0,
+          "total_ms": 544.6843,
+          "trace": {
+            "async_accepted_requests": 734,
+            "cancel_during_submit": 0,
+            "chunk_to_submit_max_ms": 14.8195,
+            "chunk_to_submit_mean_ms": 12.4559242506812,
+            "completion_packets": 734,
+            "error_mutex_acquisitions": 1103,
+            "error_mutex_wait_max_ms": 0.0002,
+            "error_mutex_wait_ms": 0.048100000000000295,
+            "guard_checks": 23,
+            "guard_query_ms": 0.8333999999999998,
+            "hash_backpressure_events": 0,
+            "hash_backpressure_wait_ms": 0.0,
+            "hash_completion_max_ms": 1.1282,
+            "hash_completion_mean_ms": 0.9245948228882823,
+            "io_completion_wait_ms": 238.39330000000012,
+            "io_empty_ms": 0.0,
+            "io_queue_holes_ms": 21.03149999999998,
+            "io_ready_holes_ms": 18.82339999999997,
+            "io_relock_wait_ms": 0.018499999999999944,
+            "io_requests": 734,
+            "io_submit_api_ms": 18.322099999999978,
+            "job_callbacks": 367,
+            "mean_outstanding": 7.886086641310088,
+            "mean_outstanding_scope": "software requests in flight; not physical device queue depth",
+            "metadata_footer_write_bytes": 0,
+            "metadata_table_write_bytes": 0,
+            "metadata_write_count": 0,
+            "peak_outstanding": 8,
+            "peak_submitting": 1,
+            "pending_requests": 0,
+            "post_accept_cancelled": 0,
+            "prefetch_busy_at_refusal_max": 0,
+            "prefetch_no_slot_events": 0,
+            "prefetch_scheduled_leaves": 366,
+            "prefetch_view_reclaimed_slots": 0,
+            "prime_no_slot_events": 0,
+            "producer_wait_hash_ms": 0.0,
+            "producer_wait_io_ms": 0.0,
+            "producer_wait_ms": 0.0,
+            "slot_wait_events": 0,
+            "slot_wait_ms": 0.0,
+            "submission_start_span_ms": 260.0135,
+            "submit_mutex_acquisitions": 367,
+            "submit_mutex_wait_max_ms": 0.0001,
+            "submit_mutex_wait_ms": 0.009000000000000001,
+            "submitting_requests": 0,
+            "sync_accepted_requests": 0,
+            "sync_failed_requests": 0,
+            "verified_leaf_wait_events": 734,
+            "verified_leaf_wait_ms": 259.78549999999996
+          },
+          "verify_ms": 0.1359,
+          "visit_verified_calls": 0,
+          "workspace_peak_bytes": 67280995,
+          "write_io_ms": 0.0,
+          "written_bytes": 0
+        },
+        "event_count": 1101,
+        "stages": {
+          "read": {
+            "event_count": 734,
+            "bytes": 769040384,
+            "interval_union_ms": 260.0135,
+            "interval_work_ms": 2067.749,
+            "span_ms": 260.0135,
+            "gap_count": 0,
+            "gap_total_ms": 0.0,
+            "gap_max_ms": 0.0,
+            "average_inflight": 7.952467852630729
+          },
+          "hash": {
+            "event_count": 367,
+            "bytes": 769040192,
+            "interval_union_ms": 257.3451,
+            "interval_work_ms": 336.9204,
+            "span_ms": 258.6378,
+            "gap_count": 3,
+            "gap_total_ms": 1.2927,
+            "gap_max_ms": 0.6637,
+            "average_inflight": 1.3026726951744874
+          }
+        }
+      },
+      "full_restore": {
+        "ran": true,
+        "metrics": {
+          "authentication_tail_definition": "reader wall gap from final payload completion-packet processing to final leaf authentication; null while unavailable, not CPU or a worker sum",
+          "authentication_tail_ms": 0.6026,
+          "copy_ms": 101.67130000000006,
+          "flush_ms": 0.0,
+          "hash_cpu_ms": null,
+          "hash_leaf_work_definition": "sum of active leaf-hashing wall intervals across overlapping workers; not CPU or critical-path time",
+          "hash_leaf_work_wall_sum_ms": 350.50120000000004,
+          "hash_wait_ms": 0.0,
+          "io_block_bytes": 1048576,
+          "io_mode": 1,
+          "io_queue_depth": 8,
+          "largest_observed_stage": "read_io",
+          "logical_MB_per_second": 2757.910079616595,
+          "logical_bytes": 769040192,
+          "metadata_buffered_attempted": false,
+          "metadata_buffered_read_bytes": 0,
+          "metadata_buffered_reopen_error": 0,
+          "metadata_buffered_succeeded": false,
+          "metadata_io_mode": 1,
+          "normal_io_priority_error": 0,
+          "normal_io_priority_scope": "per-file SET result; underlying driver honor is not independently proven",
+          "normal_io_priority_set_succeeded": true,
+          "physical_MB_per_second": 2757.9695239966877,
+          "physical_bytes": 769056768,
+          "profile": {
+            "alignment_bytes": 4096,
+            "filesystem": "NTFS",
+            "logical_sector_bytes": 512,
+            "physical_sector_bytes": 4096,
+            "read": {
+              "block_bytes": 1048576,
+              "calibration_bytes_per_second": 3096227069.7228065,
+              "mode": 1,
+              "queue_depth": 8
+            },
+            "revision": 2,
+            "status": 1,
+            "volume_id": "\\\\?\\Volume{8f8b378f-e7f7-42c4-9394-7696b77fd2ef}\\:2865003273",
+            "write": {
+              "block_bytes": 4194304,
+              "calibration_bytes_per_second": 2854408819.8514714,
+              "mode": 1,
+              "queue_depth": 4
+            }
+          },
+          "read_at_calls": 152,
+          "read_bytes": 778928128,
+          "read_io_ms": 272.7229,
+          "read_reread_bytes": 9871360,
+          "read_unique_bytes": 769040384,
+          "setup_frame_io_ms": 0.135,
+          "setup_ms": 1.7861,
+          "setup_open_validate_ms": 0.0904,
+          "setup_path_pin_ms": 0.3137,
+          "setup_phase_definition": "coarse disjoint constructor wall intervals; minor geometry/bookkeeping is outside these subintervals",
+          "setup_pool_metadata_ms": 0.0493,
+          "setup_profile_lookup_ms": 0.8335,
+          "setup_queue_create_ms": 0.0197,
+          "setup_table_verify_ms": 0.0994,
+          "setup_worker_start_ms": 0.2443,
+          "stage_intervals_overlap": true,
+          "staging_pin_attempted": true,
+          "staging_pin_fallback": false,
+          "staging_pin_ms": 3.2802,
+          "staging_pin_succeeded": true,
+          "staging_pinned_bytes": 50331648,
+          "total_ms": 278.8489,
+          "trace": {
+            "async_accepted_requests": 744,
+            "cancel_during_submit": 0,
+            "chunk_to_submit_max_ms": 14.4995,
+            "chunk_to_submit_mean_ms": 9.786901881720434,
+            "completion_packets": 744,
+            "error_mutex_acquisitions": 1702,
+            "error_mutex_wait_max_ms": 0.0014,
+            "error_mutex_wait_ms": 0.0722000000000008,
+            "guard_checks": 14,
+            "guard_query_ms": 0.5751,
+            "hash_backpressure_events": 0,
+            "hash_backpressure_wait_ms": 0.0,
+            "hash_completion_max_ms": 3.8309,
+            "hash_completion_mean_ms": 0.9591860215053762,
+            "io_completion_wait_ms": 234.77069999999998,
+            "io_empty_ms": 9.01789999999999,
+            "io_queue_holes_ms": 48.50950000000013,
+            "io_ready_holes_ms": 23.377299999999988,
+            "io_relock_wait_ms": 0.029499999999999887,
+            "io_requests": 744,
+            "io_submit_api_ms": 22.554300000000026,
+            "job_callbacks": 372,
+            "mean_outstanding": 7.355931240097553,
+            "mean_outstanding_scope": "software requests in flight; not physical device queue depth",
+            "metadata_footer_write_bytes": 0,
+            "metadata_table_write_bytes": 0,
+            "metadata_write_count": 0,
+            "peak_outstanding": 8,
+            "peak_submitting": 1,
+            "pending_requests": 0,
+            "post_accept_cancelled": 0,
+            "prefetch_busy_at_refusal_max": 0,
+            "prefetch_no_slot_events": 0,
+            "prefetch_scheduled_leaves": 343,
+            "prefetch_view_reclaimed_slots": 0,
+            "prime_no_slot_events": 0,
+            "producer_wait_hash_ms": 0.0,
+            "producer_wait_io_ms": 0.0,
+            "producer_wait_ms": 0.0,
+            "slot_wait_events": 0,
+            "slot_wait_ms": 0.0,
+            "submission_start_span_ms": 272.8836,
+            "submit_mutex_acquisitions": 372,
+            "submit_mutex_wait_max_ms": 0.0001,
+            "submit_mutex_wait_ms": 0.016699999999999954,
+            "submitting_requests": 0,
+            "sync_accepted_requests": 0,
+            "sync_failed_requests": 0,
+            "verified_leaf_wait_events": 591,
+            "verified_leaf_wait_ms": 148.499
+          },
+          "verify_ms": 0.0994,
+          "visit_verified_calls": 95,
+          "workspace_peak_bytes": 122551793,
+          "write_io_ms": 0.0,
+          "written_bytes": 0
+        },
+        "event_count": 1729,
+        "stages": {
+          "read": {
+            "event_count": 744,
+            "bytes": 778911744,
+            "interval_union_ms": 264.1429,
+            "interval_work_ms": 2028.8037,
+            "span_ms": 272.8836,
+            "gap_count": 8,
+            "gap_total_ms": 8.7407,
+            "gap_max_ms": 1.3314,
+            "average_inflight": 7.43468533836405
+          },
+          "hash": {
+            "event_count": 372,
+            "bytes": 778911360,
+            "interval_union_ms": 259.1211,
+            "interval_work_ms": 350.5012,
+            "span_ms": 272.0459,
+            "gap_count": 12,
+            "gap_total_ms": 12.9248,
+            "gap_max_ms": 2.8765,
+            "average_inflight": 1.2883899371392842
+          },
+          "copy": {
+            "event_count": 613,
+            "bytes": 775100448,
+            "interval_union_ms": 101.6713,
+            "interval_work_ms": 101.6713,
+            "span_ms": 271.6357,
+            "gap_count": 612,
+            "gap_total_ms": 169.9644,
+            "gap_max_ms": 5.5799,
+            "average_inflight": 0.3742928488412974
+          }
+        }
+      }
+    },
+    "events_recorded": 3564,
+    "events_dropped": 0,
+    "scope": "Diagnostics reopen/prime input; N=1 stages do not replace diagnostics-off production N=5."
+  },
+  "current_automatic_snapshot_chunk_bytes": 2097152,
+  "current_transfer_ring_bytes": 50331648,
+  "strict_storage_gate_passed": false,
+  "owner_waiver": null,
+  "historical_binary_and_source_pins": {
+    "native_cpu_binary_sha256": "cce7023d64b2a6e65897e9556f5f1d7be714cb3ac3a3cb0420466a6cd68f72a7",
+    "native_launch_source_head": "34bdeb59290068f062639eb2a0ef8ccaa72d633c",
+    "native_launch_source_sha256": {
+      "tests/rdna2/storage-native-state-throughput.cpp": "e243ab337140403a7e6cf01b6405d0340af9925a1b9a62700eda659ae92fd788",
+      "src/llama-io-storage.h": "6e26c6bcca748d97618873f80415fc6da6c9a314fee44d006790a16cde2df317",
+      "src/llama-storage-stream.cpp": "eb32f274631c1e1205f37427f0a22160cfdf8abb74acf3a0714d990b3acf24c6",
+      "src/llama-storage-stream.h": "9d2cdd793516f62e978ab8450206d428d7a502c40172a42ed4b58a04f8aa6ead",
+      "src/llama-storage-integrity.cpp": "b1d069e6943e1b237bfdb8e5783c3f228d285da1f0bd4e444aff73f1fda119bb",
+      "src/llama-storage.cpp": "d9eb304cffd564a73d56a394465dee3ae925ea12ab6ed4a30767bce3bd537877",
+      "src/llama-kv-cache.cpp": "7db75dcce923ed37cf330fc4e053a25eba9963dc69b26f5a77f02e6bb66cee0e",
+      "src/llama-kv-cells.h": "a420b493529cb41905ec5bf7be5ce4f809a2dabace618da55113aa27ad472791",
+      "src/llama-memory-restore.h": "436e621d320b0e3b9654a12480ac57b086fc1f0abbe4a3cac2c48bb20414dbfc",
+      "src/llama-memory-export.h": "3dc8d4c5a6b0cec7ebc789c0d3a4117b523408f6d2642b9a01a8605f67cf1718"
+    },
+    "native_source_provenance_note": "Launch-time source only; a separately pinned compile receipt is required to bind source to this executable.",
+    "raw_measurement_binary_sha256": "b46e832de7b8c9fd22f64da428049504194d6eb853ab927c2965369e7cbe627f",
+    "raw_measurement_source_sha256": "b3ecf94fe74774b4deab0413036e4d676dfe5997204f31270d93c1b5fcfa5dc4"
+  },
+  "historical_repository_snapshot_at_earlier_summary": {
+    "branch": "release/qwen4-rdna2-v0.2.3",
+    "head": "34bdeb59290068f062639eb2a0ef8ccaa72d633c",
+    "describe": "b13133-1277-g34bdeb592-dirty",
+    "working_tree_dirty": true,
+    "note": "Local repository state only; no remote release was published or claimed."
+  },
+  "test_preset": {
+    "model_filename": "Qwen4-35B-A3B-10GB-REAP25-UD-Q4_K_XL.gguf",
+    "external_PLE_filename": "Qwen4-35B-A3B-ngram-table-IQ4_NL.gguf_file",
+    "context_configured": 500000,
+    "context_allocated": 500224,
+    "cache_type_k": "q8_0",
+    "cache_type_v": "q8_0",
+    "n_gpu_layers": 99,
+    "batch": 512,
+    "micro_batch": 64,
+    "threads": 8,
+    "temperature": 0.4,
+    "max_output": 32768,
+    "load_mode": "dio",
+    "lazy_PLE": true,
+    "speculation": "none",
+    "physical_gpu": "AMD Radeon RX 6800 XT",
+    "device": "ROCm0",
+    "HIP_VISIBLE_DEVICES": "0",
+    "native_tool_count": 134,
+    "workload_scope": "Full-setup READY SSD restore component; not a new complex-agent workload pass"
   }
 }

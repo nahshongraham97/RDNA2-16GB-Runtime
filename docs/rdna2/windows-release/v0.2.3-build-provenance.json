@@ -1,14 +1,14 @@
 {
   "schema": 1,
   "release": "v0.2.3-HIP-Runtime",
-  "scope": "Actual final native release build; workload baseline and storage diagnostics retain separate provenance.",
+  "scope": "Current clean native candidate; release held for the unmet Part 2 throughput gate. Earlier workload baseline and storage diagnostics retain separate provenance.",
   "source": {
     "repository": "https://github.com/nahshongraham97/RDNA2-AgenticMemory.cpp",
-    "compiled_source_snapshot": "ad602d9574512f78dde1e3ca418db0ec0d427bbe",
-    "embedded_build_commit": "ad602d9574512f78dde1e3ca418db0ec0d427bbe",
-    "embedded_build_identifier": "ad602d957",
+    "compiled_source_snapshot": "473a869e6fe81c10b3bef4bb198fb5d0fc3c69b8",
+    "embedded_build_commit": "473a869e6fe81c10b3bef4bb198fb5d0fc3c69b8",
+    "embedded_build_identifier": "473a869e6",
     "embedded_build_dirty": false,
-    "embedded_build_number": 14415,
+    "embedded_build_number": 14420,
     "native_version": "1.1.1",
     "packaging_source_commit": null,
     "packaging_commit_scope": "Final package manifests record their own committed packaging source.",
@@ -389,57 +389,57 @@
     {
       "path": "bin/llama-server.exe",
       "bytes": 9728,
-      "sha256": "0b244cc18a96077840d7adfef5a02cc75da5080aeb8a2fd6ac60b1e09fbdfbfa"
+      "sha256": "6279b58b9090bb76db56ad21b577e33a02935e24f4f92d2c448355233952a0dd"
     },
     {
       "path": "bin/llama-server-impl.dll",
-      "bytes": 11154944,
-      "sha256": "6795b6c6741e2f5dd9a6d7b279fdeab3784f34eb24de6bab8c909d21e1a7de0f"
+      "bytes": 11166208,
+      "sha256": "f0e0fb78eb3ab654ac1c6a085bf9b0107d079e4b1fbdcc584f112c407385793a"
     },
     {
       "path": "bin/llama-cli.exe",
       "bytes": 9728,
-      "sha256": "7304401f820c20b643579df246ac789adc61235125eba9b01ab0ba5b80b43a78"
+      "sha256": "3b7f4daa6cbf2d0e82b3ea58bcd0c19ab6fd930e8d2c3b6f480e90ecce68ddca"
     },
     {
       "path": "bin/llama-cli-impl.dll",
       "bytes": 1316864,
-      "sha256": "32ac04f16a8adc4b827264a3a151ea145b7828f9d1cb8186a9a493ac3f310212"
+      "sha256": "18f5e98f9697735725abeb4d2cc4f9b8ef8cbbb25e0c8a426d19533d0a27295e"
     },
     {
       "path": "bin/llama-common.dll",
       "bytes": 6754304,
-      "sha256": "2317d05ea91a046f9d106a6164775e11ae8767c2b515bfba77c52654ce437e9d"
+      "sha256": "4cfe5da6dbea383c947dd7515aea604df28dfdca3101b776b719fb62285f1b45"
     },
     {
       "path": "bin/llama.dll",
-      "bytes": 6114304,
-      "sha256": "b51666a81d4fe07d0297f5c84a64f1f28e5b32e745794c881c498328c591072c"
+      "bytes": 6113280,
+      "sha256": "576a426a73f6411a71224cfd61d470117008635ba6101ae980617eb7dff1ee2e"
     },
     {
       "path": "bin/mtmd.dll",
       "bytes": 3129344,
-      "sha256": "f0401e5e7c4e424f55d6c9375315947a0d741496e9e61d83fc7965c661e2fe25"
+      "sha256": "d35c0afeca8e2666e2066674d2f67c565520c28aa67a2653622bfe9ea1b00435"
     },
     {
       "path": "bin/ggml.dll",
       "bytes": 79872,
-      "sha256": "effb11ed26cce165ead4870296188a788c89860a2d784609dd45707a71ea2d73"
+      "sha256": "8e536e587646067e16f3191ed1846d4694f0ecf319deb9ba362fc08581f7a72e"
     },
     {
       "path": "bin/ggml-base.dll",
       "bytes": 924160,
-      "sha256": "83080d52c45c5dea341b35e2d39ff11593f828401f8eeb2661be74f27915e1f9"
+      "sha256": "8341c6d92b5b4e3c70d23d2191ac9e18d2232c4a38f8befc25686340c82ec50d"
     },
     {
       "path": "bin/ggml-cpu.dll",
       "bytes": 2008576,
-      "sha256": "426060009c37b3c415a35c1b968440d7c62d9aa46c8c93d226aaba3851d14285"
+      "sha256": "d97147ce4ecd627d68e669fd5a6f4040ecc33d8124983ec89e392f0ce6efc507"
     },
     {
       "path": "bin/ggml-hip.dll",
       "bytes": 105215488,
-      "sha256": "ad2a95072424e2d7c0030e5e2df342dbdea1d4751f8440800fbcb8567bec920d"
+      "sha256": "9ad95fc85d7c6796fedec11eb7e689c1fe35494cab09b9aa797603259de130d0"
     }
   ],
   "portable_dependency_closure": "The complete package additionally records implementation/common/projector DLLs and matching ROCm runtime/kernel data in package-manifest.json.",
@@ -454,6 +454,18 @@
     "status": "pending",
     "strict_storage_gate_passed": false,
     "remaining_integrated_restore_tuning": "Phase 2.6; no unproven hardware ceiling or Phase 5 deferral",
-    "second_drive_type": "Unavailable; no purchase required"
+    "second_drive_type": "Unavailable; no purchase required",
+    "current_restore": {
+      "repeats": 5,
+      "passed": 5,
+      "median_MB_per_second": 2886.925587384053,
+      "minimum_MB_per_second": 2818.9060519534787,
+      "median_ms": 266.393,
+      "snapshot_physical_bytes": 769056768,
+      "matched_raw_median_MB_per_second": 3199.724438538206,
+      "matched_raw_fraction": 0.9022419407787956,
+      "strict_storage_gate_passed": false
+    },
+    "owner_waiver": null
   }
 }

@@ -4,9 +4,12 @@
 
 - Added per-volume SSD calibration, bounded IOCP streaming, parallel CNG chunk
   integrity, transactional restoration, and bounded HIP staging registration.
-  Current integrated restore: 769 MB in 419.8 ms (1.83 GB/s), one diagnostic
-  observation. Remaining 95% throughput tuning stays in Phase 2; release is on hold.
-  The native release is clean source ad602d957, build 14415; installed apps,
+  Current production restore: five successful 769 MB restarts, 2.887 GB/s
+  median (90.2% of matched raw), 32,044 SSD-cached tokens each. Retained
+  authenticated checkpoint metadata, consumed-leaf read-ahead and 2 MiB
+  automatic-snapshot leaves reduce duplicate reads with a 48 MiB ring.
+  The 95% target remains unmet in Phase 2; release is on hold.
+  The unreleased native candidate is clean source 473a869e6, build 14420; installed apps,
   launchers, presets and caches are unchanged.
 
 - Updated the llama.cpp upstream pin to `d521ac526c4ab4e6669b1ef66a8903282e026e21`

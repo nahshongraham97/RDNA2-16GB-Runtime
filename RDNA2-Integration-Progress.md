@@ -612,3 +612,14 @@ Clean source `2a13bb73cca8742ee9ac78186247fa004a7cad1c`, build b14419, server SH
 The completed single stage trace has 9,479 events and no drops. Its initial harness rejection was a stale 8,192-event parser limit; the parser now validates the declared bounded cap up to 16,384. The original receipt remains preserved and the existing trace is recovered post hoc without repeating the model run.
 
 A subsequent bounded candidate uses 2 MiB authentication leaves only for newly written automatic SSD snapshots. Sparse checkpoint discovery then reads/authenticates smaller leaves. Existing per-file geometry keeps older 8 MiB snapshots readable; the root binds each geometry. The ring stays 48 MiB, now 24 slots within the existing 64-job limit and 192 MiB shared budget. This is supported by the prior 2 MiB CPU pipeline measurements but still requires live qualification. No model/preset, app, launcher, OS security or durability setting changes.
+
+
+### Part 2 — current measured result, gate remains open (2026-12-11)
+
+Clean build b14420 / source `473a869e6fe81c10b3bef4bb198fb5d0fc3c69b8`, server SHA-256 `6279b58b9090bb76db56ad21b577e33a02935e24f4f92d2c448355233952a0dd`, passed five production SSD restart restores and one complete separated-stage diagnostic. Production median 2,886.93 MB/s (minimum 2,818.91; maximum 2,892.76), median 266.393 ms for 769,056,768 bytes, 1 MiB/QD8. All five returned READY with 32,044 SSD tokens and four reprocessed tokens. Extra reads are 11,968,512 bytes; I/O-empty intervals 13.1–14.0 ms; no slot waits, prefetch refusals or pinning fallbacks.
+
+Independent same-size/same-volume/1 MiB-QD8 raw N=5 measured 3,199.72 MB/s median (minimum 3,176.04; maximum 3,208.78); the current restore is **90.224%**, not 95%. Each cohort retains its own raw denominator and physical-generation scope. Absolute rates rose versus historical observations, but changed file layouts, profiles and binaries preclude attributing the entire difference to one patch.
+
+The N=1 diagnostic records 3,564 events with no drops: candidate scan 18.331 ms; raw-only phase 282.093 ms; read+hash phase 260.759 ms; full restore phase 278.760 ms; cleanup 2.516 ms. Full restore read/hash/copy interval unions are 264.143/259.121/101.671 ms and overlap. Its operation status excludes the preceding control intervals; controls can prime input. It does not substitute for the uninstrumented production N=5 result.
+
+The focused publisher transaction test passed after the 2 MiB change; the four stream/integrity/restore-capability/checkpoint regressions passed for the preceding refill/metadata change. Build hashes, raw XML, requests, resource logs and archive evidence are preserved. Strict all-size throughput and the small-file overhead criterion remain open in Part 2. No waiver, hardware-ceiling claim, release, Phase 3 transition, launcher/preset/app-cache edit or OS security change.
