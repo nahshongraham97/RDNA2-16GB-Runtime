@@ -1,5 +1,17 @@
 # Windows HIP build provenance
 
+## v0.2.3: Qwen4 support and RDNA 2 decode optimizations
+
+The current build pins llama.cpp upstream to [`d521ac526c4ab4e6669b1ef66a8903282e026e21`](https://github.com/ggml-org/llama.cpp/commit/d521ac526c4ab4e6669b1ef66a8903282e026e21), with the fork's cache/archive/compaction code and all 14 Navi 21 patches integrated. Source checkpoint `0745953c36a14e646d4e44d7d7ea1525d3946dfd` records the tested tree. The already-built executable identifies itself as llama.cpp `1.1.1`, build `14401`, `5bbd49641-dirty`; the later source checkpoint does not change that embedded binary identity. The packaging commit is recorded separately in the release manifest.
+
+The Windows toolchain is TheRock ROCm **10.2.0** (`10.2.0rc2` package), Clang **24**, targeting **gfx1030**. TheRock source pin is `9a27442c51d1857d642a0990bdd5de19a55226aa`; LLVM pin is `bdc35841c97ff51400273b91d7bc05c96e19c2d9`. The package carries matching ROCm dependencies and gfx1030 kernel assets, rather than the prior release's ROCm 7.2 libraries. HIP graphs are compiled and were observed in the measured runs. The stale package-only `GGML_CUDA_DISABLE_GRAPHS=1` override is removed. [Exact configure fields, effective features and artifact hashes](rdna2/windows-release/v0.2.3-build-provenance.json) distinguish requested options from compiled features, including unavailable OpenMP/OpenSSL support.
+
+Q8 K/V, DIO loading, batch 512, micro-batch 64, eight threads, temperature 0.4 and maximum output 32,768 remain fixed during qualification. Qwen4 uses its accepted 500,000-context fallback and explicit lazy loading for the external PLE table; the previously attempted 750K profile did not meet the test's free-RAM reserve. Qualification uses an owned-process guard with a **14 GB decimal resident-RAM ceiling**, **2 GiB Windows Available reserve** and **192 MiB commit headroom** for I/O. These test limits do not assert that the future Phase 3 system-wide guard has been implemented.
+
+The recorded current operator and runtime checks are distinct from historical build receipts below. No new Vulkan testing or generic upstream merge is part of this release. No new ROCm 7.x tests are run: comparisons use the published data, with missing and nonmatching measurements explicitly identified. Integrating the 14 patches is not, by itself, a measurement attributing a percentage speedup to them.
+
+The older sections retain their version-specific quotas, memory limits and artifact identities as historical records.
+
 ## Per-model SSD allowance — v0.1.9
 
 The current release has an **80 GB per-model allowance** and an **80 GB per-file ceiling** (each 80,000,000,000 bytes). There is **no aggregate quota shared between models**. Saved setup, history and checkpoint generations for one model count toward that model's allowance; another model does not consume its quota. Model identity and actual token-prefix checks still isolate restore compatibility.

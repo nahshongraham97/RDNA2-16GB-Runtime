@@ -1,10 +1,18 @@
-RDNA2 Windows HIP Runtime v0.2.2
+RDNA2 Windows HIP Runtime v0.2.3 - Qwen4 Support and RDNA2 Decode Optimizations
+
+This build integrates the 14 Navi21 optimization patches with upstream
+compatibility and kernel safety fixes. It includes Qwen4 model/tokenizer and
+lazy PLE support, plus matching TheRock ROCm 10.2 dependencies. HIP graphs use the current tested runtime default; the old package-only
+graph-disable override is removed. No individual
+patch speedup percentage or all-model workload pass is implied. Model files
+and optional PLE shards remain separate downloads. Existing preset settings are preserved; additional downloaded-model profiles
+are included with their qualification status.
 
 Portable runtime for compatible Windows RDNA 2 (gfx1030) GPUs. Runtime
 performance measurements were made on an RX 6800 XT; other systems may differ.
 
 This package contains the runtime, a one-click launcher, a browser chat UI,
-32 configured model presets, and the optional Msty setup/patcher. It does not
+configured model presets, and the optional Msty setup/patcher. It does not
 contain model weights, vision projectors, private Msty persona/skill data, or
 MCP tool definitions. Keep your model files where they are.
 
@@ -12,7 +20,7 @@ GET STARTED
 
 1. Install a compatible AMD driver and Microsoft's Visual C++ 2015-2022 x64
    Redistributable. Extract the complete ZIP to a writable folder on any drive.
-2. Double-click Start-RDNA2.cmd. Choose one of the 32 model presets.
+2. Double-click Start-RDNA2.cmd. Choose a saved model preset.
 3. Select the exact GGUF listed by that preset. For vision presets, also select
    the matching projector file named by the launcher.
 4. Wait for the server to report Ready. The launcher opens its local browser
@@ -22,9 +30,9 @@ GET STARTED
 PRESET SETTINGS
 
 The complete per-model settings are in presets/models.json. They are exported
-from the 32 configured model profiles, and all 32 models were loaded at those
-configured settings: one uses 131072 context, 28 use 262144,
-and the three verified long-context profiles use 500000. All use Q8_0 KV for
+from the configured model profiles. Each profile records its context and GPU
+layer settings; qualification reports distinguish successful loads from desired
+profiles whose loads remain unverified. All use Q8_0 KV for
 both K and V, temperature 0.4, eight CPU threads, and 32768 maximum output
 tokens. Each model retains its configured GPU-layer count and matching
 projector requirement. The launcher does not silently lower these settings.
@@ -56,3 +64,6 @@ The package keeps settings, logs, cache and memory archive in a writable
 per-installation or per-user data folder. It does not change Windows settings,
 move model files, or install Msty. Review README.md in the source repository
 for measured results, limitations, and app-integration notes.
+
+Native SSD reuse, archive search/get and compaction quickstart:
+https://github.com/nahshongraham97/RDNA2-AgenticMemory.cpp/blob/main/docs/memory-quickstart.md

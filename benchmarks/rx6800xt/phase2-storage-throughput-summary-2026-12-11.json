@@ -1,0 +1,212 @@
+{
+  "schema": 1,
+  "title": "Phase 2 SSD throughput summary",
+  "captured_utc": "2026-12-11",
+  "scope": "Measured CPU native 3.2 GB state I/O against independent matched raw finite-transfer samples; separate historical 769 MB integrated GPU rolling-state observation and same-file-size read-only DiskSpd baseline.",
+  "phase2_administrative_status": "Owner-accepted closure with small-payload percentage waiver.",
+  "strict_95_percent_matrix_status": "NOT PASSED: the full all-size, all-sample 95% gate is not established; no all-18 pass is claimed.",
+  "small_payload_waiver": {
+    "accepted_for_phase2_closure": true,
+    "scope": "Owner acceptance only; not a measured throughput pass.",
+    "fixed_overhead_allowance_ms": 2.0,
+    "fixed_overhead_allowance_verified": false,
+    "note": "2 ms is an illustrative allowance in the owner amendment; no evidence receipt proves a 2 ms fixed overhead."
+  },
+  "cpu_native_large_state": {
+    "physical_bytes": 3214598144,
+    "logical_bytes": 3214541112,
+    "chunk_bytes": 2097152,
+    "native_samples_MBps": {
+      "save": [
+        2765.0956270674683,
+        2705.6397159118737,
+        2769.4898840674978
+      ],
+      "restore": [
+        3055.383049885387,
+        3053.3153119301624,
+        3052.2310505867754
+      ]
+    },
+    "native_median_MBps": {
+      "save": 2765.0956270674683,
+      "restore": 3053.3153119301624
+    },
+    "matched_raw_samples_MBps": {
+      "save": [
+        2847.9971195751937,
+        2557.0495325423435,
+        2501.8576720319998
+      ],
+      "restore": [
+        3145.751177455561,
+        2059.9108123336605,
+        3195.577428032863
+      ]
+    },
+    "matched_raw_max_MBps": {
+      "save": 2847.9971195751937,
+      "restore": 3195.577428032863
+    },
+    "median_vs_raw_max_ratio": {
+      "save": 0.9708913004377999,
+      "restore": 0.9554815618439656
+    },
+    "comparison_note": "Raw maximum is used as the conservative denominator requested for this summary. It is not substituted for the raw median in the underlying data."
+  },
+  "integrated_gpu_historical_observation": {
+    "physical_bytes": 769048576,
+    "save_MBps": 2599.0590445935213,
+    "restore_MBps": 1410.8575527478797,
+    "sample_count": 1,
+    "scope": "One historical rolling-state save/restore pair in an integrated runtime request/restart path.",
+    "qualification": "Not a repeated matched raw matrix and not a measurement of the PCIe link ceiling; no PCIe bottleneck attribution.",
+    "operation_ms": 545.093,
+    "stage_metrics_ms": {
+      "setup": 1.8045,
+      "read_io": 484.8737,
+      "consumer_copy": 99.64810000000008,
+      "deserialize": 21.608599999999797,
+      "hash_wait": 0.0,
+      "hash_cpu": null,
+      "verify": 0.0596,
+      "internal_total": 496.3435
+    },
+    "read_bytes": 808280064,
+    "read_unique_bytes": 769040384,
+    "read_reread_bytes": 39231488,
+    "copy_metric_definition": "copy_ms is consumer callback wall time, including restore tensor-set calls; it is not isolated PCIe transfer time.",
+    "timing_note": "Stage intervals overlap and must not be summed. hash_wait_ms=0 does not mean hash CPU is zero; hash_cpu_ms was not recorded."
+  },
+  "source_artifacts": [
+    {
+      "role": "native_cpu_results",
+      "path": "native-state-all-2m-cng-reuse-20261211/fixture/results-32.json",
+      "sha256": "062b5902a1c38fd0f12be2979b63e4e18e0a50d6de81bb72c551e3f7f6341154"
+    },
+    {
+      "role": "native_completion",
+      "path": "native-state-all-2m-cng-reuse-20261211/completion.private.json",
+      "sha256": "16dcc5cfcda274e59ad66bc3de321b67dbfe192565e4687e7aff2e89d7086026"
+    },
+    {
+      "role": "independent_matched_raw_results",
+      "path": "raw-framed-all-20261211T025343Z/fixture/results.json",
+      "sha256": "1f5788aed60ab6bf85e63adbd550c2ac4b3d91d4b1bb5d45f8f6862774662d58"
+    },
+    {
+      "role": "integrated_gpu_historical_storage_status",
+      "path": "qwen4-integrated-storage/run-20261211T012710Z/off/focused-prefix-restart/storage-status.private.json",
+      "sha256": "e2c085ba4fa29b8793fcf9f9d7d901b0399ee3de4f8bce308cd88b8689c065b4"
+    },
+    {
+      "role": "native_launch_and_binary/source_hashes",
+      "path": "native-state-all-2m-cng-reuse-20261211/launch.private.json",
+      "sha256": "0f3e4c7ac5eaa95b431e3d0a6e1a3035e6ca294d089bf3cd9da79af6c42b2fae"
+    },
+    {
+      "role": "native_guarded_completion",
+      "path": "native-state-all-2m-cng-reuse-20261211/completion.private.json",
+      "sha256": "16dcc5cfcda274e59ad66bc3de321b67dbfe192565e4687e7aff2e89d7086026"
+    },
+    {
+      "role": "focused_CNG_reuse_build_and_tests",
+      "path": "storage-cng-reuse-cpu-receipt.json",
+      "sha256": "05fde8b3989637d803b848a718bf33f0a3ff2ddbf2d5771ab9df559ac62c59de"
+    },
+    {
+      "role": "integrated_GPU_restore_stage_metrics",
+      "path": "qwen4-integrated-storage/run-20261211T012710Z/off/focused-prefix-restart/storage-status.private.json",
+      "sha256": "e2c085ba4fa29b8793fcf9f9d7d901b0399ee3de4f8bce308cd88b8689c065b4"
+    },
+    {
+      "role": "HIP_host_registration_capability_probe",
+      "path": "hip-host-register-capability.json",
+      "sha256": "54062cdc788bce16ff12e1b909b946efdbc1477e29d590d9d1d7c47cf0b0eb6a"
+    },
+    {
+      "role": "exact_769m_diskspd_read_baseline",
+      "path": "exact-769m-diskspd-20261211T054345Z/results.json",
+      "sha256": "28dea9fc305299814acbefbef036030fd4e40355282efea045f3b0697781242e"
+    },
+    {
+      "role": "exact_769m_file_extent_query",
+      "path": "exact-769m-extent-query.json",
+      "sha256": "e18b750fb5046418066ad1f34b40c7f0c100c5f016bbad9515f72a30572db4ae"
+    }
+  ],
+  "limitations": [
+    "The CPU diagnostic is not model inference or a loaded-model throughput claim.",
+    "Only the 3.2 GB CPU native median is summarized here; a full 18-row 95% acceptance pass is not claimed.",
+    "The integrated GPU observation is one pair and has no matched raw denominator.",
+    "No measured result establishes PCIe as the cause or ceiling.",
+    "No sustained thermal or SSD write-cache exhaustion qualification is made.",
+    "The 8 MiB host-registration capability probe passed; the 48 MiB runtime pinned path is still under integration and has no speed qualification.",
+    "The reported CPU 3.2 GB run used diagnostic 2 MiB integrity chunks; it does not measure the production 8 MiB default.",
+    "The exact-size DiskSpd baseline is read-only and finite-duration; it is not a write/save comparator and does not qualify disk-cold performance.",
+    "The 769 MB DiskSpd and integrated GPU observations share file size and snapshot, but differ in workload; no single-pass restore ratio is claimed."
+  ],
+  "evidence_root": "D:\\Codex\\work\\RDNA2-16GB-Runtime\\evidence\\phase1-20261210\\phase2-verification",
+  "binary_and_source_pins": {
+    "native_cpu_binary_sha256": "cce7023d64b2a6e65897e9556f5f1d7be714cb3ac3a3cb0420466a6cd68f72a7",
+    "native_launch_source_head": "34bdeb59290068f062639eb2a0ef8ccaa72d633c",
+    "native_launch_source_sha256": {
+      "tests/rdna2/storage-native-state-throughput.cpp": "e243ab337140403a7e6cf01b6405d0340af9925a1b9a62700eda659ae92fd788",
+      "src/llama-io-storage.h": "6e26c6bcca748d97618873f80415fc6da6c9a314fee44d006790a16cde2df317",
+      "src/llama-storage-stream.cpp": "eb32f274631c1e1205f37427f0a22160cfdf8abb74acf3a0714d990b3acf24c6",
+      "src/llama-storage-stream.h": "9d2cdd793516f62e978ab8450206d428d7a502c40172a42ed4b58a04f8aa6ead",
+      "src/llama-storage-integrity.cpp": "b1d069e6943e1b237bfdb8e5783c3f228d285da1f0bd4e444aff73f1fda119bb",
+      "src/llama-storage.cpp": "d9eb304cffd564a73d56a394465dee3ae925ea12ab6ed4a30767bce3bd537877",
+      "src/llama-kv-cache.cpp": "7db75dcce923ed37cf330fc4e053a25eba9963dc69b26f5a77f02e6bb66cee0e",
+      "src/llama-kv-cells.h": "a420b493529cb41905ec5bf7be5ce4f809a2dabace618da55113aa27ad472791",
+      "src/llama-memory-restore.h": "436e621d320b0e3b9654a12480ac57b086fc1f0abbe4a3cac2c48bb20414dbfc",
+      "src/llama-memory-export.h": "3dc8d4c5a6b0cec7ebc789c0d3a4117b523408f6d2642b9a01a8605f67cf1718"
+    },
+    "native_source_provenance_note": "Launch-time source only; a separately pinned compile receipt is required to bind source to this executable.",
+    "raw_measurement_binary_sha256": "b46e832de7b8c9fd22f64da428049504194d6eb853ab927c2965369e7cbe627f",
+    "raw_measurement_source_sha256": "b3ecf94fe74774b4deab0413036e4d676dfe5997204f31270d93c1b5fcfa5dc4"
+  },
+  "repository_snapshot_at_summary": {
+    "branch": "release/qwen4-rdna2-v0.2.3",
+    "head": "34bdeb59290068f062639eb2a0ef8ccaa72d633c",
+    "describe": "b13133-1277-g34bdeb592-dirty",
+    "working_tree_dirty": true,
+    "note": "Local repository state only; no remote release was published or claimed."
+  },
+  "pinned_memory_status": {
+    "capability_probe": "passed",
+    "probe_bytes": 8388608,
+    "flags": "hipHostRegisterPortable",
+    "init_code": 0,
+    "register_code": 0,
+    "synchronize_code": 0,
+    "unregister_code": 0,
+    "virtual_free_succeeded": true,
+    "runtime_48MiB_integration": "in progress; speed qualification pending",
+    "probe_scope": "isolated bounded direct HIP API capability probe; no model, preset, launcher or environment policy change"
+  },
+  "exact_769m_diskspd_read_baseline": {
+    "physical_bytes": 769048576,
+    "samples_MBps": [
+      2654.2953813333334,
+      2668.9754453333335,
+      2678.2233514950167,
+      2675.2669013333334,
+      2680.3135362126245
+    ],
+    "median_MBps": 2675.2669013333334,
+    "minimum_MBps": 2654.2953813333334,
+    "maximum_MBps": 2680.3135362126245,
+    "read_only": true,
+    "unbuffered": true,
+    "software_cache_bypass": true,
+    "measured_seconds_per_repeat": 3.0,
+    "io_block_bytes": 1048576,
+    "queue_depth": 8,
+    "worker_threads": 1,
+    "extent_count": 44,
+    "extent_query_complete": true,
+    "disk_cold_qualification": false,
+    "note": "Same historical 769,048,576-byte file as the integrated GPU observation. Read-only finite-duration DiskSpd ceiling, not a single-pass restore and not a save/write denominator."
+  }
+}

@@ -1,14 +1,24 @@
 # Phase 2 storage pipeline: implementation and acceptance
 
-Status: implementation in progress; no Phase 2 throughput acceptance result yet. This document records the design constraints, not completed features or measured gains. The master instruction set and current owner limits govern execution.
+Status: Phase 2 owner-accepted for closure with a small-payload percentage waiver. The strict 95% all-size, all-sample technical gate remains unpassed; no all-18 pass is claimed. This administrative acceptance does not establish a measured fixed-overhead allowance.
+
+## Phase 2 measured closure record
+
+The CPU native 3.2 GB state-I/O diagnostic measured a 2,765.10 MB/s save median and 3,053.32 MB/s restore median across three runs. Compared with the matched raw maxima (2,848.00 MB/s save; 3,195.58 MB/s restore), those medians are 97.1% and 95.5%. Raw maxima are used here as the conservative denominator; the complete matched raw sample set remains in the evidence source.
+
+A historical integrated GPU rolling-state pair measured 2,599.06 MB/s save and 1,410.86 MB/s restore for a 769 MB state. It is one integrated-runtime pair without a matched raw matrix. It does not establish a PCIe ceiling or attribute a bottleneck to PCIe.
+
+The isolated 8 MiB `hipHostRegisterPortable` capability probe passed initialization, registration, synchronization, unregistration and buffer release. The 48 MiB runtime pinned path remains in integration and has no speed qualification yet.
+
+The owner accepted a small-payload percentage waiver to close Phase 2. A 2 ms fixed-overhead allowance is illustrative and unverified; no receipt proves a fixed 2 ms overhead. This waiver does not turn the strict all-size, all-sample 95% gate into a measured pass. The CPU storage diagnostic is not loaded-model inference. See the [Phase 2 throughput summary](../../benchmarks/rx6800xt/phase2-storage-throughput-summary-2026-12-11.md), [data and provenance](../../benchmarks/rx6800xt/phase2-storage-throughput-summary-2026-12-11.json), [PNG](../../benchmarks/rx6800xt/phase2-storage-throughput-summary-2026-12-11.png), and [SVG](../../benchmarks/rx6800xt/phase2-storage-throughput-summary-2026-12-11.svg).
 
 ## Ordered gates
 
 1. Implement and verify automatic per-volume calibration: stable volume identity, logical/physical alignment, several block sizes and queue depths, independent read/write choices, bounded cancellation and persisted profile validation. Calibration is a short sample, not the independent raw-drive ceiling.
 2. Integrate adaptive overlapped I/O with one process-wide workspace account. Compare buffered and unbuffered transfers; use measured settings, handle aligned tails, and preserve normal I/O priority.
 3. Pipeline export, parallel chunk integrity, writes and verification. Durably flush before atomic publication. Integrate reads, integrity checks and device copies without publishing incomplete restored state.
-4. Measure the same volume independently, with matching file sizes and access settings. Report raw and end-to-end runtime rates at approximately 0.1, 1 and 3 GB, stage timings, sustained behavior, memory bounds and integrity results. Each save and restore must reach 80% of its matched raw ceiling. Device-copy limits are reported separately.
-5. Expose selected settings, volume profile, recent transfers and limiting stages on status; publish the measured table and PNG/SVG charts. Proceed to Phase 3 only after the applicable gates pass.
+4. Measure the same volume independently, with matching file sizes and access settings. Report raw and end-to-end runtime rates at approximately 0.1, 1 and 3 GB, stage timings, sustained behavior, memory bounds and integrity results. Each save and restore must reach 95% of its matched raw ceiling. Device-copy limits are reported separately.
+5. Expose selected settings, volume profile, recent transfers and limiting stages on status; publish the measured table and PNG/SVG charts. The owner has accepted administrative Phase 2 closure with a small-payload waiver; this does not pass the strict all-size, all-sample 95% gate. The isolated host-registration capability probe passed; runtime pinned-memory speed qualification remains in progress and separate from this throughput acceptance.
 
 ## Invariants
 
@@ -25,7 +35,7 @@ The current file reader records tensor destinations and defers writes until comm
 
 A single-pass path therefore requires unpublished destinations. A completely empty destination may permit writes to preallocated but logically unused storage, with publication only after every component validates. This must mean every affected physical target/draft/recurrent/KVarN destination is unused or exclusively reserved; one empty sequence in a shared context does not establish that condition. A nonempty destination needs genuinely unused physical cells/extents and private maps; it cannot reuse cells belonging to any published generation. Every memory implementation and target/draft pair must explicitly support the capability under generation locks. These paths are proposals until implemented and tested.
 
-When physical reservations are unavailable, keep the checked verify-then-copy path and report the limitation. With storage as the bottleneck, two full reads have an ideal end-to-end ceiling near half the raw read rate. Neither renaming that ceiling nor using warm page-cache reads satisfies the 80% raw-drive requirement. No acceptance row may hide such a shortfall.
+When physical reservations are unavailable, keep the checked verify-then-copy path and report the limitation. With storage as the bottleneck, two full reads have an ideal end-to-end ceiling near half the raw read rate. Neither renaming that ceiling nor using warm page-cache reads satisfies the 95% raw-drive requirement. No acceptance row may hide such a shortfall.
 
 ## Evidence and coverage
 

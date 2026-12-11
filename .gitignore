@@ -168,3 +168,4 @@ AGENTS.local.md
 /artifacts/
 /release-packages/*/
 /servers
+/.cocoindex_code/

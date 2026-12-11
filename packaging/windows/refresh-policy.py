@@ -43,7 +43,7 @@ MODEL_FLAG_KEYS = (
     "kv-unified", "kv-tail-tokens", "kv-tail-type", "kvarn-window-chunk",
     "rope-freq-base", "rope-freq-scale", "override-kv", "temp",
     "top-p", "top-k", "min-p", "repeat-penalty", "presence-penalty",
-    "frequency-penalty", "n-predict",
+    "frequency-penalty", "n-predict", "ple", "lazy-mode",
 )
 
 
@@ -675,6 +675,21 @@ def _write_model_presets(path, policy):
         projector = entry["identity"].get("mmproj")
         flags = {target: str(config[source]) for source, target in runtime_flags.items()
                  if source in config}
+        # Preserve model-specific lazy PLE arguments across Msty INI regeneration.
+        # These are launch arguments, not additions to the native cache schema.
+        lazy_mode = parser.get(entry["model_id"], "lazy-mode", fallback=None)
+        if lazy_mode is not None:
+            if lazy_mode not in ("on", "auto", "off"):
+                raise ValueError("Invalid model lazy-mode")
+            flags["lazy-mode"] = lazy_mode
+        ple = parser.get(entry["model_id"], "ple", fallback=None)
+        if ple is not None:
+            if any(ord(c) < 32 or c == "," for c in ple) or not Path(ple).is_absolute() or lazy_mode != "on":
+                raise ValueError("Invalid model PLE companion")
+            with Path(ple).open("rb") as companion:
+                if companion.read(4) != b"GGUF":
+                    raise ValueError("PLE companion is not a GGUF tensor file")
+            flags["ple"] = ple
         flags["temp"] = "0.4"
         profiles.append({
             "model_id": entry["model_id"],
@@ -683,6 +698,23 @@ def _write_model_presets(path, policy):
         })
     sidecar = Path(policy["cache_dir"]).parent / "model-presets.json"
     atomic_json(sidecar, {"schema": 1, "profiles": profiles})
+
+
+def native_policy_projection(policy, preset_file):
+    """Let native code bind verified external inputs within the chosen cache root.
+
+    Profiles and INI still cover every model. Only external-shard models omit a
+    static host identity: schema4 native admission derives its complete pinned
+    identity, preventing stale-policy fallback to another cache location.
+    """
+    ini = parse_ini(preset_file)
+    derived = [entry["model_id"] for entry in policy["entries"]
+               if ini.has_option(entry["model_id"], "ple") or ini.has_option(entry["model_id"], "shard")]
+    result = dict(policy)
+    result["entries"] = [entry for entry in policy["entries"] if entry["model_id"] not in derived]
+    if derived:
+        result["native_derived_models"] = derived
+    return result
 
 
 def policy_base(cache_dir):
@@ -926,7 +958,7 @@ def main(argv=None):
         policy = build_policy(args, facts)
         _write_model_presets(args.preset_file, policy)
         atomic_json(args.facts_cache, facts.values)
-        atomic_json(args.output, policy)
+        atomic_json(args.output, native_policy_projection(policy, args.preset_file))
         print(json.dumps({"policy": str(args.output), "eligible_models": len(policy["entries"]),
                           "prefix_mode": PREFIX_MODE, "cache_enabled": True}))
         return 0

@@ -112,6 +112,44 @@ static void ring_reuse_cases(const fs::path & root){
         CHECK(workspace.snapshot().reserved_bytes==workspace_limit_bytes);}
     CHECK(workspace.snapshot().reserved_bytes==baseline);
 }
+struct trace_probe {
+    std::atomic<uint64_t> counts[5]{}, bytes[5]{};
+    std::atomic<bool> invalid{false};
+    static void collect(void *user,uint32_t stage,uint64_t,uint64_t,uint64_t size,uint64_t begin,uint64_t end) noexcept {
+        auto &p=*static_cast<trace_probe*>(user);
+        if(stage<1 || stage>4 || !begin || end<begin){p.invalid=true;return;}
+        ++p.counts[stage];p.bytes[stage]+=size;
+    }
+};
+static void trace_cases(const fs::path &root){
+    const uint64_t size=2*65536+97;
+    const auto path=root/"trace-raw-diagnostic.bin";
+    const auto result=save(root,path,size,false);
+    trace_probe trace;stream_options o;o.cache_root=root.u8string();o.maximum_logical_bytes=size;
+    o.trace_sink=trace_probe::collect;o.trace_data=&trace;
+    auto reader=stream_reader::open(path.u8string(),result,o);
+    const auto before=reader->metrics();
+    const auto raw=reader->diagnostic_raw_read();
+    CHECK(raw.read_bytes==result.physical_bytes && raw.io_requests==raw.io_completion_packets);
+    CHECK(raw.io_pending_requests==0 && raw.io_submitting_requests==0);
+    CHECK(trace.counts[storage_trace_raw_read]>0 && trace.bytes[storage_trace_raw_read]==result.physical_bytes);
+    CHECK(trace.counts[storage_trace_hash]==0 && trace.counts[storage_trace_copy]==0);
+    CHECK(reader->metrics().read_bytes==before.read_bytes); // Raw control does not verify/populate the reader.
+    uint64_t delivered=0;
+    reader->visit_verified(0,size,[&](uint64_t at,const unsigned char *data,size_t count){
+        for(size_t i=0;i<count;++i)CHECK(data[i]==pattern(at+i));delivered+=count;
+    });
+    reader->verify_all();reader->cancel_and_drain();
+    CHECK(delivered==size && trace.counts[storage_trace_read]>0);
+    CHECK(trace.counts[storage_trace_hash]==result.leaf_count && trace.counts[storage_trace_copy]>0);
+    CHECK(!trace.invalid);
+    reader.reset();
+    // A raw diagnostic is explicitly NOT integrity success: corruption must
+    // still be caught by the subsequent real verification.
+    flip(path,33);auto damaged=stream_reader::open(path.u8string(),result,o);
+    CHECK(damaged->diagnostic_raw_read().read_bytes==result.physical_bytes);
+    rejects([&]{damaged->verify_all();});damaged.reset();flip(path,33);
+}
 int main(int argc,char**argv){try{
     CHECK(argc==2);const auto root=fs::absolute(fs::u8path(argv[1]));CHECK(root.root_name()==L"D:");CHECK(!fs::exists(root));fs::create_directories(root);
     const auto initial=shared_workspace().snapshot().reserved_bytes;
@@ -476,6 +514,7 @@ int main(int argc,char**argv){try{
         CHECK(record.metrics.io_pending_requests==0 && record.metrics.io_submitting_requests==0);CHECK(record.metrics.io_sync_accepted_requests+record.metrics.io_async_accepted_requests==1);
     }
 #endif
+    trace_cases(root);
     ring_reuse_cases(root);
     CHECK(shared_workspace().snapshot().reserved_bytes==initial);CHECK(shared_workspace().snapshot().peak_reserved_bytes<=workspace_limit_bytes);
     {auto history=snapshot_stream_transfers();CHECK(history.available && history.count==stream_status_capacity);for(size_t i=1;i<history.count;++i)CHECK(history.records[i].sequence>history.records[i-1].sequence);

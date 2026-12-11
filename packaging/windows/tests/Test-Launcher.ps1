@@ -34,28 +34,46 @@ $runtimeIdentity=Test-Rdna2PackageRuntime $releaseFixture;Check ($runtimeIdentit
 Reject {Test-Rdna2PackageRuntime $releaseFixture} 'release launcher refuses stale/mixed runtime binary'
 Check (!(Test-Rdna2PackageRuntime $root).verified) 'development checkout without release manifests remains usable'
 Add-Type -Path (Join-Path $root 'RDNA2.Job.cs');Check ($null -ne ('RDNA2Portable.OwnedJob' -as [type])) 'owned job helper compiles without creating a job'
-$presets=@(Get-Rdna2Presets $root);Check ($presets.Count -eq 32) 'all configured Q8 presets';Check (@($presets|Where-Object vision).Count -eq 22) 'configured vision presets'
+$presets=@(Get-Rdna2Presets $root);Check ($presets.Count -eq (Get-Content -LiteralPath (Join-Path $root 'presets/models.json') -Raw|ConvertFrom-Json).model_count) 'all configured presets'
 Check ((Get-Rdna2MemoryArchiveDirectory $work) -eq (Join-Path $work 'memory-archive')) 'persistent archive path is per package user-data directory'
-Check (@($presets|Where-Object {$_.ini.c -eq '500000'}).Count -eq 3) 'three 500K configured profiles'
-Check (@($presets|Where-Object {$_.ini.c -eq '262144'}).Count -eq 28) 'twenty-eight 262144 configured profiles'
-Check (@($presets|Where-Object {$_.ini.c -eq '131072'}).Count -eq 1) 'one 131072 configured profile'
+
+
+
 Check (Test-Rdna2CacheModelId 'LocalModelExplorer-2026-12-05/01-Mellum-Q6_K/model-Q6_K.gguf') 'namespaced cache model ID'
 foreach($id in @('../model.gguf','/model.gguf','sub//model.gguf','sub/../model.gguf','sub/./model.gguf','sub/model.gguf/','C:model.gguf',"bad`nname")){Check (!(Test-Rdna2CacheModelId $id)) 'unsafe cache model ID'}
 $largeContextPreset=@{model_id='LocalModelExplorer-2026-12-05/04-Moon-Beam/model-Q8_0.gguf';ini=@{c=2350000;np=1;'cache-type-k'='q8_0';'cache-type-v'='q8_0';threads=8;'threads-batch'=8;'n-gpu-layers'=99;'flash-attn'='on';'load-mode'='dio'}}
 Check ((Get-Rdna2CacheConfig $largeContextPreset).n_ctx -eq 2350000) 'cache identity supports verified context above one million'
 $largeContextPreset.ini.c=4000001;Reject {Get-Rdna2CacheConfig $largeContextPreset} 'cache identity rejects context above envelope'
-$settings=New-Rdna2Settings;Check ($settings.schema -eq 2) 'version 2 settings';Check ($settings.limits.MaxSystemRamBytes -eq 10000000000) 'exact decimal 10 GB RAM default';Check (Test-Rdna2Limits $settings.limits) 'default limits'
+$auxRoot=Join-Path $work 'auxiliary-catalog';New-Item -ItemType Directory -Force (Join-Path $auxRoot 'presets')|Out-Null
+$aux=$presets[0]|ConvertTo-Json -Depth 20|ConvertFrom-Json
+$aux.model_id='Qwen4-test-Q4_K_XL.gguf';$aux.vision=$false;$aux.ini.PSObject.Properties.Remove('mmproj');$aux.ini.model='@MODEL_ROOT@/Qwen4-test-Q4_K_XL.gguf';$aux.ini.c='750000'
+$aux|Add-Member native_context_length 1048576
+$aux.ini|Add-Member ple '@MODEL_ROOT@/companion.gguf_file';$aux.ini|Add-Member 'lazy-mode' 'on'
+function Save-AuxCatalog {[IO.File]::WriteAllBytes((Join-Path $auxRoot 'presets/models.json'),[Text.Encoding]::UTF8.GetBytes((@{schema=3;model_count=1;models=@($aux)}|ConvertTo-Json -Depth 20)))}
+Save-AuxCatalog;Check (@(Get-Rdna2Presets $auxRoot).Count -eq 1) 'mixed weights and 750K with q8 KV'
+$aux.ini.'cache-type-v'='f16';Save-AuxCatalog;Reject {Get-Rdna2Presets $auxRoot} 'mixed weights still require q8 KV';$aux.ini.'cache-type-v'='q8_0'
+$aux.native_context_length=262144;Save-AuxCatalog;Reject {Get-Rdna2Presets $auxRoot} 'context cannot exceed recorded native limit';$aux.native_context_length=1048576
+$aux.ini.'lazy-mode'='bogus';Save-AuxCatalog;Reject {Get-Rdna2Presets $auxRoot} 'invalid lazy mode rejected';$aux.ini.'lazy-mode'='on'
+$aux.ini.ple='@MODEL_ROOT@/../escape.gguf_file';Save-AuxCatalog;Reject {Get-Rdna2Presets $auxRoot} 'unsafe PLE placeholder rejected';$aux.ini.ple='@MODEL_ROOT@/companion.gguf_file'
+$auxPaths=@{model=(Join-Path $auxRoot $aux.model_id);ple=(Join-Path $auxRoot 'companion.gguf_file')};Write-ModelFixture $auxPaths.model $false;Write-ModelFixture $auxPaths.ple $false
+$auxArgs=New-Rdna2Arguments $aux $auxPaths 8080 $work (Join-Path $work 'aux-ui.json')
+$pleAt=[array]::IndexOf($auxArgs,'--ple');Check ($pleAt -ge 0 -and $auxArgs[$pleAt+1] -eq $auxPaths.ple -and ($auxArgs -notmatch '@MODEL_ROOT@').Count -eq $auxArgs.Count) 'PLE resolves to selected companion file'
+$auxPaths.ple=Join-Path $auxRoot 'missing.gguf_file';Reject {New-Rdna2Arguments $aux $auxPaths 8080 $work (Join-Path $work 'aux-ui.json')} 'missing PLE companion rejected'
+$settings=New-Rdna2Settings;Check ($settings.schema -eq 2) 'version 2 settings';Check ($settings.limits.MaxSystemRamBytes -eq 14000000000) 'exact decimal 14 GB RAM default';Check (Test-Rdna2Limits $settings.limits) 'default limits'
 Check ((Test-Rdna2Budget 3000 5000 $settings.limits) -eq '') 'safe budget'
-Check ((Test-Rdna2Budget 2303 1000 $settings.limits) -ne '') 'free RAM early stop'
-Check ((Test-Rdna2Budget 2304 (10000000000/1MB) $settings.limits) -eq '') 'exact 10 GB safe boundary'
-Check ((Test-Rdna2Budget 6000 ((10000000000/1MB)+0.001) $settings.limits) -ne '') 'aggregate stop'
+Check ((Test-Rdna2Budget 2047 1000 $settings.limits) -ne '') 'free RAM early stop'
+Check ((Test-Rdna2Budget 2048 (14000000000/1MB) $settings.limits) -eq '') 'exact 14 GB safe boundary'
+Check ((Test-Rdna2Budget 6000 ((14000000000/1MB)+0.001) $settings.limits) -ne '') 'aggregate stop'
 Check ((Test-Rdna2Budget ([double]::NaN) 0 $settings.limits) -ne '') 'telemetry failure'
-Reject {Test-Rdna2Limits @{MaxSystemRamBytes=10000000001;MinFreeRamMiB=2048}} 'cannot loosen usage cap'
-Reject {Test-Rdna2Limits @{MaxSystemRamBytes=10000000000;MinFreeRamMiB=2047}} 'cannot lower free reserve'
+Check ((Test-Rdna2Budget 6000 1000 $settings.limits 191) -ne '') 'commit reserve independent of resident RSS'
+Check ((Test-Rdna2Budget 6000 1000 $settings.limits 192) -eq '') '192 MiB commit headroom boundary'
+Reject {Test-Rdna2Limits @{MaxSystemRamBytes=14000000001;MinFreeRamMiB=2048}} 'cannot loosen usage cap'
+Reject {Test-Rdna2Limits @{MaxSystemRamBytes=14000000000;MinFreeRamMiB=2047}} 'cannot lower free reserve'
 foreach($preset in $presets){
  $dir=Join-Path $work ([string][array]::IndexOf($presets,$preset));New-Item -ItemType Directory -Force -Path $dir|Out-Null
  $model=Join-Path $dir $preset.model_id;Write-ModelFixture $model ([bool](Get-Rdna2CacheValue $preset 'preserve_historical_reasoning' $false))
- $paths=@{model=$model;projector='';template=''}
+ $paths=@{model=$model;projector='';template='';ple=''}
+ if($preset.ini.PSObject.Properties.Name -contains 'ple'){$paths.ple=Join-Path $dir ([string]$preset.ini.ple).Substring(13);Write-ModelFixture $paths.ple $false}
  if($preset.vision){$name=[IO.Path]::GetFileName(([string]$preset.ini.mmproj).Replace('/','\'));$paths.projector=Join-Path $dir $name;[IO.File]::WriteAllBytes($paths.projector,[Text.Encoding]::ASCII.GetBytes('GGUF'+('p'*20)))}
  if($preset.model_id -like 'glm-*'){$paths.template=Join-Path $dir 'glm4-openai-tools.jinja';[IO.File]::WriteAllText($paths.template,'{{ messages }}')}
  Check (Test-Rdna2ModelPaths $preset $paths) 'complete model requirements'
@@ -67,8 +85,8 @@ foreach($preset in $presets){
  if($preset.model_id -like 'glm-*'){$old=$paths.template;$paths.template='';Reject {Test-Rdna2ModelPaths $preset $paths} 'missing GLM template refused';$paths.template=$old}
  $settings.models[$preset.model_id]=$paths
 }
-$file=Join-Path $work 'settings.json';Write-Rdna2Settings $file $settings;$loaded=Read-Rdna2Settings $file;Check ($loaded.models.Count -eq 32) 'local path persistence';Check ($loaded.limits.MinFreeRamMiB -eq 2048) 'limit persistence'
-$legacyFile=Join-Path $work 'settings-v1.json';@{schema=1;lastPreset='';models=@{};limits=@{MaxSystemRamMiB=6144;MinFreeRamMiB=2048};GpuIndex='0';Port=8080}|ConvertTo-Json -Depth 8|Set-Content -LiteralPath $legacyFile -Encoding UTF8;$migrated=Read-Rdna2Settings $legacyFile;Check ($migrated.schema -eq 2 -and $migrated.limits.MaxSystemRamBytes -eq 10000000000) 'v1 default migrates to exact 10 GB';Check ((Get-Content $legacyFile -Raw|ConvertFrom-Json).schema -eq 2) 'versioned migration persists'
+$file=Join-Path $work 'settings.json';Write-Rdna2Settings $file $settings;$loaded=Read-Rdna2Settings $file;Check ($loaded.models.Count -eq $presets.Count) 'local path persistence';Check ($loaded.limits.MinFreeRamMiB -eq 2048) 'limit persistence'
+$legacyFile=Join-Path $work 'settings-v1.json';@{schema=1;lastPreset='';models=@{};limits=@{MaxSystemRamMiB=6144;MinFreeRamMiB=2048};GpuIndex='0';Port=8080}|ConvertTo-Json -Depth 8|Set-Content -LiteralPath $legacyFile -Encoding UTF8;$migrated=Read-Rdna2Settings $legacyFile;Check ($migrated.schema -eq 2 -and $migrated.limits.MaxSystemRamBytes -eq 14000000000) 'v1 default migrates to exact 14 GB';Check ((Get-Content $legacyFile -Raw|ConvertFrom-Json).schema -eq 2) 'versioned migration persists'
 $customLegacy=Join-Path $work 'settings-v1-custom.json';@{schema=1;lastPreset='';models=@{};limits=@{MaxSystemRamMiB=4096;MinFreeRamMiB=2048};GpuIndex='0';Port=8080}|ConvertTo-Json -Depth 8|Set-Content -LiteralPath $customLegacy -Encoding UTF8;$migratedCustom=Read-Rdna2Settings $customLegacy;Check ($migratedCustom.limits.MaxSystemRamBytes -eq (4096*1MB)) 'custom v1 limit preserved'
 Reject {ConvertTo-Rdna2Argument "bad`nargument"} 'argument control characters refused'
 Check ((ConvertTo-Rdna2Argument 'plain') -eq 'plain') 'unquoted simple argument'

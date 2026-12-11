@@ -1,8 +1,10 @@
 # Memory archive and automatic compaction
 
-## v0.2.0 release status
+[How to use the features: automatic behavior, archive search, exact retrieval, storage and restart examples](memory-quickstart.md).
 
-The shared native server handles archive capture, source-linked retrieval, and context compaction for its supported request paths. The optional Msty adapter can supply durable conversation and branch identity; clients without those headers use native transcript-lineage fallback. The bundled browser UI uses the same native archive endpoints. These capabilities ship in the v0.2.0 Windows HIP package.
+## Native behavior (introduced in v0.2.0; retained in v0.2.3)
+
+The shared native server handles archive capture, source-linked retrieval, and context compaction for its supported request paths. The optional Msty adapter can supply durable conversation and branch identity; clients without those headers use native transcript-lineage fallback. The browser client uses the same native server. These capabilities were introduced in v0.2.0 and are retained in v0.2.3. Current [model workload measurements](../benchmarks/rx6800xt/all-model-qualification-2026-12-10.md) are separate from the historical lifecycle/compaction evidence below; completed feature checks are not repeated in that sweep.
 
 The archive stores original conversation events, tool calls/results, and document sources. The active prompt is a bounded projection with the stable setup prefix, structured working state, recent conversation, and retrieved evidence. Compaction is triggered at 85% of allocated context or when the output allowance requires it, and runs at safe request/tool/document boundaries. Long documents are handled as ordered chunks. Partial assistant output is retained when a response is stopped, and auxiliary title prompts do not overwrite the conversation's setup or rolling snapshot.
 

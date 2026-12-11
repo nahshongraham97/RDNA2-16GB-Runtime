@@ -14,6 +14,8 @@ using digest32=std::array<unsigned char,32>;
 constexpr uint64_t unknown_logical_bytes=UINT64_MAX;
 using staging_register_callback=bool(*)(void *,size_t);
 using staging_unregister_callback=void(*)(void *);
+enum storage_trace_stage : uint32_t { storage_trace_read=1,storage_trace_hash=2,storage_trace_copy=3,storage_trace_raw_read=4 };
+using storage_trace_sink=void(*)(void *,uint32_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t) noexcept;
 #ifdef LLAMA_STORAGE_TESTING
 // Standalone CPU-test seam only; absent from the native DLL/public C API.
 void test_cancel_next_accepted_submission() noexcept;
@@ -29,6 +31,8 @@ struct stream_options {
     bool reserve_extents=false; // Diagnostic opt-in; known-size owned writes only.
     bool reuse_ring_buffers=false; // Diagnostic opt-in; one charged idle ring.
     bool buffer_metadata=false; // Diagnostic opt-in; buffered footer/table probe.
+    storage_trace_sink trace_sink=nullptr;
+    void * trace_data=nullptr;
     bool presize_file=false; // Diagnostic exact EOF only; never changes valid-data length.
     bool sparse_presize=false; // Diagnostic fresh known-size sparse EOF; all bytes still written.
 };
@@ -68,6 +72,7 @@ struct stream_metrics {
     uint32_t normal_io_priority_error=0;
     uint64_t hash_backpressure_events=0;
     uint64_t hash_notifications_before_wait=0;
+    // Stream-engine software in-flight weighting; not physical device/controller queue depth.
     double io_mean_outstanding=0,io_qd_holes_ms=0,io_ready_holes_ms=0,io_empty_ms=0,guard_query_ms=0,io_submit_api_ms=0,io_completion_wait_ms=0;
     double chunk_to_submit_mean_ms=0,chunk_to_submit_max_ms=0,hash_completion_mean_ms=0,hash_completion_max_ms=0,producer_wait_ms=0,producer_wait_hash_ms=0,producer_wait_io_ms=0;
     double producer_wait_both_ms=0,hash_backpressure_wait_ms=0;
@@ -87,6 +92,8 @@ struct stream_metrics {
     uint64_t io_pending_requests=0,io_submitting_requests=0,io_sync_accepted_requests=0,io_async_accepted_requests=0;
     uint64_t read_unique_bytes=0,read_reread_bytes=0; // Completed payload (padding included), excludes metadata.
     uint64_t read_at_calls=0,visit_verified_calls=0;
+    double slot_wait_ms=0,verified_leaf_wait_ms=0;
+    uint64_t slot_wait_events=0,verified_leaf_wait_events=0;
     // Disjoint reader frame substages; guard time is NESTED in frame read.
     // Discovery/bootstrap work remains only in the existing aggregate timer.
     double setup_frame_aux_allocate_ms=0,setup_frame_read_ms=0,setup_frame_validate_ms=0,setup_frame_read_guard_ms=0;
@@ -192,6 +199,8 @@ public:
     // no eviction, consumer delivery, or verification-success declaration.
     LLAMA_API void prefetch_view_begin(uint64_t view_begin,uint64_t view_end);
     LLAMA_API stream_metrics verify_all();
+    // Diagnostic only: raw unbuffered scan of this reader's pinned generation; no hash/verify/consumer.
+    LLAMA_API stream_metrics diagnostic_raw_read();
     LLAMA_API stream_metrics metrics() const;
     LLAMA_API bool pin_staging(staging_register_callback,staging_unregister_callback);
     LLAMA_API void cancel_and_drain() noexcept;

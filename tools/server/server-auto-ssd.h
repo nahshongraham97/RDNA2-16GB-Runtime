@@ -666,6 +666,9 @@ inline json storage_metrics_json(const llama_storage::stream_metrics &metrics) {
     {"job_callbacks",metrics.io_job_callbacks},{"cancel_during_submit",metrics.io_cancel_during_submit},
     {"post_accept_cancelled",metrics.io_post_accept_cancelled},{"peak_submitting",metrics.io_peak_submitting},
     {"hash_completion_mean_ms",metrics.hash_completion_mean_ms},{"hash_completion_max_ms",metrics.hash_completion_max_ms},
+    {"slot_wait_ms",metrics.slot_wait_ms},{"slot_wait_events",metrics.slot_wait_events},
+    {"verified_leaf_wait_ms",metrics.verified_leaf_wait_ms},{"verified_leaf_wait_events",metrics.verified_leaf_wait_events},
+    {"mean_outstanding_scope","software requests in flight; not physical device queue depth"},
     {"hash_backpressure_events",metrics.hash_backpressure_events},{"hash_backpressure_wait_ms",metrics.hash_backpressure_wait_ms},
     {"producer_wait_ms",metrics.producer_wait_ms},{"producer_wait_hash_ms",metrics.producer_wait_hash_ms},{"producer_wait_io_ms",metrics.producer_wait_io_ms},
     {"metadata_write_count",metrics.metadata_write_count},{"metadata_table_write_bytes",metrics.metadata_table_write_bytes},{"metadata_footer_write_bytes",metrics.metadata_footer_write_bytes}}},
@@ -761,7 +764,8 @@ struct policy {
    else if(old.at("schema")==4){const auto value=storage_descriptor(old.at("storage"));if(storage_generation_name(n,model_slot,storage_hex(value.root)))state=dir/n;}
   }catch(...){}
  }
- bool cached_metadata(json &meta,std::string &reason,const std::string &tools="",bool verify_payload=true) {
+ bool cached_metadata(json &meta,std::string &reason,const std::string &tools="",bool verify_payload=true,
+        const llama_storage::stream_options *trace_options=nullptr) {
   (void)tools; // Soft signature: unchanged causal prefixes remain reusable after tool edits.
   storage_reader.reset();legacy_reader_pin.reset();framed_state=false;
   try{
@@ -785,6 +789,7 @@ struct policy {
    if(schema==3){if(sha_file(owned)!=legacy_hash)throw std::runtime_error("legacy snapshot hash mismatch");}
    else{
     llama_storage::stream_options options;options.cache_root=storage_profile_root.u8string();
+    if(trace_options){options.trace_sink=trace_options->trace_sink;options.trace_data=trace_options->trace_data;}
     auto reader=llama_storage::stream_reader::open(owned.u8string(),storage_state,options);
     if(verify_payload)reader->verify_all();storage_reader=std::move(reader);framed_state=true;
    }

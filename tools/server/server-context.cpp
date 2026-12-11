@@ -39,6 +39,7 @@ extern "C" {
 #include <algorithm>
 #include <cstddef>
 #include <cinttypes>
+#include <cstring>
 #include <cstdlib>
 #include <deque>
 #include <exception>
@@ -49,6 +50,8 @@ extern "C" {
 #include <utility>
 #include <fstream>
 #include <limits>
+#include <mutex>
+#include <new>
 
 // fix problem with std::min and std::max
 #if defined(_WIN32)
@@ -60,6 +63,105 @@ extern "C" {
 #endif
 
 constexpr int HTTP_POLLING_SECONDS = 1;
+
+namespace {
+constexpr size_t restore_trace_event_limit=8192;
+struct restore_trace_event {uint32_t mode=0,stage=0;uint64_t index=0,offset=0,bytes=0,start_ns=0,end_ns=0;};
+static uint64_t restore_trace_now_ns() noexcept {
+    return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+class restore_diagnostic_capture {
+public:
+    enum mode : uint32_t { disabled=0,raw_read=1,hash_only=2,full_restore=3 };
+    static std::unique_ptr<restore_diagnostic_capture> from_environment(std::string &reason) {
+        const char *enabled=std::getenv("GGML_SSD_RESTORE_DIAGNOSTICS");
+        if(!enabled || std::strcmp(enabled,"1")!=0)return {};
+        const char *directory=std::getenv("GGML_SSD_RESTORE_TRACE_DIR");
+        if(!directory || !*directory){reason="diagnostic trace directory is required";return {};}
+        try{return std::unique_ptr<restore_diagnostic_capture>(new restore_diagnostic_capture(directory));}
+        catch(const std::exception &e){reason=e.what();return {};}
+    }
+    static void sink(void *user,uint32_t stage,uint64_t index,uint64_t offset,uint64_t bytes,
+            uint64_t start_ns,uint64_t end_ns) noexcept {
+        auto *self=static_cast<restore_diagnostic_capture *>(user);
+        if(!self)return;
+        const uint32_t current=self->mode_.load(std::memory_order_relaxed);
+        if(current==disabled)return;
+        const size_t slot=self->claimed_.fetch_add(1,std::memory_order_relaxed);
+        if(slot>=restore_trace_event_limit){self->dropped_.fetch_add(1,std::memory_order_relaxed);return;}
+        self->events_[slot]={current,stage,index,offset,bytes,start_ns,end_ns};
+    }
+    void set_mode(mode value) noexcept {mode_.store(uint32_t(value),std::memory_order_relaxed);}
+    void phase(const char *name,uint64_t begin,uint64_t end) {
+        phases_.push_back({{"name",name},{"start_ns",begin},{"end_ns",end},{"elapsed_ms",double(end-begin)/1e6}});
+    }
+    void set_control(const char *name,const server_auto_ssd::json &metrics) {controls_[name]={{"ran",true},{"metrics",metrics}};}
+    void set_control_skipped(const char *name,const char *reason) {controls_[name]={{"ran",false},{"reason",reason}};}
+    void set_control_error(const char *name,const char *reason) {controls_[name]={{"ran",false},{"error",reason}};}
+    const std::filesystem::path & path() const noexcept {return output_;}
+    server_auto_ssd::json summary() const {
+        return {{"enabled",true},{"capture_id",capture_id_},{"event_limit",restore_trace_event_limit},
+            {"events_recorded",std::min(claimed_.load(std::memory_order_relaxed),restore_trace_event_limit)},
+            {"events_dropped",dropped_.load(std::memory_order_relaxed)},
+            {"trace_file",output_.u8string()},{"clock_epoch","steady_clock_ns"},{"controls",controls_},{"phases",phases_}};
+    }
+    bool write(const server_auto_ssd::json &snapshot,const char *model,const char *kind,
+            const server_auto_ssd::json &full_metrics) const {
+        try {
+            server_auto_ssd::json root={{"schema",1},{"scope","opt-in chosen framed SSD restore intervals; raw/hash controls separate; production restore retains full verification and copy"},
+                {"capture_id",capture_id_},{"model_id",model},{"cache_kind",kind},{"snapshot",snapshot},
+                {"clock_epoch","steady_clock_ns"},{"event_limit",restore_trace_event_limit},
+                {"events_recorded",std::min(claimed_.load(std::memory_order_relaxed),restore_trace_event_limit)},
+                {"events_dropped",dropped_.load(std::memory_order_relaxed)},
+                {"controls",controls_},{"phases",phases_},{"full_restore_metrics",full_metrics}};
+            std::string prefix=root.dump();prefix.pop_back();prefix+=",\"events\":[";
+#if defined(_WIN32)
+            HANDLE file=CreateFileW(output_.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL|FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
+            if(file==INVALID_HANDLE_VALUE)return false;size_t offset=0;bool ok=true;
+            auto write_part=[&](const char *data,size_t size){while(ok && offset<size){DWORD wrote=0;const DWORD part=DWORD(std::min<size_t>(MAXDWORD,size-offset));
+                if(!WriteFile(file,data+offset,part,&wrote,nullptr) || wrote!=part){ok=false;break;}offset+=wrote;}offset=0;};
+            write_part(prefix.data(),prefix.size());const size_t count=std::min(claimed_.load(std::memory_order_relaxed),restore_trace_event_limit);
+            for(size_t i=0;i<count && ok;++i){const auto &e=events_[i];const char *mode_name=e.mode==raw_read?"raw_read":e.mode==hash_only?"hash_only":"full_restore";
+                const char *stage_name=e.stage==llama_storage::storage_trace_read?"read":e.stage==llama_storage::storage_trace_hash?"hash":
+                    e.stage==llama_storage::storage_trace_copy?"copy":e.stage==llama_storage::storage_trace_raw_read?"raw_read":"unknown";
+                const auto event=server_auto_ssd::json{{"mode",mode_name},{"stage",stage_name},{"stage_id",e.stage},{"index",e.index},
+                    {"offset",e.offset},{"bytes",e.bytes},{"start_ns",e.start_ns},{"end_ns",e.end_ns}}.dump();
+                if(i){write_part(",",1);}write_part(event.data(),event.size());}
+            if(ok)write_part("]}\n",3);if(ok)ok=FlushFileBuffers(file)!=FALSE;CloseHandle(file);return ok;
+#else
+            return false;
+#endif
+        } catch(...) {return false;}
+    }
+private:
+    explicit restore_diagnostic_capture(const char *directory) {
+        directory_=std::filesystem::absolute(std::filesystem::u8path(directory)).lexically_normal();
+#if defined(_WIN32)
+        if(directory_.root_name()!=L"D:")throw std::runtime_error("restore trace directory must be on D:");
+#else
+        throw std::runtime_error("restore interval capture requires Windows");
+#endif
+        std::filesystem::create_directories(directory_);
+        if(!std::filesystem::is_directory(directory_))throw std::runtime_error("restore trace directory is unavailable");
+        reservation_=llama_storage::shared_workspace().try_acquire(restore_trace_event_limit*sizeof(restore_trace_event)+32768);
+        if(!reservation_)throw std::runtime_error("restore trace event workspace is unavailable");
+        events_.reset(new(std::nothrow) restore_trace_event[restore_trace_event_limit]);
+        if(!events_)throw std::runtime_error("restore trace event array allocation failed");
+        static std::atomic<uint64_t> next_id{1};capture_id_=next_id.fetch_add(1,std::memory_order_relaxed);
+#if defined(_WIN32)
+        std::wstring file=L"restore-diagnostics-"+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(capture_id_)+L".json";
+        output_=directory_/file;
+#endif
+    }
+    llama_storage::workspace_ticket reservation_;
+    std::unique_ptr<restore_trace_event[]> events_;
+    std::atomic<size_t>claimed_{0};std::atomic<uint64_t>dropped_{0};std::atomic<uint32_t>mode_{disabled};
+    uint64_t capture_id_=0;
+    std::filesystem::path directory_,output_;
+    server_auto_ssd::json controls_=server_auto_ssd::json::object(),phases_=server_auto_ssd::json::array();
+};
+}
 
 static bool server_reasoning_budget_state_is_reasoning(common_reasoning_budget_state state) {
     return state == REASONING_BUDGET_COUNTING ||
@@ -2791,9 +2893,11 @@ private:
 
     void record_storage_restore(const server_auto_ssd::policy & cache, bool private_epoch,
             const std::string & reason, double elapsed_ms, size_t reused_tokens,
-            const llama_storage_restore_stats & target, const llama_storage_restore_stats & draft) noexcept {
+            const llama_storage_restore_stats & target, const llama_storage_restore_stats & draft,
+            const llama_storage::stream_metrics & reader_metrics,
+            const server_auto_ssd::json & diagnostics=server_auto_ssd::json::object()) noexcept {
         try {
-            auto metrics=json::parse(server_auto_ssd::storage_metrics_json(cache.storage_reader->metrics()).dump());
+            auto metrics=json::parse(server_auto_ssd::storage_metrics_json(reader_metrics).dump());
             metrics["restore_path"]=private_epoch?"private_empty_single_pass":"verified_two_pass";
             metrics["reused_tokens"]=reused_tokens;
             metrics["native_prepare_ms"]=target.prepare_ms+draft.prepare_ms;
@@ -2801,6 +2905,7 @@ private:
             metrics["deserialize_definition"]="metadata/parser wall interval excluding source/tensor API calls; not CPU cycles";
             metrics["tensor_copy_ms"]=target.tensor_copy_ms+draft.tensor_copy_ms;
             metrics["tensor_copy_bytes"]=target.tensor_copy_bytes+draft.tensor_copy_bytes;
+            if(!diagnostics.empty())metrics["restore_diagnostics"]=diagnostics;
             record_storage_transfer(cache,"restore",true,reason,elapsed_ms,metrics);
         } catch (...) { /* Telemetry cannot roll back a successful paired commit. */ }
     }
@@ -5408,7 +5513,12 @@ private:
     bool auto_ssd_restore_prefix(server_slot &slot,const server_task &task,bool selected) noexcept {
         bool commit_started=false;
         bool saw_generation=false,expected_restore=false;
-        const auto restore_started=ggml_time_us();
+        auto restore_started=ggml_time_us();
+        std::unique_ptr<restore_diagnostic_capture> restore_diagnostics;
+        std::string restore_diagnostics_reason;
+        bool restore_diagnostics_attempted=false;
+        int64_t restore_diagnostic_control_us=0,restore_diagnostic_extra_open_us=0;
+        uint64_t restore_full_begin_ns=0;
         llama_storage::workspace_ticket reset_optimizer_workspace,reset_spec_workspace;
         common_speculative_ptr reset_ngram;
         using spec_restore_ptr=std::unique_ptr<common_speculative_state_restore_plan,decltype(&common_speculative_state_restore_plan_free)>;
@@ -5525,18 +5635,55 @@ private:
                 if(!server_auto_ssd::prefer_restore(candidate.keep,live_common,task.tokens.size()))continue;
                 auto &cache=auto_ssd_caches.at(candidate.kind);server_auto_ssd::json metadata;std::string reason;
                 struct release_reader {server_auto_ssd::policy &cache;~release_reader(){cache.storage_reader.reset();cache.legacy_reader_pin.reset();}} release{cache};
-                if((!candidate.checked || cache.framed_state) && !cache.cached_metadata(metadata,reason,"",!private_epoch)){miss_reason=reason;continue;}
+                if(!restore_diagnostics_attempted){restore_diagnostics_attempted=true;restore_diagnostics=restore_diagnostic_capture::from_environment(restore_diagnostics_reason);
+                    if(!restore_diagnostics_reason.empty())SRV_WRN("auto_ssd restore diagnostics disabled: %s\n",restore_diagnostics_reason.c_str());}
+                llama_storage::stream_options diagnostic_trace_options;
+                if(restore_diagnostics){diagnostic_trace_options.trace_sink=restore_diagnostic_capture::sink;diagnostic_trace_options.trace_data=restore_diagnostics.get();restore_diagnostics->set_mode(restore_diagnostic_capture::disabled);}
+                if((!candidate.checked || cache.framed_state) && !cache.cached_metadata(metadata,reason,"",!private_epoch,
+                        restore_diagnostics?&diagnostic_trace_options:nullptr)){miss_reason=reason;continue;}
                 token_workspace token_reservation;server_tokens restored;llama_tokens packed;
                 if(!read_tokens(cache,packed,restored,token_reservation))continue;
                 if(restored.size()!=candidate.tokens || restored.get_common_prefix(task.tokens)<candidate.keep || candidate.keep>=task.tokens.size())continue;
                 const bool exact_recurrent_prefix=!dense && server_auto_ssd::exact_prefix(task.tokens.size(),restored.size(),restored.get_common_prefix(task.tokens));
                 if(!dense && !exact_recurrent_prefix && !candidate.recurrent_checkpoint)continue;
+                if(restore_diagnostics && cache.framed_state && private_epoch){
+                    const auto controls_start=ggml_time_us();
+                    // read_tokens has consumed the candidate reader. Reopen a fresh control reader
+                    // so the raw pass starts idle and the hash pass covers the complete payload.
+                    if(cache.storage_reader){cache.storage_reader->cancel_and_drain();cache.storage_reader.reset();}
+                    const auto control_open_start=ggml_time_us();const uint64_t control_open_begin=restore_trace_now_ns();
+                    restore_diagnostics->set_mode(restore_diagnostic_capture::disabled);
+                    if(!cache.cached_metadata(metadata,reason,"",!private_epoch,&diagnostic_trace_options)){
+                        restore_diagnostics->set_control_error("diagnostic_reader_open",reason.c_str());miss_reason=reason;continue;}
+                    restore_diagnostics->phase("diagnostic_reader_open",control_open_begin,restore_trace_now_ns());
+                    const uint64_t raw_begin=restore_trace_now_ns();restore_diagnostics->set_mode(restore_diagnostic_capture::raw_read);
+                    try {
+                        const auto raw=cache.storage_reader->diagnostic_raw_read();
+                        restore_diagnostics->set_control("raw_read",server_auto_ssd::storage_metrics_json(raw));
+                    } catch(const std::exception &e) {restore_diagnostics->set_control_error("raw_read",e.what());}
+                    const uint64_t raw_end=restore_trace_now_ns();restore_diagnostics->phase("raw_read_control",raw_begin,raw_end);
+                    const uint64_t hash_begin=restore_trace_now_ns();restore_diagnostics->set_mode(restore_diagnostic_capture::hash_only);
+                    const auto hash=cache.storage_reader->verify_all();
+                    restore_diagnostics->set_control("hash_only",server_auto_ssd::storage_metrics_json(hash));
+                    const uint64_t hash_end=restore_trace_now_ns();restore_diagnostics->phase("hash_only_control",hash_begin,hash_end);
+                    cache.storage_reader->cancel_and_drain();cache.storage_reader.reset();
+                    restore_diagnostic_control_us=ggml_time_us()-controls_start;
+                    restore_diagnostics->set_mode(restore_diagnostic_capture::full_restore);
+                    const auto open_start=ggml_time_us();const uint64_t open_begin=restore_trace_now_ns();
+                    restore_full_begin_ns=open_begin;
+                    if(!cache.cached_metadata(metadata,reason,"",!private_epoch,&diagnostic_trace_options)){
+                        restore_diagnostics->set_control_error("full_restore_open",reason.c_str());miss_reason=reason;continue;}
+                    const uint64_t open_end=restore_trace_now_ns();restore_diagnostics->phase("chosen_reader_open",open_begin,open_end);
+                    restore_diagnostic_extra_open_us=ggml_time_us()-open_start;
+                }
                 size_t nread=0,npacked=0;using restore_ptr=std::unique_ptr<llama_state_seq_restore_plan,decltype(&llama_state_seq_restore_plan_free)>;const auto start=ggml_time_us();
                 const auto layout=cache.framed_state?auto_ssd_read_layout(cache,metadata):auto_ssd_restore_layout{};
+                const uint64_t native_prepare_begin_ns=restore_trace_now_ns();
                 restore_ptr plan(cache.framed_state?
                     llama_state_seq_prepare_stream(ctx_tgt,cache.storage_reader,cache.state.u8string().c_str(),slot.id,packed.data(),packed.size(),&npacked,&nread,0,layout.target,private_epoch):
                     llama_state_seq_prepare_storage_legacy_file(ctx_tgt,cache.state.u8string().c_str(),slot.id,packed.data(),packed.size(),&npacked,&nread),llama_state_seq_restore_plan_free);
                 if(!plan || npacked!=packed.size() || !restored.validate(ctx_tgt)){miss_reason="native snapshot validation failed";continue;}
+                if(restore_diagnostics && restore_full_begin_ns)restore_diagnostics->phase("native_prepare",native_prepare_begin_ns,restore_trace_now_ns());
                 std::vector<llama_storage::workspace_ticket> checkpoint_workspace;
                 server_prompt restored_prompt;restored_prompt.tokens=std::move(restored);
                 const size_t restored_checkpoint_bytes=cache.framed_state?
@@ -5643,11 +5790,18 @@ private:
                             else if(kind==SERVER_PROMPT_STATE_MAIN){if(llama_state_seq_restore_plan_commit(plan.get())!=nread)throw std::runtime_error("native target commit failed");}
                             else if(llama_state_seq_restore_plan_commit(draft_plan.get())!=draft_commit_bytes)throw std::runtime_error("native draft commit failed");
                         }};
-                    if(!server_prompt_restore_transaction({nullptr,nread},{nullptr,draft_commit_bytes},{appendix.spec.data(),appendix.spec.size()},io))throw std::runtime_error("speculative SSD transaction rejected before commit");
+                    const uint64_t commit_begin_ns=restore_trace_now_ns();
+                    const bool transaction_ok=server_prompt_restore_transaction({nullptr,nread},{nullptr,draft_commit_bytes},{appendix.spec.data(),appendix.spec.size()},io);
+                    const uint64_t commit_end_ns=restore_trace_now_ns();
+                    if(restore_diagnostics && restore_full_begin_ns)restore_diagnostics->phase("paired_commit",commit_begin_ns,commit_end_ns);
+                    if(!transaction_ok)throw std::runtime_error("speculative SSD transaction rejected before commit");
                 }else{
                     if(cache.framed_state && layout.has_spec)throw std::runtime_error("unexpected speculative state in ordinary snapshot");
                     if(!llama_state_seq_stream_prepare_publication(plan.get()))throw std::runtime_error("snapshot verification failed before publication");
-                    commit_started=true;if(llama_state_seq_restore_plan_commit(plan.get())!=nread)throw std::runtime_error("native prefix commit failed");
+                    const uint64_t commit_begin_ns=restore_trace_now_ns();commit_started=true;
+                    const size_t committed_bytes=llama_state_seq_restore_plan_commit(plan.get());const uint64_t commit_end_ns=restore_trace_now_ns();
+                    if(restore_diagnostics && restore_full_begin_ns)restore_diagnostics->phase("native_commit",commit_begin_ns,commit_end_ns);
+                    if(committed_bytes!=nread)throw std::runtime_error("native prefix commit failed");
                 }
                 if(candidate.keep<candidate.tokens && dense){
                     auto *memory=llama_get_memory(ctx_tgt);
@@ -5670,8 +5824,38 @@ private:
                 cache.last_capture=candidate.hash;auto_ssd_restore_committed=true;
                 for(auto &x:auto_ssd_targets)if(x.kind==cache.kind && x.hash==candidate.hash)x.pending=false;
                 if(cache.framed_state && cache.storage_reader){
-                    record_storage_restore(cache,private_epoch,slot.prompt_cache_reason,(ggml_time_us()-restore_started)/1000.0,candidate.keep,
-                        llama_state_seq_stream_get_metrics(plan.get()),llama_state_seq_stream_get_metrics(draft_plan.get()));
+                    const uint64_t full_end_ns=restore_trace_now_ns();
+                    auto reader_metrics=cache.storage_reader->metrics();
+                    server_auto_ssd::json diagnostic_summary=server_auto_ssd::json::object();
+                    if(restore_diagnostics && restore_full_begin_ns){
+                        restore_diagnostics->phase("full_restore",restore_full_begin_ns,full_end_ns);
+                        const uint64_t cleanup_begin_ns=restore_trace_now_ns();cache.storage_reader->cancel_and_drain();
+                        reader_metrics=cache.storage_reader->metrics();cache.storage_reader.reset();
+                        const uint64_t cleanup_end_ns=restore_trace_now_ns();restore_diagnostics->phase("reader_cleanup_unregister_and_free",cleanup_begin_ns,cleanup_end_ns);
+                        const auto full_metrics_json=server_auto_ssd::storage_metrics_json(reader_metrics);
+                        restore_diagnostics->set_control("full_restore",full_metrics_json);
+                        const char *pin_env=std::getenv("GGML_STORAGE_PIN_STAGING");
+                        restore_diagnostics->set_control("storage_pinning",{{"enabled",!(pin_env && std::strcmp(pin_env,"0")==0)},
+                            {"environment_value",pin_env?pin_env:"unset"},{"registration_ms",reader_metrics.staging_pin_ms},
+                            {"registered_bytes",reader_metrics.staging_pinned_bytes}});
+                        const int64_t inclusive_us=ggml_time_us()-restore_started;
+                        const double excluded_ms=double(restore_diagnostic_control_us+restore_diagnostic_extra_open_us)/1000.0;
+                        const double inclusive_ms=double(std::max<int64_t>(0,inclusive_us))/1000.0;
+                        const double measured_ms=std::max(0.0,inclusive_ms-excluded_ms);
+                        restore_diagnostics->set_control("timing",{{"end_to_end_including_diagnostics_ms",inclusive_ms},
+                            {"diagnostic_controls_and_extra_open_excluded_ms",excluded_ms},{"restore_operation_ms_excluding_diagnostics",measured_ms}});
+                        const auto snapshot=server_auto_ssd::json{{"file",cache.state.u8string()},
+                            {"descriptor",server_auto_ssd::storage_json(cache.storage_state)}};
+                        const bool trace_written=restore_diagnostics->write(snapshot,cache.model_id.c_str(),cache.kind.c_str(),full_metrics_json);
+                        diagnostic_summary=restore_diagnostics->summary();diagnostic_summary["trace_write_succeeded"]=trace_written;
+                        if(!trace_written)SRV_WRN("auto_ssd restore diagnostics trace write failed: %s\n",restore_diagnostics->path().u8string().c_str());
+                        record_storage_restore(cache,private_epoch,slot.prompt_cache_reason,measured_ms,candidate.keep,
+                            llama_state_seq_stream_get_metrics(plan.get()),llama_state_seq_stream_get_metrics(draft_plan.get()),reader_metrics,diagnostic_summary);
+                    }else{
+                        cache.storage_reader->cancel_and_drain();reader_metrics=cache.storage_reader->metrics();
+                        record_storage_restore(cache,private_epoch,slot.prompt_cache_reason,(ggml_time_us()-restore_started)/1000.0,candidate.keep,
+                            llama_state_seq_stream_get_metrics(plan.get()),llama_state_seq_stream_get_metrics(draft_plan.get()),reader_metrics);
+                    }
                 }
                 SRV_INF("auto_ssd restored: model=%s kind=%s tokens=%zu saved_tokens=%zu requested_tokens=%zu new_tokens=%zu replaced_live_common=%zu bytes=%zu ms=%.3f native_prepare_and_commit_ms=%.3f\n",cache.model_id.c_str(),cache.kind.c_str(),candidate.keep,candidate.tokens,task.tokens.size(),server_auto_ssd::uncached_tokens(task.tokens.size(),candidate.keep),live_common,nread,(ggml_time_us()-restore_started)/1000.0,(ggml_time_us()-start)/1000.0);return true;
             }

@@ -159,7 +159,7 @@
     }
   ],
   "limitations": [
-    "Initial agreed candidate only, not native selected calibration profile or matched runtime80%gate.",
+    "Initial agreed candidate only, not native selected calibration profile or matched runtime95%gate.",
     "Timed repeated sequential sweeps; bytes transferred exceed file size. Not a matched single-pass snapshot export/restore.",
     "-Su bypasses OS caching but does not enforce write-through; explicit final FlushFileBuffers time recorded separately after process exit.",
     "One5-second window per size/direction; no sustained/SLC-exhaustion/thermal-throttling qualification or absence claim.",
@@ -207,5 +207,18 @@
     "speed_code_source": "https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/ns-ntddk-_pci_express_link_status_register",
     "c_drive_measured_rate": null,
     "interpretation": "Both controllers negotiate PCIe3.0 x4, matching their reported maximum generation/width. D measured approximately3.2GB/s read is consistent with this interface; properties show no lower-generation/narrow-link fallback. This alone does not isolate the throughput bottleneck. C was not benchmarked."
+  },
+  "current_runtime_acceptance_policy": {
+    "threshold": 0.95,
+    "caller_may_lower_threshold": false,
+    "source": "Owner amendment to master line146; currentSHA256007c7c13df2d12a739f907848a96e1d8326061f44ed1d7a1f5a42521142f471f",
+    "raw_measurements_reexecuted": false
+  },
+  "resource_guard_scope": {
+    "recorded_initial_guard": "2GiB Windows available +192MiB combined DiskSpd/harness resident limit",
+    "initial_system_commit_headroom_recorded": false,
+    "initial_full_runtime_acceptance_guard_verified": false,
+    "native_io_policy_separate": "512MiB emergency available floor,14GB owned RSS,shared192MiB tickets",
+    "future_runtime_acceptance_guard": "External process-tree2GiBAvailable +192MiBsystemcommitheadroom with actualreceipt/minima; do not infer from native floor"
   }
 }

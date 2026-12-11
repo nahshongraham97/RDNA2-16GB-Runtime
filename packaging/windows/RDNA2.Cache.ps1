@@ -279,13 +279,15 @@ function New-Rdna2CachePolicy {
   $entry=@{model_id=$id;identity=$identity;fingerprint=(Get-Rdna2CacheTextHash (ConvertTo-Rdna2CacheJson $identity));soft=$soft;max_model_bytes=[int64]80000000000}
   $entry.cache_dir=Join-Path (Join-Path $cache 'models') (Get-Rdna2CacheTextHash $id)
   [void][IO.Directory]::CreateDirectory($entry.cache_dir)
-  $entries=@($entry)
+  $nativeDerived=[bool](Get-Rdna2CacheValue (Get-Rdna2CacheValue $Preset 'ini') 'ple' '')
+  $entries=@();if(!$nativeDerived){$entries=@($entry)}
   # Schema 4 carries only validated stable model identities. Every model gets
   # its own 80 GB allowance, even though all namespaces share one root folder.
   $policy=@{schema=[int64]4;prefix_mode='incremental_pre_prompt_v1';cache_dir=$cache;max_file_bytes=[int64]80000000000;max_model_bytes=[int64]80000000000;reserve_ram_bytes=[int64]536870912;entries=$entries}
+  if($nativeDerived){$policy.native_derived_models=@($id)}
   Write-Rdna2CacheAtomic $PolicyPath (ConvertTo-Rdna2CacheJson $policy)
-  $selected=@($entries|Where-Object{$_.model_id -ceq $id})[0]
-  return [pscustomobject]@{Enabled=$true;PolicyPath=$PolicyPath;CacheDirectory=$cache;Fingerprint=$selected.fingerprint;Environment=@{MSTY_AUTO_SSD_CACHE_DISABLED='0';MSTY_AUTO_SSD_CACHE_POLICY=$PolicyPath};Reason='Native incremental SSD prefix caching enabled; resource/identity/prefix refusals use normal prefill';Schema=4;SelectedModelId=$id;InactiveModelEntries=0}
+  $fingerprint=if($nativeDerived){''}else{$entry.fingerprint}
+  return [pscustomobject]@{Enabled=$true;PolicyPath=$PolicyPath;CacheDirectory=$cache;Fingerprint=$fingerprint;NativeDerivedIdentity=$nativeDerived;Environment=@{MSTY_AUTO_SSD_CACHE_DISABLED='0';MSTY_AUTO_SSD_CACHE_POLICY=$PolicyPath};Reason='Native incremental SSD prefix caching enabled; resource/identity/prefix refusals use normal prefill';Schema=4;SelectedModelId=$id;InactiveModelEntries=0}
  }catch{
   return [pscustomobject]@{Enabled=$false;PolicyPath='';CacheDirectory=$CacheDirectory;Fingerprint='';Environment=$disabled;Reason=$_.Exception.Message;Schema=4;SelectedModelId=[string](Get-Rdna2CacheValue $Preset 'model_id' '');InactiveModelEntries=0}
  }finally{if($null -ne $locker){$locker.Dispose()}}

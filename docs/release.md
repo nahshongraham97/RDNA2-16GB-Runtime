@@ -45,16 +45,15 @@ first-run README, and the package/provenance manifests. Do not put source
 documentation, benchmark reports/images, historical packages, test fixtures,
 or build-audit scratch files in the user ZIP. Those remain in the GitHub source
 repository and linked release notes. Create the Windows ZIP with
-`packaging/windows/Create-PortableRelease.ps1`; it rejects a mismatched base
-runtime, copies the allowlisted files, regenerates the package manifest, runs
-the package-identity/preset checks, and emits an external SHA-256 file.
+`packaging/windows/Create-PortableRelease.ps1`; it rejects a mismatched tested
+baseline, copies the current native and matching SDK dependency closure, regenerates
+the package manifest, and emits an external SHA-256 file.
 
 The fork's versioned Windows HIP bundle is published by
-`.github/workflows/portable-windows-release.yml`. That workflow reuses the
-owner-verified v0.2.1 runtime binaries, applies the current portable launcher,
-32-model preset catalog and Msty patcher, runs the launcher/catalog checks, and
-publishes only the curated ZIP and its SHA-256 alongside the linked report in
-the release body. `release-dispatch.yml` excludes `*-HIP-Runtime` tags so these
+`.github/workflows/portable-windows-release.yml`. That manual workflow validates the staged
+v0.2.3 archive, exact source commit, every manifest hash and the passed owner
+qualification gate before publishing the curated ZIP and SHA-256. It never
+reuses the old v0.2.1 binaries or rebuilds a different native runtime. `release-dispatch.yml` excludes `*-HIP-Runtime` tags so these
 fork packages do not enter the upstream multi-platform llama.cpp build matrix.
 
 ## Version
@@ -175,3 +174,17 @@ These commands are verification steps, not a statement that the checks have
 passed. Local tests also do not demonstrate a hosted runner interruption or a
 complete release publication; those require observing the corresponding Actions
 run.
+
+## v0.2.3 owner-tested Windows package
+
+The v0.2.3 recipe accepts the tested build directory, matching TheRock 10.2 SDK, verified notice-text package, nine-artifact baseline fingerprint, a fresh D: output directory and the exact packaging commit. It never builds or starts a model. It checks the baseline hashes, follows native PE imports, adds explicitly dynamic COMGR/HIPRTC libraries, and copies matching gfx1030 rocBLAS/kernel-pack data with their relative layout. Older package DLLs are never copied. The notice package supplies verified license texts only.
+
+Example (PowerShell; paths are deliberately explicit):
+
+```powershell
+./packaging/windows/Create-PortableRelease.ps1 -BuildDirectory D:/Codex/work/RDNA2-16GB-Runtime/build/live-rocm102 -SdkDirectory D:/Codex/work/RDNA2-16GB-Runtime/toolchain/rocm-10.2.0-gfx103x -NoticePackage D:/Codex/RDNA2-16GB-Windows-HIP-gfx1030-v0.2.2 -BaselineManifest D:/Codex/work/RDNA2-16GB-Runtime/evidence/phase1-20261210/phase1-closeout/phase1-runtime-baseline-manifest.json -OutputDirectory D:/Codex/work/release-v0.2.3-fresh -SourceCommit <full-packaging-commit>
+```
+
+Python 3.10+ is required on the packaging machine. No model/projector/PLE weights are included. Without a GateReceipt, build-provenance explicitly marks the package pending; this allows construction while qualification runs, but is not release approval. A final JSON GateReceipt must state status=passed and build_source_commit=0745953c36a14e646d4e44d7d7ea1525d3946dfd and identify the owner's qualification evidence. Regenerate to a fresh directory with -GateReceipt after the final packaging commit and gates. The publication workflow is manual-only: it takes a staged prepared asset, verifies its checksum, all manifest hashes, source commit and passed gate; it cannot silently reuse v0.2.1 binaries or trigger the old upstream build matrix. Root owns commit, staging and publication.
+
+The package-only runtime environment removes the stale GGML_CUDA_DISABLE_GRAPHS=1 override to match current tested graph reuse. The exact removed value is recorded in provenance; no installed launcher configuration or saved preset is edited. A qualified package also requires clean, committed packaging inputs; pending preparation records packaging_source_dirty explicitly.

@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -16,8 +17,12 @@
 namespace llama_storage_adapter_detail {
 using register_fn=llama_storage::staging_register_callback;
 using unregister_fn=llama_storage::staging_unregister_callback;
+static bool staging_pin_enabled() noexcept {
+    const char * value=std::getenv("GGML_STORAGE_PIN_STAGING");
+    return !(value && value[0]=='0' && value[1]=='\0');
+}
 static bool staging_callbacks(ggml_tensor * tensor,register_fn & reg,unregister_fn & unreg) {
-    if (!tensor) return false;
+    if (!tensor || !staging_pin_enabled()) return false;
     auto * backing=tensor; while (backing->view_src) backing=backing->view_src;
     if (!backing->buffer || ggml_backend_buffer_is_host(backing->buffer)) return false;
     auto * buft=ggml_backend_buffer_get_type(backing->buffer);

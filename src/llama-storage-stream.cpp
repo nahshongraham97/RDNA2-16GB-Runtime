@@ -120,6 +120,7 @@ using steady=std::chrono::steady_clock;
 constexpr uint64_t maximum_file_bytes=80000000000ull;
 constexpr uint64_t frame_magic=0x314b524d54534c4cull;
 double ms(steady::time_point from){return std::chrono::duration<double,std::milli>(steady::now()-from).count();}
+uint64_t monotonic_ns(steady::time_point t){return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count());}
 uint64_t rounded(uint64_t value,uint64_t alignment){if(!alignment || value>maximum_file_bytes-(alignment-1))throw std::runtime_error("storage aligned size overflow");return (value+alignment-1)/alignment*alignment;}
 void put64(unsigned char*p,uint64_t n){for(unsigned i=0;i<8;++i)p[i]=(unsigned char)(n>>(8*i));}
 uint64_t get64(const unsigned char*p){uint64_t n=0;for(unsigned i=0;i<8;++i)n|=uint64_t(p[i])<<(8*i);return n;}
@@ -207,7 +208,7 @@ struct aligned_bytes {
     aligned_bytes(const aligned_bytes&)=delete;
 };
 struct io_job {
-    unsigned char*data=nullptr;uint64_t offset=0;size_t bytes=0,submitted=0,pending=0,submitting=0;
+    unsigned char*data=nullptr;uint64_t index=0,offset=0;size_t bytes=0,submitted=0,pending=0,submitting=0;
     steady::time_point available={};
     bool active=false;void*owner=nullptr;void(*completion)(void*,bool)noexcept=nullptr;
 };
@@ -215,11 +216,11 @@ class io_queue {
     HANDLE file;bool writing;size_t block,depth;
     win_handle port;workspace_ticket overhead;
     enum class request_phase {free,submitting,pending};
-    struct request{OVERLAPPED ov={};io_job*job=nullptr;DWORD bytes=0;request_phase phase=request_phase::free;};
+    struct request{OVERLAPPED ov={};io_job*job=nullptr;DWORD bytes=0;uint64_t index=0,offset=0;steady::time_point trace_start={};request_phase phase=request_phase::free;};
     std::vector<request> requests;std::vector<io_job*> jobs,completed;
     std::mutex mutex;std::condition_variable changed;std::thread worker;
     bool stopping=false,failed=false;size_t pending=0,submitting=0;
-    llama_storage_abort_callback abort;void*abort_data;
+    llama_storage_abort_callback abort;void*abort_data;storage_trace_sink trace_sink;void*trace_data;uint32_t read_trace_stage;
     uint64_t transferred=0;steady::time_point first_submit={},last_complete={},first_api_start={};
     steady::time_point accounted={};uint64_t request_count=0,peak_pending=0,guard_count=0,chunks=0;
     double weighted_pending=0,holes=0,ready_holes=0,empty_time=0,guard_time=0,submit_time=0,completion_wait=0,gap_sum=0,gap_max=0;
@@ -279,12 +280,12 @@ class io_queue {
                         io_job*j=nullptr;
                         {const auto found=std::find_if(jobs.begin(),jobs.end(),[](io_job*value){return value->submitted<value->bytes;});if(found==jobs.end())break;j=*found;}
                         r.ov={};const uint64_t offset=j->offset+j->submitted;r.ov.Offset=DWORD(offset);r.ov.OffsetHigh=DWORD(offset>>32);
-                        r.bytes=DWORD(std::min(block,j->bytes-j->submitted));r.job=j;r.phase=request_phase::submitting;
+                        r.bytes=DWORD(std::min(block,j->bytes-j->submitted));r.job=j;r.index=j->index;r.offset=offset;r.trace_start={};r.phase=request_phase::submitting;
                         auto*const data=j->data+j->submitted;++j->submitting;++submitting;peak_submitting=std::max<uint64_t>(peak_submitting,submitting);
                         // Once-only queries happen BEFORE the existing API timer.
                         // No per-call system query, buffer touch or queue-policy change.
                         sample_before_write();const uint64_t pending_before=pending;
-                        const auto submit_start=steady::now();if(first_api_start==steady::time_point{})first_api_start=submit_start;
+                        const auto submit_start=steady::now();if(trace_sink && !writing)r.trace_start=submit_start;if(first_api_start==steady::time_point{})first_api_start=submit_start;
                         // Requests/jobs/backing storage have fixed lifetimes. The worker
                         // is the sole submitter AND completion consumer: an immediate
                         // completion queues until accepted accounting below is complete.
@@ -323,23 +324,26 @@ class io_queue {
             DWORD bytes=0;ULONG_PTR key=0;OVERLAPPED*done=nullptr;
             const auto wait_start=steady::now();const BOOL ok=GetQueuedCompletionStatus(port.value,&bytes,&key,&done,20);const DWORD completion_error=ok?ERROR_SUCCESS:GetLastError();const double waited=ms(wait_start);
             if(!done){std::lock_guard<std::mutex>lock(mutex);completion_wait+=waited;if(!ok && completion_error!=WAIT_TIMEOUT){failed=true;stopping=true;}continue;}
+            uint64_t event_index=0,event_offset=0,event_bytes=0;steady::time_point event_start={},event_end={};bool trace_event=false;
             {std::lock_guard<std::mutex> lock(mutex);completion_wait+=waited;auto found=std::find_if(requests.begin(),requests.end(),[&](const request&r){return &r.ov==done;});
                 if(found==requests.end() || !found->job || found->phase!=request_phase::pending || key!=1){failed=true;stopping=true;continue;}
                 account(steady::now());auto*j=found->job;--j->pending;--pending;transferred+=bytes;++completion_packets;
                 last_complete=steady::now();
+                if(trace_sink && !writing && found->trace_start!=steady::time_point{}){event_index=found->index;event_offset=found->offset;event_bytes=bytes;event_start=found->trace_start;event_end=last_complete;trace_event=true;}
                 if(!ok || bytes!=found->bytes){failed=true;stopping=true;}found->job=nullptr;found->phase=request_phase::free;
             }
+            if(trace_event)trace_sink(trace_data,read_trace_stage,event_index,event_offset,event_bytes,monotonic_ns(event_start),monotonic_ns(event_end));
         }
         changed.notify_all();
     }
 public:
-    io_queue(HANDLE h,bool write,size_t io_block,size_t qd,size_t slots,const stream_options&o):file(h),writing(write),block(io_block),depth(qd),
+    io_queue(HANDLE h,bool write,size_t io_block,size_t qd,size_t slots,const stream_options&o,uint32_t read_stage=storage_trace_read):file(h),writing(write),block(io_block),depth(qd),
         // Charge both fixed queue diagnostics and their result-metrics copy.
         // exact_io associates the metadata caller with this same port. It
         // may remain runnable during export/parse; allow that caller AND the
         // sole completion worker, without adding threads or changing I/O QD.
         port(CreateIoCompletionPort(h,nullptr,1,2)),overhead(shared_workspace().try_acquire(mib+65536+slots*sizeof(io_job*)+qd*sizeof(request)+2*sizeof(write_submit_diagnostics))),
-        abort(o.abort),abort_data(o.abort_data){
+        abort(o.abort),abort_data(o.abort_data),trace_sink(o.trace_sink),trace_data(o.trace_data),read_trace_stage(read_stage){
         priority_error=normal_io_priority(h);
         require(port.value && port.value!=INVALID_HANDLE_VALUE && bool(overhead),"storage IOCP resources unavailable");requests.resize(qd);jobs.reserve(slots);completed.reserve(slots);
     }
@@ -649,7 +653,8 @@ struct stream_reader::impl {
                 if(closing || failed)return;for(auto&s:slots)if(s.busy && s.io_done && !s.hashing && !s.ready){s.hashing=true;selected=&s;break;}}
             if(!selected)continue;auto&s=*selected;auto*data=s.job.data;
             integrity::borrowed_chunk chunk{data,s.logical,s.index,s.index*expected.chunk_bytes,&pool->reservation};digest32 actual;
-            const auto work_start=steady::now();const auto status=hasher.hash(chunk,actual,stopped,this);const double work_elapsed=ms(work_start);
+            const auto work_start=steady::now();const auto status=hasher.hash(chunk,actual,stopped,this);const auto work_end=steady::now();const double work_elapsed=std::chrono::duration<double,std::milli>(work_end-work_start).count();
+            if(options.trace_sink)options.trace_sink(options.trace_data,storage_trace_hash,s.index,s.job.offset,s.logical,monotonic_ns(work_start),monotonic_ns(work_end));
             bool ok=status==integrity::status::ok && integrity::constant_time_equal(actual,table[size_t(s.index)]);
             if(ok)for(size_t i=s.logical;i<s.job.bytes;++i)if(data[i]){ok=false;break;}
             const auto authenticated=steady::now();
@@ -788,7 +793,7 @@ struct stream_reader::impl {
     ~impl(){cancel();}
     void check(){require(!failed && !closing && !aborted(options.abort,options.abort_data) && !io->error(),"storage source cancelled or failed integrity/I/O");}
     void schedule(slot&s,uint64_t index){
-        s.index=index;s.logical=size_t(std::min<uint64_t>(expected.chunk_bytes,expected.logical_bytes-index*expected.chunk_bytes));
+        s.index=index;s.logical=size_t(std::min<uint64_t>(expected.chunk_bytes,expected.logical_bytes-index*expected.chunk_bytes));s.job.index=index;
         s.busy=true;s.io_done=s.hashing=s.ready=false;s.users=0;
         s.job.data=pool->data+size_t(&s-slots.data())*stride;s.job.offset=index*expected.chunk_bytes;s.job.bytes=size_t(rounded(s.logical,expected.alignment_bytes));s.job.available=steady::now();io->submit(s.job);
     }
@@ -798,7 +803,7 @@ struct stream_reader::impl {
         for(auto&s:slots)if(s.busy && s.index==index){target=&s;break;}
         if(!target){
             auto available=[&]()->slot*{for(auto&s:slots)if(!s.busy || (s.ready && !s.users))return &s;return nullptr;};
-            while(!(target=available())){check();changed.wait_for(lock,std::chrono::milliseconds(10));}
+            while(!(target=available())){check();const auto wait_start=steady::now();changed.wait_for(lock,std::chrono::milliseconds(10));measured.slot_wait_ms+=std::chrono::duration<double,std::milli>(steady::now()-wait_start).count();++measured.slot_wait_events;}
             schedule(*target,index);
         }
         // Metadata requests name only their demanded leaf; bulk calls bound
@@ -810,7 +815,7 @@ struct stream_reader::impl {
             auto available=std::find_if(slots.begin(),slots.end(),[&](const slot&s){return &s!=target && (!s.busy || (s.ready && !s.users && s.index<index));});
             if(available==slots.end())break;schedule(*available,future);
         }
-        while(!target->ready){check();changed.wait_for(lock,std::chrono::milliseconds(10));}
+        while(!target->ready){check();const auto wait_start=steady::now();changed.wait_for(lock,std::chrono::milliseconds(10));measured.verified_leaf_wait_ms+=std::chrono::duration<double,std::milli>(steady::now()-wait_start).count();++measured.verified_leaf_wait_events;}
         ++target->users;return *target;
     }
     void release(slot&s)noexcept{{std::lock_guard<std::mutex>lock(mutex);if(s.users)--s.users;}changed.notify_all();}
@@ -844,7 +849,7 @@ struct stream_reader::impl {
             (sequential_view_end==expected.logical_bytes && sequential_view_end%expected.chunk_bytes!=0);
         const uint64_t last_prefetch_leaf=eligible_view_leaves?std::max(last_requested_leaf,eligible_view_leaves-1):last_requested_leaf;
         while(bytes){const auto index=offset/expected.chunk_bytes;auto&s=get(index,bulk_lookahead?last_prefetch_leaf:index);const size_t within=size_t(offset-index*expected.chunk_bytes),n=size_t(std::min<uint64_t>(bytes,s.logical-within));
-            try{const auto start=steady::now();consumer(offset,s.job.data+within,n);consumer_ms+=ms(start);}catch(...){release(s);throw;}release(s);offset+=n;bytes-=n;}check();
+            try{const auto start=steady::now();consumer(offset,s.job.data+within,n);const auto end=steady::now();consumer_ms+=std::chrono::duration<double,std::milli>(end-start).count();if(options.trace_sink)options.trace_sink(options.trace_data,storage_trace_copy,s.index,offset,n,monotonic_ns(start),monotonic_ns(end));}catch(...){release(s);throw;}release(s);offset+=n;bytes-=n;}check();
     }
     stream_metrics metrics(){stream_metrics result;{std::lock_guard<std::mutex>lock(mutex);result=measured;}result.logical_bytes=expected.logical_bytes;result.physical_bytes=expected.physical_bytes;
         result.read_bytes+=io->bytes();result.read_io_ms=io->duration_ms();result.total_ms=ms(begin);result.copy_ms=consumer_ms;
@@ -853,6 +858,35 @@ struct stream_reader::impl {
             all_authenticated=authenticated_leaves==expected.leaf_count && std::all_of(slots.begin(),slots.end(),[](const slot&s){return !s.busy || (s.ready && s.io_done && !s.hashing);});}
         if(all_authenticated && !result.io_pending_requests && !result.io_submitting_requests){const auto complete=io->last_completion();result.authentication_tail_ms=complete==steady::time_point{}?0:std::max(0.0,std::chrono::duration<double,std::milli>(authenticated-complete).count());}
         result.workspace_peak_bytes=shared_workspace().snapshot().peak_reserved_bytes;return result;}
+    struct raw_completion_state{std::mutex mutex;std::condition_variable changed;std::vector<unsigned char> done;size_t completed=0;bool failed=false;explicit raw_completion_state(size_t n):done(n,0){}};
+    struct raw_completion_slot{raw_completion_state * state=nullptr;size_t index=0;};
+    static void raw_complete(void * arg,bool ok)noexcept{auto & slot=*static_cast<raw_completion_slot*>(arg);auto & state=*slot.state;{std::lock_guard<std::mutex> lock(state.mutex);if(!state.done[slot.index]){state.done[slot.index]=1;++state.completed;}if(!ok)state.failed=true;}state.changed.notify_one();}
+    stream_metrics diagnostic_raw_read(){
+        require(!failed && !closing && !aborted(options.abort,options.abort_data),"raw diagnostic reader is cancelled or failed");{std::lock_guard<std::mutex> lock(mutex);require(std::none_of(slots.begin(),slots.end(),[](const slot & s){return s.busy;}),"raw storage diagnostic requires an idle reader before consumer/prefetch work");}
+        require(measured.profile.read.mode==LLAMA_STORAGE_UNBUFFERED && expected.alignment_bytes%measured.profile.alignment_bytes==0,"raw storage diagnostic requires the pinned generation's aligned unbuffered profile");
+        const size_t block=measured.io_block_bytes;const size_t qd=std::max<uint32_t>(1,measured.io_queue_depth);
+        require(block>=expected.alignment_bytes && block%expected.alignment_bytes==0,"raw diagnostic block differs from the pinned profile alignment");
+        require(qd<=workspace_limit_bytes/block,"raw storage ring exceeds the shared workspace bound");
+        auto slot_ticket=shared_workspace().try_acquire(qd*(sizeof(io_job)+sizeof(raw_completion_slot)+sizeof(unsigned char))+256);require(bool(slot_ticket),"raw diagnostic slot workspace is busy");
+        FILE_ID_INFO original={},reopened={};require(GetFileInformationByHandleEx(file.value,FileIdInfo,&original,sizeof(original))!=FALSE,"raw diagnostic source identity unavailable");
+        win_handle raw(ReOpenFile(file.value,GENERIC_READ,FILE_SHARE_READ,FILE_FLAG_OVERLAPPED|FILE_FLAG_SEQUENTIAL_SCAN|FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_NO_BUFFERING));
+        require(raw.value!=INVALID_HANDLE_VALUE && GetFileInformationByHandleEx(raw.value,FileIdInfo,&reopened,sizeof(reopened)) &&
+            original.VolumeSerialNumber==reopened.VolumeSerialNumber && std::memcmp(original.FileId.Identifier,reopened.FileId.Identifier,16)==0,"raw diagnostic did not reopen the same pinned DATA file");validate_file(raw.value,parent.name);
+        aligned_bytes ring(block*qd);raw_completion_state completions(qd);std::vector<raw_completion_slot> bindings(qd);std::vector<io_job> jobs(qd);
+        for(size_t i=0;i<qd;++i){bindings[i]={&completions,i};jobs[i].owner=&bindings[i];jobs[i].completion=raw_complete;}
+        io_queue raw_io(raw.value,false,block,qd,qd,options,storage_trace_raw_read);raw_io.start();
+        const auto started=steady::now();const uint64_t block_count=(expected.physical_bytes+block-1)/block;uint64_t submitted=0,completed=0;size_t active=0;
+        auto refill=[&](size_t slot){if(submitted>=block_count)return;auto & job=jobs[slot];job.data=ring.data+slot*block;job.index=submitted;job.offset=submitted*block;job.bytes=size_t(std::min<uint64_t>(block,expected.physical_bytes-job.offset));job.available=steady::now();raw_io.submit(job);++submitted;++active;};
+        for(size_t i=0;i<std::min<uint64_t>(qd,block_count);++i)refill(i);
+        while(completed<block_count){size_t slot=qd;{std::unique_lock<std::mutex> lock(completions.mutex);completions.changed.wait(lock,[&]{return completions.completed!=0 || completions.failed;});if(completions.failed)throw std::runtime_error("raw diagnostic read failed");for(size_t i=0;i<qd;++i)if(completions.done[i]){slot=i;completions.done[i]=0;--completions.completed;break;}}
+            require(slot<qd && active,"raw diagnostic completion state invalid");--active;++completed;refill(slot);
+        }
+        raw_io.drain();require(!failed && !closing && !aborted(options.abort,options.abort_data),"raw diagnostic reader is cancelled or failed");
+        raw_io.cancel_and_drain();stream_metrics result;result.logical_bytes=expected.logical_bytes;result.physical_bytes=expected.physical_bytes;
+        result.read_bytes=raw_io.bytes();result.profile=measured.profile;result.io_mode=LLAMA_STORAGE_UNBUFFERED;result.io_block_bytes=uint32_t(block);result.io_queue_depth=uint32_t(qd);
+        result.total_ms=std::chrono::duration<double,std::milli>(steady::now()-started).count();result.read_io_ms=raw_io.duration_ms();
+        result.workspace_peak_bytes=shared_workspace().snapshot().peak_reserved_bytes;raw_io.trace(result);return result;
+    }
     stream_metrics verify(){check();for(uint64_t i=0;i<expected.leaf_count;++i){bool done;{std::lock_guard<std::mutex>lock(mutex);done=verified[size_t(i)]!=0;}if(!done){auto&s=get(i,expected.leaf_count-1,true);release(s);}}check();auto result=metrics();if(!verification_recorded){record_stream_transfer(result,LLAMA_STORAGE_READ,true,stream_transfer_stage::fully_verified,"all payload leaves verified; logical publication belongs to caller");verification_recorded=true;}return result;}
     void cancel()noexcept{closing=true;changed.notify_all();if(io)io->cancel_and_drain();for(auto&worker:workers)if(worker.joinable())worker.join();if(!verification_recorded && io && file.value!=INVALID_HANDLE_VALUE){verification_recorded=true;try{auto result=metrics();record_stream_transfer(result,LLAMA_STORAGE_READ,false,stream_transfer_stage::failed_or_cancelled,"reader cancelled or incomplete; no logical publication");}catch(...){}}file.close();}
 };
@@ -875,6 +909,7 @@ void stream_reader::prefetch_view_begin(uint64_t view_begin,uint64_t view_end){s
 stream_metrics stream_reader::metrics()const{return state->metrics();}
 bool stream_reader::pin_staging(staging_register_callback r,staging_unregister_callback u){return state->pin_staging(r,u);}
 void stream_reader::cancel_and_drain()noexcept{state->cancel();}
+stream_metrics stream_reader::diagnostic_raw_read(){return state->diagnostic_raw_read();}
 #else
 uint64_t stream_physical_size_bound(uint64_t,const stream_options&){throw std::runtime_error("native IOCP storage is unavailable; use legacy buffered storage");}
 struct stream_writer::impl{};struct stream_reader::impl{};
@@ -893,6 +928,7 @@ void stream_reader::visit_verified(uint64_t,uint64_t,const verified_consumer&){t
 void stream_reader::visit_verified_sequential(uint64_t,uint64_t,uint64_t,uint64_t,const verified_consumer&){throw std::runtime_error("native IOCP reader unavailable");}
 void stream_reader::prefetch_view_begin(uint64_t,uint64_t){throw std::runtime_error("native IOCP reader unavailable");}
 bool stream_reader::pin_staging(staging_register_callback,staging_unregister_callback){return false;}
+stream_metrics stream_reader::diagnostic_raw_read(){throw std::runtime_error("native IOCP storage is unavailable");}
 void stream_reader::cancel_and_drain()noexcept{}
 #endif
 }

@@ -2,7 +2,7 @@
 <text x="40" y="59" font-family="Segoe UI,sans-serif" font-size="35" font-weight="700" fill="#f3f1ef">Phase 2: independent raw-storage component</text>
 <text x="40" y="102" font-family="Segoe UI,sans-serif" font-size="24" font-weight="400" fill="#b0b5bf">D: X15 SSD 1TB | NVMe / NTFS | official Microsoft DiskSpd v2.3</text>
 <text x="40" y="139" font-family="Segoe UI,sans-serif" font-size="22" font-weight="400" fill="#b0b5bf">1 MiB blocks / QD 8 / 1 thread / unbuffered / normal I/O priority / 5-second sequential windows</text>
-<text x="40" y="182" font-family="Segoe UI,sans-serif" font-size="25" font-weight="700" fill="#efac78">PROVISIONAL — no runtime save/restore acceptance or 80% gate claimed</text>
+<text x="40" y="182" font-family="Segoe UI,sans-serif" font-size="25" font-weight="700" fill="#efac78">PROVISIONAL — no runtime save/restore acceptance or 95% gate claimed</text>
 <rect x="28" y="210" width="1264" height="458" fill="#191d24"/>
 <text x="48" y="246" font-family="Segoe UI,sans-serif" font-size="22" font-weight="700" fill="#e26761">Read</text>
 <text x="140" y="246" font-family="Segoe UI,sans-serif" font-size="22" font-weight="700" fill="#efac78">Write</text>

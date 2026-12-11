@@ -261,7 +261,8 @@ function patchSource(source) {
              !output.includes('path__namespace.join(rdna2AppData, "MstyStudio", "rdna2-runtime.json")')) {
     throw new Error('Existing Msty archive environment handoff is incomplete; app unchanged');
   }
-  return { source: output, alreadyPatched: !changed };
+  const auxiliary = require('./patch-preset-auxiliary.cjs').patchAuxiliaryPresetSource(output);
+  return { source: auxiliary.source, alreadyPatched: !changed && auxiliary.alreadyPatched };
 }
 
 function patchRendererSource(source) {
@@ -303,13 +304,14 @@ function patchMsty301RendererSource(source) {
   return { source: output, alreadyPatched: false };
 }
 
-function prepare(sourcePath, outputPath) {
+function prepare(sourcePath, outputPath, options = {}) {
   if (path.resolve(sourcePath) === path.resolve(outputPath)) throw new Error('Candidate output must differ from source');
   const old = asarTools.archive(sourcePath), fd = fs.openSync(sourcePath, 'r');
   try {
     const packed = asarTools.entries(old.header);
     const mods = [];
-    for (const [name, transform] of [[MAIN_ENTRY, patchSource], [RENDERER_ENTRY, patchRendererSource]]) {
+    const transforms = options.auxiliaryOnly ? [[MAIN_ENTRY, require('./patch-preset-auxiliary.cjs').patchAuxiliaryPresetSource]] : [[MAIN_ENTRY, patchSource], [RENDERER_ENTRY, patchRendererSource]];
+    for (const [name, transform] of transforms) {
       const found = packed.filter(([n, e]) => n === name && !e.unpacked && e.offset !== undefined);
       if (found.length !== 1) throw new Error('Unsupported Msty build: required app entry is missing or ambiguous: ' + name);
       const entry = found[0][1], result = transform(readEntry(fd, old, entry));

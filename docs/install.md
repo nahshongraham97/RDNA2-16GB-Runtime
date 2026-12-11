@@ -1,3 +1,9 @@
+# This fork's Windows RDNA2 portable runtime
+
+Use the Windows HIP bundle from [RDNA2-AgenticMemory.cpp releases](https://github.com/nahshongraham97/RDNA2-AgenticMemory.cpp/releases). Version 0.2.3 preparation uses the tested gfx1030/ROCm 10.2 runtime, Qwen4 support and 14 integrated Navi21 patches; publication and model-specific pass/fail claims follow the owner qualification report. Extract the entire ZIP, install a compatible AMD driver and Microsoft Visual C++ 2015–2022 x64 Redistributable, then run Start-RDNA2.cmd. Setup-Msty.cmd is optional; close Msty before patching. Models, matching projectors and PLE shards are separate. Existing preset quality settings are preserved; additional downloaded-model profiles retain explicit qualification status. No SDK compiler installation is required to use the packaged runtime.
+
+The package includes its complete selected dependency/kernel-data layout and license/hash manifests. Do not mix DLLs from older 7.x packages. Native CLI version 1.1.1/build 5bbd49641-dirty is distinct from portable release version 0.2.3; both are recorded in provenance. Other package-manager commands below install upstream distributions and do not install this fork's portable bundle.
+
 # Install pre-built binaries
 
 BeeLlama release binaries are published on the project's [releases page](https://github.com/Anbeeld/beellama.cpp/releases). The package-manager commands below install upstream `llama.cpp`, not BeeLlama, so they are not guaranteed to include Bee-specific features such as KVarN or adaptive DFlash control.

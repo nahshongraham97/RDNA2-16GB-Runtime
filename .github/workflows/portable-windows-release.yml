@@ -1,105 +1,64 @@
-name: Publish portable Windows HIP runtime
+name: Publish prepared Windows HIP runtime
 
+# Native binaries are owner-tested artifacts. This workflow never rebuilds or
+# downloads the old v0.2.1 runtime. Root stages the exact prepared ZIP first.
 on:
-  push:
-    tags:
-      - "v0.2.2-HIP-Runtime"
-
+  workflow_dispatch:
+    inputs:
+      staging_tag:
+        description: Draft staging release containing the prepared v0.2.3 ZIP and checksum
+        required: true
+        type: string
+      source_commit:
+        description: Full final packaging source commit
+        required: true
+        type: string
 permissions:
   contents: write
-
 jobs:
   portable-windows:
-    name: Curate and publish the Windows package
     runs-on: windows-2022
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      RELEASE_TAG: ${{ github.ref_name }}
+      STAGING_TAG: ${{ inputs.staging_tag }}
+      SOURCE_COMMIT: ${{ inputs.source_commit }}
+      RELEASE_TAG: v0.2.3-HIP-Runtime
     steps:
-      - name: Checkout the released source
-        uses: actions/checkout@v6
+      - uses: actions/checkout@v6
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ inputs.source_commit }}
           fetch-depth: 0
-
-      - name: Set up Node.js for Msty patcher checks
-        uses: actions/setup-node@v6
+      - uses: actions/setup-python@v6
         with:
-          node-version: "24"
-
-      - name: Download the owner-verified v0.2.1 runtime package
+          python-version: '3.13'
+      - name: Download exact owner-prepared artifacts
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          if ($env:RELEASE_TAG -ne 'v0.2.2-HIP-Runtime') { throw "Unexpected release tag: $env:RELEASE_TAG" }
-          $base = Join-Path $env:RUNNER_TEMP 'rdna2-v0.2.1-base'
-          $extract = Join-Path $env:RUNNER_TEMP 'rdna2-v0.2.1-extracted'
-          New-Item -ItemType Directory -Force -Path $base, $extract | Out-Null
-          gh release download v0.2.1-HIP-Runtime --repo $env:GITHUB_REPOSITORY --pattern 'RDNA2-16GB-Windows-HIP-gfx1030-v0.2.1.zip' --pattern 'SHA256SUMS-v0.2.1.txt' --dir $base
-          if ($LASTEXITCODE -ne 0) { throw 'Could not download the verified v0.2.1 Windows runtime asset.' }
-          $baseZip = Join-Path $base 'RDNA2-16GB-Windows-HIP-gfx1030-v0.2.1.zip'
-          $checksumFile = Join-Path $base 'SHA256SUMS-v0.2.1.txt'
-          if (!(Test-Path -LiteralPath $checksumFile)) { throw 'The v0.2.1 package checksum asset is missing.' }
-          $checksumText = Get-Content -LiteralPath $checksumFile -Raw
-          if ($checksumText -notmatch '(?im)^\s*([0-9a-f]{64})\s+RDNA2-16GB-Windows-HIP-gfx1030-v0\.2\.1\.zip\s*$') { throw 'The v0.2.1 package checksum file has an unexpected format.' }
-          $expectedSha = $Matches[1].ToLowerInvariant()
-          $actualSha = (Get-FileHash -LiteralPath $baseZip -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($actualSha -ne $expectedSha) { throw 'The downloaded v0.2.1 ZIP failed SHA-256 verification.' }
-          Expand-Archive -LiteralPath $baseZip -DestinationPath $extract
-          $inputPackage = Join-Path $extract 'RDNA2-16GB-Windows-HIP-gfx1030-v0.2.1'
-          if (!(Test-Path -LiteralPath (Join-Path $inputPackage 'package-manifest.json'))) { throw 'The downloaded base package has an unexpected layout.' }
-          "RDNA2_BASE_PACKAGE=$inputPackage" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-
-      - name: Build the curated release ZIP
+          if ($env:SOURCE_COMMIT -notmatch '^[a-fA-F0-9]{40}$') { throw 'Full source SHA required' }
+          if ((git rev-parse HEAD).Trim() -ine $env:SOURCE_COMMIT) { throw 'Checkout does not match source SHA' }
+          $destination = Join-Path $env:RUNNER_TEMP 'prepared-runtime'
+          New-Item -ItemType Directory -Path $destination | Out-Null
+          gh release download "$env:STAGING_TAG" --repo "$env:GITHUB_REPOSITORY" --pattern 'RDNA2-16GB-Windows-HIP-gfx1030-v0.2.3.zip*' --dir "$destination"
+          if ($LASTEXITCODE) { throw 'Prepared artifact download failed' }
+      - name: Validate every byte and require a passed or explicitly owner-accepted gate
         shell: pwsh
         run: |
-          $ErrorActionPreference = 'Stop'
-          $output = Join-Path $env:RUNNER_TEMP 'rdna2-v0.2.2-output'
-          $commit = (git rev-parse HEAD).Trim()
-          & "$env:GITHUB_WORKSPACE\packaging\windows\Create-PortableRelease.ps1" -InputPackage $env:RDNA2_BASE_PACKAGE -OutputDirectory $output -SourceCommit $commit -ReleaseId $env:RELEASE_TAG
-          if (-not $?) { throw 'Curated package creation failed.' }
-          "RDNA2_RELEASE_OUTPUT=$output" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-
-      - name: Verify launcher, preset catalog and package contents
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $testWork = Join-Path $env:RUNNER_TEMP 'rdna2-v0.2.2-launcher-test'
-          & "$env:GITHUB_WORKSPACE\packaging\windows\tests\Test-Launcher.ps1" -WorkDirectory $testWork
-          if (-not $?) { throw 'Portable launcher validation failed.' }
-          node scripts/msty/test-model-selection-autoload-source.cjs
-          if ($LASTEXITCODE -ne 0) { throw 'Msty model-selection patcher validation failed.' }
-          $zipPath = Join-Path $env:RDNA2_RELEASE_OUTPUT 'RDNA2-16GB-Windows-HIP-gfx1030-v0.2.2.zip'
-          Add-Type -AssemblyName System.IO.Compression.FileSystem
-          $archive = [IO.Compression.ZipFile]::OpenRead($zipPath)
-          try {
-            $paths = @($archive.Entries | ForEach-Object { $_.FullName.Replace('\', '/') })
-            foreach ($required in @('Start-RDNA2.cmd','Start-RDNA2.ps1','RDNA2.Launcher.ps1','presets/models.json','scripts/msty/Setup-Msty.ps1','scripts/msty/patch-model-selection-autoload.cjs','bin/llama-server.exe','package-manifest.json','build-provenance.json')) {
-              if ($paths -notcontains $required) { throw "Required file missing from release ZIP: $required" }
-            }
-            if (@($paths | Where-Object { $_ -match '^(benchmarks|docs|historical|tests)/' -or ($_ -match '^scripts/' -and $_ -notmatch '^scripts/msty/') }).Count) {
-              throw 'The release ZIP contains reports, historical bundles, tests or unrelated scripts.'
-            }
-            $catalogEntry = $archive.GetEntry('presets/models.json')
-            $reader = New-Object IO.StreamReader($catalogEntry.Open())
-            try { $catalog = $reader.ReadToEnd() | ConvertFrom-Json } finally { $reader.Dispose() }
-            if ($catalog.model_count -ne 32 -or $catalog.models.Count -ne 32) { throw 'Release ZIP does not contain all 32 presets.' }
-          } finally { $archive.Dispose() }
-
-      - name: Publish release page, ZIP and checksum
+          $zip = Join-Path $env:RUNNER_TEMP 'prepared-runtime/RDNA2-16GB-Windows-HIP-gfx1030-v0.2.3.zip'
+          python -B packaging/windows/validate_portable_release.py "$zip" --source-commit "$env:SOURCE_COMMIT"
+          if ($LASTEXITCODE) { throw 'Prepared release is not publishable' }
+      - name: Publish reviewed prepared package
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.ref_name }}
-          name: RDNA2 Windows HIP Runtime v0.2.2
-          body_path: docs/releases/v0.2.2-windows-hip.md
-          target_commitish: ${{ github.sha }}
+          tag_name: v0.2.3-HIP-Runtime
+          name: RDNA2 Windows HIP v0.2.3 - Qwen4 Support and Decode Optimizations
+          target_commitish: ${{ inputs.source_commit }}
+          body_path: docs/releases/v0.2.3-windows-hip.md
           files: |
-            ${{ runner.temp }}/rdna2-v0.2.2-output/RDNA2-16GB-Windows-HIP-gfx1030-v0.2.2.zip
-            ${{ runner.temp }}/rdna2-v0.2.2-output/RDNA2-16GB-Windows-HIP-gfx1030-v0.2.2.zip.sha256
+            ${{ runner.temp }}/prepared-runtime/RDNA2-16GB-Windows-HIP-gfx1030-v0.2.3.zip
+            ${{ runner.temp }}/prepared-runtime/RDNA2-16GB-Windows-HIP-gfx1030-v0.2.3.zip.sha256
           draft: false
           prerelease: false
           make_latest: true
-          overwrite_files: true
+          overwrite_files: false
           fail_on_unmatched_files: true
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
