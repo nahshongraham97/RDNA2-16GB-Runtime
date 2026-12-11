@@ -32,7 +32,6 @@ int main() {
   json metadata;CHECK(cache.cached_metadata(metadata,reason));
   CHECK(metadata.at("schema")==4);CHECK(!metadata.contains("state_sha256"));
   CHECK(metadata.at("frames")==frames);CHECK(cache.framed_state && cache.storage_reader);
-  CHECK(!metadata.contains("metadata_prefetch")); // Existing manifests stay valid.
   std::vector<unsigned char> actual(data.size());cache.storage_reader->read_at(0,actual.data(),actual.size());CHECK(actual==data);
   CHECK(cache.storage_status().at("stage_intervals_overlap")==true);
 
@@ -49,11 +48,9 @@ int main() {
   CHECK(reason.find("retained larger")!=std::string::npos);CHECK(read_bytes(cache.manifest)==first_pointer);
 
   cache.storage_reader.reset();
-  auto appendix_frames=frames;appendix_frames["target_bytes"]=data.size()-12;appendix_frames["checkpoint_bytes"]=12;
-  const json hints=json::array({{data.size()-12,12}});
-  CHECK(cache.publish_stream(data.size(),appendix_frames,digest("larger-prefix"),101,tools,save,reason,hints));
+  CHECK(cache.publish_stream(data.size(),frames,digest("larger-prefix"),101,tools,save,reason));
   CHECK(cache.state!=first_state);CHECK(!fs::exists(first_state));
-  CHECK(cache.cached_metadata(metadata,reason));CHECK(metadata.at("metadata_prefetch")==hints);cache.storage_reader.reset();
+  CHECK(cache.cached_metadata(metadata,reason));cache.storage_reader.reset();
   // Unknown lock bytes must be preserved; CREATE_NEW never opens/truncates it.
   const auto lock_path=cache.dir/"auto-v3.lock";
   {std::ofstream out(lock_path,std::ios::binary);out<<"foreign lock sentinel";}
