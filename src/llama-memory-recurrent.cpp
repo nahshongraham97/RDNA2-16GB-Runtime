@@ -1091,6 +1091,9 @@ void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_i
 
     try {
         res = res && state_read_data(io, cell_count, restore_head);
+    } catch (const std::exception & error) {
+        LLAMA_LOG_ERROR("%s: state payload read failed: %s\n", __func__, error.what());
+        res = false;
     } catch (...) {
         res = false;
     }
